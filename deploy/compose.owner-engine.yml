@@ -1,0 +1,5 @@
+services:
+  seenzus-gateway-engine:
+    user: "${SEENZUS_GATEWAY_DATA_OWNER:?gateway data owner is required}"
+    environment:
+      HOME: /config

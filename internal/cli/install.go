@@ -1,0 +1,63 @@
+package cli
+
+import (
+	"context"
+	"github.com/neuron-future/seenzus-gateway/internal/agentcfg"
+	"github.com/neuron-future/seenzus-gateway/internal/control"
+	"github.com/neuron-future/seenzus-gateway/internal/installer"
+)
+
+// These actions are deliberately absent from the HTTP and MCP registries.
+var localCommands = []control.Command{
+	{Action: "install", Writes: true, Description: "Install the local gateway and enable automatic startup."},
+	{Action: "uninstall", Writes: true, Description: "Remove local startup and binaries. Use --yes to confirm."},
+	{Group: "agent", Action: "install", Writes: true, Description: "Register the gateway skill and stdio MCP for --client."},
+	{Group: "agent", Action: "uninstall", Writes: true, Description: "Remove managed Agent entries for --client with --yes."},
+}
+
+func commandList() []control.Command {
+	commands := append(append([]control.Command{}, control.Commands...), localCommands...)
+	return append(commands, control.Command{Action: "notices", Description: "Print bundled licenses and third-party notices."})
+}
+func parseLocal(v *invocation, opts map[string]string, pos []string) error {
+	if len(pos) != 0 {
+		return usage("Unexpected installer argument.")
+	}
+	allowed := map[string]bool{"dry-run": true, "yes": true, "json": true, "sandbox": true}
+	if v.cmd.Group == "agent" {
+		allowed["client"] = true
+		allowed["read-only"] = v.cmd.Action == "install"
+		if opts["client"] == "" {
+			return usage("Choose --client codex, claude, agy, cursor or all.")
+		}
+	} else {
+		allowed["no-hosts"] = true
+		allowed["mode"] = true
+		allowed["scope"] = true
+		allowed["purge-data"] = v.cmd.Action == "uninstall"
+	}
+	for k, val := range opts {
+		if !allowed[k] || val == "" {
+			return usage("Unsupported or empty installer option.")
+		}
+		if boolFlags[k] {
+			v.args[k] = true
+		} else {
+			v.args[k] = val
+		}
+	}
+	return nil
+}
+func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
+	a := v.args
+	remove := v.cmd.Action == "uninstall"
+	dry, yes := control.Bool(a, "dry-run"), control.Bool(a, "yes")
+	if remove && !dry && !yes {
+		return control.Failure(3, "confirmation_required", "Pass --yes to confirm uninstallation.")
+	}
+	sandbox := control.Str(a, "sandbox")
+	if v.cmd.Group == "agent" {
+		return control.Result(agentcfg.Run(ctx, agentcfg.Options{Client: control.Str(a, "client"), Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, ReadOnly: v.readOnly}))
+	}
+	return control.Result(installer.Run(ctx, installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")}))
+}

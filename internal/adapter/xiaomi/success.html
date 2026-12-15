@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>已收到小米登录结果 · seenzus-gateway</title>
+<style>
+:root { color-scheme: light dark; --paper:#f4f4f1; --ink:#111214; --sub:#62656a; --circle:#eecd7e; --line:#d9dad6; }
+@media(prefers-color-scheme:dark) { :root { --paper:#111214; --ink:#f1f1ed; --sub:#bec0c2; --line:#36383a; } }
+* { box-sizing:border-box }
+body { margin:0; min-height:100vh; min-height:100svh; display:grid; grid-template-rows:auto 1fr; background:var(--paper); color:var(--ink); font:16px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }
+header { display:flex; align-items:center; gap:.65rem; padding:1.5rem clamp(1.4rem,5vw,4rem); border-bottom:1px solid var(--line); }
+.brand { font-weight:750; font-size:1.35rem; letter-spacing:-.04em; }
+.by { color:var(--sub); font-size:.82rem; }
+main { align-self:center; text-align:center; margin:0 auto clamp(4rem,12vh,8rem); padding:2rem 1.2rem; max-width:38rem; }
+.mark { display:grid; place-items:center; width:4rem; height:4rem; margin:0 auto 1.6rem; border-radius:50%; background:var(--circle); color:#28200f; font-size:2.1rem; }
+h1 { font-size:clamp(1.65rem,4.5vw,2.3rem); letter-spacing:-.035em; line-height:1.35; margin:0 0 .75rem; }
+p { margin:0; color:var(--sub); }
+</style>
+</head>
+<body>
+<header><span class="brand">seenzus-gateway</span><span class="by">by seenzus</span></header>
+<main>
+<span class="mark" aria-hidden="true">✓</span>
+<h1>已收到小米登录结果</h1>
+<p>网关正在核验登录并读取家庭列表，请回到原授权页或 Agent 查看最终结果。</p>
+</main>
+</body>
+</html>

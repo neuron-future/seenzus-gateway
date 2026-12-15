@@ -1,0 +1,728 @@
+// Package daemon runs the single authenticated control plane shared by CLI and future clients.
+package daemon
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gofrs/flock"
+	"github.com/neuron-future/seenzus-gateway/deploy"
+	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/backup"
+	"github.com/neuron-future/seenzus-gateway/internal/catalog"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
+	"github.com/neuron-future/seenzus-gateway/internal/control"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
+	"github.com/neuron-future/seenzus-gateway/internal/flow"
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
+	"github.com/neuron-future/seenzus-gateway/internal/service"
+	"github.com/neuron-future/seenzus-gateway/internal/updater"
+	"github.com/neuron-future/seenzus-gateway/internal/webui"
+)
+
+type Server struct {
+	root, templates, listen string
+	publicURL, callbackURL  string
+	allowDestructive        bool
+	agents                  *access.Store
+	sessions                *authsession.Manager
+	waiter                  atomic.Pointer[authsession.Manager]
+	browsers                browserStore
+	site                    http.Handler
+	icons                   *webui.IconStore
+	audit                   auditLog
+	ctx                     context.Context
+	quit                    context.CancelFunc
+	readOnly                bool
+	startupReady            atomic.Bool
+	gate                    sync.RWMutex
+	client                  *engine.Client
+	companions              *engine.CompanionView
+	pool                    *pool.Pool
+	connector               *seenzus.Connector
+	updates                 *updater.Manager
+	workers                 context.CancelFunc
+	wg                      sync.WaitGroup
+}
+
+func (s *Server) reset() error {
+	settings, err := config.Load(s.root)
+	if err != nil {
+		return err
+	}
+	if settings.InstallID == "" {
+		if err = config.EnsureInstallID(s.root); err != nil {
+			return err
+		}
+	}
+	if s.sessions != nil {
+		s.waiter.Store(nil)
+		s.sessions.Close()
+	}
+	s.client = engine.New(s.root, s.templates, settings.EnginePort, settings.BrokerPort)
+	s.client.Companions = s.companions
+	s.companions.Changed(nil)
+	s.pool = pool.New(s.client)
+	if s.connector != nil {
+		s.connector.ClosePairing()
+	}
+	// Keep the scheduler and its wake cooldown across an engine reset.
+	if s.updates == nil {
+		s.updates = updater.New(s.root, s.quit)
+		s.updates.SetApplyGuard(func() func() { s.gate.Lock(); return s.gate.Unlock })
+		// Only an explicit administrator action can run this callback under gate.
+		s.updates.SetEngine(func(ctx context.Context, image string) error { return s.client.UpgradeImage(ctx, image) })
+	}
+	if s.agents == nil {
+		s.agents = access.New(s.root)
+	}
+	s.connector = seenzus.NewWithAgentsAndUpdates(s.root, s.pool, s.agents, s.updates)
+	if s.callbackURL != "" {
+		s.connector.SetPublicURL(s.callbackURL)
+	} else {
+		s.connector.SetPublicURL(s.publicURL)
+	}
+	if err := config.DiscardPrompts(s.root); err != nil {
+		return err
+	}
+	s.sessions = authsession.New(s.root, settings.EnginePort, s.coreCall, &s.gate)
+	s.sessions.DefaultLanguage = settings.Language
+	s.sessions.Translations = s.client.ConfigTranslations
+	s.sessions.Engine = s.client
+	s.sessions.OnRemoteComplete = s.pool.RequestRefresh
+	s.connector.SetGateway(remoteGateway{s, s.sessions})
+	s.waiter.Store(s.sessions)
+	if s.site == nil {
+		s.site = webui.New()
+		s.icons = webui.NewIconStore(s.root)
+	}
+	return nil
+}
+func (s *Server) start(ctx context.Context) error {
+	if !config.ExternalEngine(s.root) {
+		if err := s.client.Up(ctx); err != nil {
+			return err
+		}
+	}
+	if err := s.client.Onboard(ctx); err != nil {
+		return err
+	}
+	s.sessions.CleanupOrphans(ctx)
+	if err := service.Recover(ctx, s.client); err != nil {
+		return err
+	}
+	s.startWorkers()
+	return nil
+}
+
+// CLI and web confirmations already hold gate exclusively. Once published,
+// finish activation even if the browser disconnects, bounded by daemon lifetime.
+func (s *Server) activateIntegration() error {
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Minute)
+	defer cancel()
+	s.client.ServiceMu.Lock()
+	defer s.client.ServiceMu.Unlock()
+	resync := s.pool.RestartBarrier()
+	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
+		return err
+	}
+	if err := s.client.Onboard(ctx); err != nil {
+		return err
+	}
+	return resync(ctx)
+}
+
+func (s *Server) workerContext() context.Context {
+	worker, stop := access.WithBindingLifetime(s.ctx)
+	s.workers = stop
+	return worker
+}
+
+func (s *Server) startWorkers() {
+	if s.workers == nil {
+		worker := s.workerContext()
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.pool.Run(worker) }()
+		if !s.readOnly {
+			s.wg.Add(1)
+			go func() { defer s.wg.Done(); s.connector.Run(worker) }()
+		}
+	}
+}
+func (s *Server) stopWorkers() {
+	if s.connector != nil {
+		s.connector.ClosePairing()
+	}
+	if s.workers != nil {
+		// The worker lifetime synchronously drains all registered
+		// connector bindings before canceling the workers' context.
+		s.workers()
+		s.wg.Wait()
+		s.workers = nil
+	}
+}
+func (s *Server) stop(ctx context.Context) error { s.stopWorkers(); return s.client.Down(ctx) }
+func (s *Server) info(ctx context.Context) (any, error) {
+	health, e := s.pool.Do(ctx, "health", nil)
+	if e != nil {
+		return nil, e
+	}
+	con, e := s.connector.Do(ctx, "status", nil)
+	if e != nil {
+		return nil, e
+	}
+	plan, err := loadRuntime(s.root)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}, nil
+}
+
+func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[string]any) (any, error) {
+	if config.ExternalEngine(s.root) && (cmd.Group == "backup" && cmd.Writes || cmd.Group == "" && cmd.Action == "down") {
+		return nil, config.NewError(2, "external_lifecycle", "Manage the stack and take offline snapshots through Docker Compose.")
+	}
+	if cmd.Group == "target" || cmd.Action == "daemon" {
+		return nil, config.NewError(2, "local_only", "This operation runs in the local CLI.")
+	}
+	if cmd.Writes && !control.Bool(args, "dry_run") {
+		plan, err := loadRuntime(s.root)
+		if err != nil {
+			return nil, err
+		}
+		if plan != nil {
+			switch cmd.Action {
+			case "up":
+				if err = recoverBackupFiles(s.root); err != nil {
+					return nil, err
+				}
+				s.stopWorkers()
+				if err = s.reset(); err != nil {
+					return nil, err
+				}
+				plan, err = loadRuntime(s.root)
+				if err != nil {
+					return nil, err
+				}
+				if err = s.resumeExact(ctx, plan.Services); err != nil {
+					return nil, err
+				}
+			case "down": // An explicit shutdown supersedes the recovery plan.
+			default:
+				return nil, config.NewError(4, "runtime_recovery_pending", "Restart the daemon or run seenzus-gateway up to finish the interrupted backup.")
+			}
+		}
+	}
+	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && cmd.Action == "install") && cmd.Group != "backup" && cmd.Group != "update" {
+		return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action}, nil
+	}
+	switch cmd.Group {
+	case "gateway":
+		return s.gateway(ctx, control.Str(args, "section"))
+	case "update":
+		if cmd.Writes && s.readOnly {
+			return nil, forbidden()
+		}
+		if (cmd.Action == "apply" || cmd.Action == "rollback") && !control.Bool(args, "yes") && !control.Bool(args, "dry_run") {
+			return nil, config.NewError(3, "confirmation_required", "Confirm this operation with --yes.")
+		}
+		return s.updates.Do(ctx, cmd.Action, args)
+	case "":
+		switch cmd.Action {
+		case "up":
+			if e := s.start(ctx); e != nil {
+				return nil, e
+			}
+			if e := config.Update(s.root, func(c *config.Settings) { c.Desired = true; c.ResumeServices = nil }); e != nil {
+				return nil, e
+			}
+			return s.info(ctx)
+		case "down":
+			if e := s.stop(ctx); e != nil {
+				return nil, e
+			}
+			if e := config.Update(s.root, func(c *config.Settings) { c.Desired = false; c.ResumeServices = nil }); e != nil {
+				return nil, e
+			}
+			if e := forgetRuntime(s.root); e != nil {
+				return nil, e
+			}
+			return map[string]bool{"stopped": true}, nil
+		case "status":
+			return s.info(ctx)
+		case "doctor":
+			info, err := s.info(ctx)
+			if err != nil {
+				return nil, err
+			}
+			result := info.(map[string]any)
+			checks := map[string]any{"control_api": "ready", "engine_api": "offline"}
+			if s.workers != nil {
+				probe, end := context.WithTimeout(ctx, 3*time.Second)
+				defer end()
+				if raw, err := s.client.REST(probe, "GET", "/api/config", nil); err == nil {
+					cfg, _ := raw.(map[string]any)
+					checks["engine_api"] = "ready"
+					checks["recovery_mode"] = cfg["recovery_mode"]
+					checks["safe_mode"] = cfg["safe_mode"]
+				}
+			}
+			result["checks"] = checks
+			return result, nil
+		}
+	case "integration":
+		if cmd.Action == "search" || cmd.Action == "install" {
+			c := catalog.New(s.root)
+			if cmd.Action == "install" && s.workers != nil && !config.ExternalEngine(s.root) {
+				c.Activate = s.activateIntegration
+			}
+			return c.Do(ctx, cmd.Action, args)
+		}
+		return flow.Run(ctx, s.client, cmd.Action, args)
+	case "device":
+		return s.pool.Do(ctx, cmd.Action, args)
+	case "service":
+		return service.Run(ctx, s.client, cmd.Action, args)
+	case "connector":
+		if cmd.Action == "bind" && control.Str(args, "kind") != "seenzus" {
+			return nil, config.NewError(2, "kind", "Select the seenzus connector.")
+		}
+		return s.connector.Do(ctx, cmd.Action, args)
+	case "backup":
+		var running []string
+		observed := false
+		stop := func(ctx context.Context) error {
+			if !observed {
+				var err error
+				running, err = s.client.RunningServices(ctx)
+				if err != nil {
+					return err
+				}
+				if err = rememberRuntime(s.root, running); err != nil {
+					return err
+				}
+				observed = true
+			}
+			s.stopWorkers()
+			if s.sessions != nil {
+				s.sessions.Close()
+			}
+			if err := s.client.Down(ctx); err != nil {
+				return err
+			}
+			if active, err := s.client.ProjectRunning(ctx); err != nil {
+				return err
+			} else if active {
+				return config.NewError(4, "project_busy", "Managed containers are still running.")
+			}
+			if err := s.client.EnsureReadableData(ctx); err != nil {
+				return err
+			}
+			return seenzus.SyncOperations(s.root)
+		}
+		start := func(ctx context.Context) error {
+			if !observed {
+				return nil
+			}
+			if err := deploy.Materialize(s.templates); err != nil {
+				return err
+			}
+			if err := s.reset(); err != nil {
+				return err
+			}
+			plan, err := loadRuntime(s.root)
+			if err != nil {
+				return err
+			}
+			if plan == nil {
+				return errors.New("missing backup runtime plan")
+			}
+			names, err := plan.selected(s.root)
+			if err != nil {
+				return err
+			}
+			return s.resumeExact(ctx, names)
+		}
+		mgr := backup.New(s.root, s.templates, stop, start)
+		mgr.PrepareRestore = func(staging string) error {
+			// Never import a backup's update source, unattended policy or engine image.
+			current, err := config.Load(s.root)
+			if err != nil {
+				return err
+			}
+			target, err := restoreTarget(staging)
+			if err != nil {
+				return err
+			}
+			if err = config.Update(staging, func(c *config.Settings) {
+				c.Listen = s.listen
+				c.Update, c.EngineImage = current.Update, current.EngineImage
+				desiredRuntime(c, target)
+			}); err != nil {
+				return err
+			}
+			return writeRuntime(s.root, runtimePlan{RollbackServices: append([]string{}, running...), TargetServices: target})
+		}
+		if cmd.Action == "list" {
+			return mgr.Do(ctx, cmd.Action, args)
+		}
+		var result any
+		e := config.WithTargetLock(s.root, func() error { var err error; result, err = mgr.Do(ctx, cmd.Action, args); return err })
+		return result, e
+	}
+	return nil, config.NewError(2, "unknown_command", "Unknown gateway operation.")
+}
+
+func sameToken(a, b string) bool {
+	return a != "" && b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+func respond(w http.ResponseWriter, res control.Envelope, exit, status int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-seenzus-gateway-Exit", strconv.Itoa(exit))
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(res)
+}
+func fail(w http.ResponseWriter, exit, status int, code, msg string) {
+	res, n := control.Failure(exit, code, msg)
+	respond(w, res, n, status)
+}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == seenzus.CallbackPath {
+		s.gate.RLock()
+		connector := s.connector
+		s.gate.RUnlock()
+		if connector == nil || s.readOnly {
+			http.NotFound(w, r)
+			return
+		}
+		connector.Callback(w, r)
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1/auth/") || r.URL.Path == "/v1/ui" {
+		s.serveClients(w, r)
+		return
+	}
+	if r.Header.Get("Origin") != "" {
+		fail(w, 3, 403, "origin", "Browser origins are not enabled for this API.")
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || len(parts) > 2 {
+		fail(w, 2, 404, "route", "Unknown API operation.")
+		return
+	}
+	group, action := "", parts[0]
+	if len(parts) == 2 {
+		group, action = parts[0], parts[1]
+	}
+	cmd, ok := control.Lookup(group, action)
+	if !ok || group == "target" || action == "daemon" || group == "mcp" || group == "auth" {
+		fail(w, 2, 404, "route", "Unknown API operation.")
+		return
+	}
+	if r.Method != http.MethodPost && (r.Method != http.MethodGet || cmd.Writes) {
+		fail(w, 2, 405, "method", "Unsupported HTTP method.")
+		return
+	}
+	bearer, has := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	authorized := func() bool {
+		var auth config.Auth
+		if !has || config.ReadPrivate(s.root, "daemon.json", &auth) != nil || (!sameToken(bearer, auth.Admin) && !sameToken(bearer, auth.Read)) {
+			fail(w, 3, 401, "authorization_required", "A valid gateway credential is required.")
+			return false
+		}
+		if cmd.Writes && (s.readOnly || r.Header.Get("X-seenzus-gateway-Read-Only") == "1" || sameToken(bearer, auth.Read)) {
+			fail(w, 3, 403, "read_only", "This client is read-only.")
+			return false
+		}
+		return true
+	}
+	if !authorized() {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		fail(w, 2, 400, "query", "Send arguments in the JSON request body.")
+		return
+	}
+	args := map[string]any{}
+	if r.Method == http.MethodPost {
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		if e := d.Decode(&args); e != nil || args == nil {
+			fail(w, 2, 400, "request", "Expected a JSON object.")
+			return
+		}
+		if d.Decode(new(any)) != io.EOF {
+			fail(w, 2, 400, "request", "Expected one JSON object.")
+			return
+		}
+	}
+	if err := cmd.Validate(args); err != nil {
+		response, exit := control.Result(nil, err)
+		respond(w, response, exit, http.StatusBadRequest)
+		return
+	}
+	if _, ok := args["custom_environment"]; ok && (group != "connector" || action != "bind" || !s.localSocket(r)) {
+		fail(w, 3, 403, "local_only", "Custom pairing labels require a local operator.")
+		return
+	}
+	if group == "connector" && action == "bind" && args["operation"] == "wait" {
+		s.gate.RLock()
+		conn := s.connector
+		ctx := s.pairingContext(r.Context(), principal{"local-admin", access.Admin}, "cli", "")
+		s.gate.RUnlock()
+		data, e := conn.Do(ctx, action, args)
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+		if !authorized() {
+			return
+		}
+		if conn != s.connector {
+			data, e = nil, forbidden()
+		}
+		res, n := control.Result(data, e)
+		respond(w, res, n, map[int]int{0: 200, 1: 500, 2: 400, 3: 409, 4: 503}[n])
+		return
+	}
+	var coldErr error
+	if group == "service" && action == "list" {
+		coldErr = s.companions.WaitCLI(r.Context())
+	}
+	// Checking a release does not mutate the gateway runtime. Concurrent checks
+	// share one download in the manager, and readers can observe its progress.
+	if cmd.Writes && !(group == "update" && action == "check") {
+		s.gate.Lock()
+		defer s.gate.Unlock()
+	} else {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
+	// A restore may replace the credentials while this request is waiting.
+	if !authorized() {
+		return
+	}
+	if coldErr != nil {
+		// A concurrent up may have published an invalidation while we
+		// waited for the gate. Even an empty, non-nil snapshot supersedes
+		// the cold failure and must go through the normal list path.
+		if running, _ := s.companions.Snapshot(); running == nil {
+			res, exit := control.Result(nil, coldErr)
+			respond(w, res, exit, http.StatusServiceUnavailable)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	if group == "connector" && action == "bind" {
+		ctx = s.pairingContext(ctx, principal{"local-admin", access.Admin}, "cli", "")
+	}
+	data, e := s.dispatch(ctx, cmd, args)
+	if cmd.Writes && !pairingRead(cmd, args, data) {
+		s.audit.record("cli", cmd.Group, cmd.Action, e)
+	}
+	res, n := control.Result(data, e)
+	status := map[int]int{0: 200, 1: 500, 2: 400, 3: 409, 4: 503}[n]
+	respond(w, res, n, status)
+	if group == "" && action == "down" && e == nil && !control.Bool(args, "dry_run") {
+		s.quit()
+	}
+}
+
+func (s *Server) configurePublicURL() error {
+	s.publicURL = strings.TrimRight(os.Getenv("SEENZUS_GATEWAY_PUBLIC_URL"), "/")
+	if s.publicURL != "" && seenzus.ValidCallbackOrigin(s.publicURL) && config.ValidateURL(s.publicURL) != nil {
+		// A private HTTP callback is not a trusted administrator origin.
+		s.callbackURL, s.publicURL = s.publicURL, ""
+	} else if s.publicURL != "" && (!seenzus.ValidCallbackOrigin(s.publicURL) || config.ValidateURL(s.publicURL) != nil) {
+		return config.NewError(2, "invalid_public_url", "Configure a valid public gateway origin.")
+	}
+	return nil
+}
+
+// Run owns the root lock until all HTTP handlers and event workers have exited.
+func Run(parent context.Context, root string, readOnly bool) error {
+	return RunWithOptions(parent, root, readOnly, false)
+}
+func RunWithOptions(parent context.Context, root string, readOnly, allowDestructive bool) (result error) {
+	if err := config.ValidateSystemData(root); err != nil {
+		return err
+	}
+	lock := flock.New(filepath.Join(root, ".daemon.lock"))
+	ok, e := lock.TryLock()
+	if e != nil || !ok {
+		return config.NewError(4, "daemon_busy", "A daemon already owns this gateway.")
+	}
+	if !readOnly {
+		defer func() {
+			if err := updater.AfterDaemon(parent, root); err != nil {
+				result = err
+			}
+		}()
+	}
+	defer lock.Unlock()
+	if _, err := os.Lstat(filepath.Join(root, ".seenzus-gateway-purging")); !errors.Is(err, os.ErrNotExist) {
+		return config.NewError(4, "daemon_busy", "Gateway data is being removed.")
+	}
+	if !readOnly && updater.HasPending(root) {
+		if e = updater.Recover(root); e != nil {
+			return e
+		}
+	}
+	if readOnly {
+		if _, err := os.Lstat(filepath.Join(root, ".seenzus-gateway-restore")); err == nil {
+			return config.NewError(4, "restore_pending", "Start a writable daemon to recover the interrupted restore.")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		if e = recoverBackupFiles(root); e != nil {
+			return e
+		}
+		if e = backup.DiscardUnpublished(root); e != nil {
+			return e
+		}
+	}
+	defaults, e := config.Defaults()
+	if e != nil {
+		return e
+	}
+	if e = config.Init(root, defaults); e != nil {
+		return e
+	}
+	cfg, e := config.Load(root)
+	if e != nil {
+		return e
+	}
+	pending, e := loadRuntime(root)
+	if e != nil {
+		return e
+	}
+	if pending != nil && readOnly {
+		return config.NewError(4, "runtime_recovery_pending", "Start a writable daemon to recover the interrupted backup.")
+	}
+	// Route process signals through the same synchronous stop as quit,
+	// updates and listener failure. Automatic parent cancellation would
+	// publish Done to workers before their callback sockets are drained.
+	ctx, cancel := access.WithBindingLifetime(context.WithoutCancel(parent))
+	defer cancel()
+	if parent.Err() != nil {
+		return nil
+	}
+	s := &Server{root: root, templates: filepath.Join(root, "deploy"), listen: cfg.Listen, ctx: ctx, quit: cancel, readOnly: readOnly}
+	s.allowDestructive = allowDestructive && !readOnly
+	if e = s.configurePublicURL(); e != nil {
+		return e
+	}
+	if e = deploy.Materialize(s.templates); e != nil {
+		return e
+	}
+	if e = s.reset(); e != nil {
+		return e
+	}
+	if !config.ExternalEngine(root) {
+		s.companions = s.client.WatchCompanions(ctx)
+		defer s.companions.Close()
+	}
+	defer func() { s.gate.Lock(); defer s.gate.Unlock(); s.sessions.Close() }()
+	host, _, e := net.SplitHostPort(cfg.Listen)
+	if e != nil {
+		return e
+	}
+	cert, key := os.Getenv("SEENZUS_GATEWAY_TLS_CERT"), os.Getenv("SEENZUS_GATEWAY_TLS_KEY")
+	if (cert == "") != (key == "") || !config.Loopback(host) && cert == "" {
+		return config.NewError(2, "tls_required", "Set a TLS certificate and key before listening remotely.")
+	}
+	listener, e := net.Listen("tcp", cfg.Listen)
+	if e != nil {
+		return config.NewError(4, "listen_failed", "The control address is unavailable.")
+	}
+	defer listener.Close()
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return ctx }}
+	done := make(chan error, 2)
+	// Acquire before serving so a queued startup cannot overtake a later down or restore.
+	s.gate.Lock()
+	go func() {
+		if cert != "" {
+			done <- srv.ServeTLS(listener, cert, key)
+		} else {
+			done <- srv.Serve(listener)
+		}
+	}()
+	if !readOnly {
+		// The control plane remains available when the managed engine is stopped.
+		// Join the scheduler without holding gate before relinquishing daemon ownership.
+		updatesDone := make(chan struct{})
+		go func() { defer close(updatesDone); s.updates.Run(ctx) }()
+		defer func() { cancel(); <-updatesDone }()
+	}
+	if readOnly {
+		s.startWorkers()
+		s.startupReady.Store(true)
+		s.gate.Unlock()
+	} else {
+		go func() {
+			defer s.gate.Unlock()
+			startCtx, end := context.WithTimeout(ctx, 7*time.Minute)
+			defer end()
+			var startupErr error
+			switch {
+			case pending != nil:
+				startupErr = s.resumeExact(startCtx, pending.Services)
+			case cfg.Desired:
+				startupErr = s.start(startCtx)
+			case len(cfg.ResumeServices) > 0:
+				startupErr = s.resumeExact(startCtx, cfg.ResumeServices)
+			default:
+				startupErr = service.Recover(startCtx, s.client)
+				// With the engine intentionally down a recorded disable must
+				// wait for the next explicit up. Keep that control path live.
+				var fault *config.Fault
+				if errors.As(startupErr, &fault) && fault.Code == "engine_required" {
+					startupErr = nil
+				}
+			}
+			if startupErr == nil {
+				startupErr = startCtx.Err()
+			}
+			if startupErr == nil {
+				s.startupReady.Store(true)
+			} else if ctx.Err() == nil && (updater.HasPending(root) || config.ExternalEngine(root) || managedStartup(root)) {
+				done <- startupErr
+			}
+		}()
+	}
+	select {
+	case e = <-done:
+		cancel()
+	case <-parent.Done():
+		cancel()
+		e = nil
+	case <-ctx.Done():
+		e = nil
+	}
+	shutdown, end := context.WithTimeout(context.Background(), 30*time.Second)
+	defer end()
+	_ = srv.Shutdown(shutdown)
+	s.gate.Lock()
+	s.sessions.Close()
+	s.stopWorkers()
+	s.gate.Unlock()
+	if errors.Is(e, http.ErrServerClosed) {
+		return nil
+	}
+	return e
+}

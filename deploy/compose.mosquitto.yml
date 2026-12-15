@@ -1,0 +1,11 @@
+services:
+  # Local MQTT devices and Zigbee2MQTT use this broker. The seenzus connector uses its own cloud endpoint.
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "${SEENZUS_GATEWAY_MQTT_BIND:-127.0.0.1}:${SEENZUS_GATEWAY_MQTT_PORT:-1883}:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/mosquitto:/mosquitto/data"
+    networks: [seenzus-gateway-net]

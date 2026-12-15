@@ -1,0 +1,3 @@
+services:
+  mosquitto:
+    user: "${SEENZUS_GATEWAY_DATA_OWNER:?gateway data owner is required}"

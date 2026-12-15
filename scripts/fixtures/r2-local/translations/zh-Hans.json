@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接测试网关",
+        "data": {
+          "port": "服务端口"
+        }
+      },
+      "login": {
+        "title": "连接测试网关",
+        "data": {
+          "password": "登录密码"
+        }
+      }
+    }
+  }
+}

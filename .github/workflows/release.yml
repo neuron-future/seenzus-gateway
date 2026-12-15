@@ -1,0 +1,329 @@
+name: seenzus-gateway release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# Serialize the public tag decision through private release promotion.
+concurrency: seenzus-gateway-ota-stable
+env:
+  ROTATION_TO: ${{ vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO }}
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.pages.outputs.build }}
+    steps:
+      - name: Require stable version and OTA credentials
+        shell: bash
+        env:
+          HAS_RELEASE_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN != '' }}
+          HAS_SIGNER: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 != '' }}
+          HAS_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY != '' }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == neuron-future/seenzus-gateway && "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]
+          if [[ "$HAS_RELEASE_TOKEN" != true || "$HAS_SIGNER" != true || "$HAS_DEPLOY_KEY" != true ]]; then
+            echo "::error::Signing, Pages deployment and public Release credentials are required"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Validate the signing seed and derive the release public key
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
+          SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          [[ "$SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX" =~ ^[a-f0-9]{64}$ ]]
+          pin=$(printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | /usr/bin/python3 -B scripts/ota_release.py)
+          unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          [[ "$pin" == "$SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX" ]]
+          echo "OTA_PUBLIC_KEY_HEX=$pin" >> "$GITHUB_ENV"
+      - name: Gate build jobs on the absence of a public tag
+        id: pages
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/seenzus-gateway-pages.XXXXXXXX")
+          trap 'rm -f -- "$tmp/key"; rm -rf -- "$tmp"' EXIT
+          trap 'exit 1' HUP INT TERM
+          printf '%s\n' "$SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY" > "$tmp/key"
+          unset SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export SEENZUS_GATEWAY_SSH_DIR="$tmp"
+          export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
+          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          tag="refs/tags/$GITHUB_REF_NAME"
+          pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
+          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          current=$(git ls-remote --refs "$remote" "$tag")
+          if [[ -z "$current" ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The reusable CI workflow also builds Docker images and native archives.
+  verify:
+    needs: inspect
+    if: needs.inspect.outputs.build == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [inspect, verify]
+    if: >-
+      !cancelled() && needs.inspect.result == 'success' &&
+      (needs.inspect.outputs.build == 'false' || needs.verify.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Validate the signing seed and derive the release public key
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
+          SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          [[ "$SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX" =~ ^[a-f0-9]{64}$ ]]
+          pin=$(printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | /usr/bin/python3 -B scripts/ota_release.py)
+          unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          [[ "$pin" == "$SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX" ]]
+          echo "OTA_PUBLIC_KEY_HEX=$pin" >> "$GITHUB_ENV"
+      # Recheck even when only the failed publish job was rerun.
+      - name: Check the public tag or recover an existing release
+        id: pages
+        shell: bash
+        env:
+          BUILD_ALLOWED: ${{ needs.inspect.outputs.build }}
+          GH_TOKEN: ${{ github.token }}
+          SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY GH_TOKEN
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/seenzus-gateway-pages.XXXXXXXX")
+          trap 'rm -f -- "$tmp/key"; rm -rf -- "$tmp"' EXIT
+          trap 'exit 1' HUP INT TERM
+          printf '%s\n' "$SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY" > "$tmp/key"
+          unset SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export SEENZUS_GATEWAY_SSH_DIR="$tmp"
+          export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
+          repo="$tmp/pages"
+          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          tag="refs/tags/$GITHUB_REF_NAME"
+          pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
+          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          private() {
+            TMPDIR="$tmp" GH_TOKEN="$GH_TOKEN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "${pins[@]}" "$@"
+          }
+          git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          current=$(git ls-remote --refs "$remote" "$tag")
+          if [[ -n "$current" ]]; then
+            git init -q "$repo"
+            git -C "$repo" remote add origin "$remote"
+            git -C "$repo" fetch --depth=1 --no-tags origin "$tag:$tag"
+            [[ "$(git -C "$repo" rev-parse "$tag")" == "${current%%$'\t'*}" ]]
+            private --recover "$repo"
+          else
+            [[ "$BUILD_ALLOWED" == true ]]
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.pages.outputs.build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - if: steps.pages.outputs.build == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: steps.pages.outputs.build == 'true'
+        name: Build and verify the tagged release
+        run: |
+          /usr/bin/python3 -B -m unittest scripts/test_ota_release.py
+          npm --prefix web ci
+          npm --prefix web run build
+      - if: steps.pages.outputs.build == 'true'
+        uses: docker/setup-qemu-action@v3
+      - if: steps.pages.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.pages.outputs.build == 'true'
+        name: Export the exact local engine OCI index and both inventories
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+            --output "type=oci,dest=$RUNNER_TEMP/engine.tar,compression=gzip,force-compression=true" \
+            -f engine/Dockerfile .
+          mkdir "$RUNNER_TEMP/oci" "$RUNNER_TEMP/spool"
+          tar xf "$RUNNER_TEMP/engine.tar" -C "$RUNNER_TEMP/oci"
+          rm "$RUNNER_TEMP/engine.tar"
+          digest=$(python3 -B scripts/engine_oci.py "$RUNNER_TEMP/oci" "$RUNNER_TEMP/metadata")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "ENGINE_REF=ghcr.io/neuron-future/seenzus-gateway-engine@$digest" >> "$GITHUB_ENV"
+      - if: steps.pages.outputs.build == 'true'
+        name: Download and verify every Debian source before publishing
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/metadata:/metadata:ro" \
+            -v "$RUNNER_TEMP/spool:/spool" python:3.14-slim-trixie \
+            python -B /scripts/engine_sources.py download /metadata /spool
+          python3 -B scripts/engine_sources.py build "$RUNNER_TEMP/metadata" "$RUNNER_TEMP/spool" \
+            "$RUNNER_TEMP/sources" "$GITHUB_REF_NAME"
+          python3 -B scripts/engine_sources.py verify "$RUNNER_TEMP/sources" "$GITHUB_REF_NAME"
+      - if: steps.pages.outputs.build == 'true'
+        name: Sign and verify all four binaries against the approved pin and OCI index
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | base64 -d |
+            /usr/bin/python3 -B scripts/release.py --tag "$GITHUB_REF_NAME" --engine-image "$ENGINE_REF" \
+              --engine-packages "$RUNNER_TEMP/sources/engine-debian-packages.tsv" \
+              --ota-sign-stdin --ota-base-url https://neuron-future.github.io/seenzus-gateway-ota/ota --ota-channel stable
+          unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          /usr/bin/python3 -B scripts/check_compliance.py
+          (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --expected-public-key "$OTA_PUBLIC_KEY_HEX"
+      - if: steps.pages.outputs.build == 'true'
+        name: Verify the control image pin on both architectures
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly \
+            --build-arg OTA_PUBLIC_KEY_HEX="$OTA_PUBLIC_KEY_HEX" -f deploy/Dockerfile.seenzus-gateway .
+      - if: steps.pages.outputs.build == 'true'
+        name: Recheck stable key immediately before publication
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/seenzus-gateway-pages.XXXXXXXX")
+          trap 'rm -f -- "$tmp/key"; rm -rf -- "$tmp"' EXIT
+          trap 'exit 1' HUP INT TERM
+          printf '%s\n' "$SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY" > "$tmp/key"
+          unset SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export SEENZUS_GATEWAY_SSH_DIR="$tmp"
+          export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
+          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          tag="refs/tags/$GITHUB_REF_NAME"
+          pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
+          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          [[ -z "$(git ls-remote --refs "$remote" "$tag")" ]]
+      - if: steps.pages.outputs.build == 'true'
+        name: Stage and verify the public source Release assets
+        env:
+          GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
+        run: |
+          python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --stage "$RUNNER_TEMP/sources"
+      - if: steps.pages.outputs.build == 'true'
+        name: Publish only the validated engine index and pinned gateway
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          engine=$(jq -er .engine output/m3/release/manifest.json)
+          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/registry.digest" \
+            --authfile "$HOME/.docker/config.json" "oci:$RUNNER_TEMP/oci" "docker://${ENGINE_REF%@*}:$engine"
+          [[ "$(cat "$RUNNER_TEMP/registry.digest")" == "${ENGINE_REF#*@}" ]]
+          skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$ENGINE_REF" > "$RUNNER_TEMP/published.json"
+          [[ "sha256:$(sha256sum "$RUNNER_TEMP/published.json" | cut -d' ' -f1)" == "${ENGINE_REF#*@}" ]]
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --build-arg OTA_PUBLIC_KEY_HEX="$OTA_PUBLIC_KEY_HEX" \
+            -t "ghcr.io/neuron-future/seenzus-gateway:${GITHUB_REF_NAME#v}" -f deploy/Dockerfile.seenzus-gateway .
+      - name: Verify the private draft, commit Pages atomically, then promote by ID
+        if: steps.pages.outputs.build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY GH_TOKEN
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/seenzus-gateway-pages.XXXXXXXX")
+          trap 'rm -f -- "$tmp/key"; rm -rf -- "$tmp"' EXIT
+          trap 'exit 1' HUP INT TERM
+          printf '%s\n' "$SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY" > "$tmp/key"
+          unset SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY
+          # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export SEENZUS_GATEWAY_SSH_DIR="$tmp"
+          export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
+          repo="$tmp/pages"
+          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          tag="refs/tags/$GITHUB_REF_NAME"
+          pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
+          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          private() {
+            TMPDIR="$tmp" GH_TOKEN="$GH_TOKEN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "${pins[@]}" "$@"
+          }
+          current=$(git ls-remote --refs "$remote" "$tag")
+          [[ -z "$current" ]]
+          git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$repo"
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "$repo" "${pins[@]}" \
+            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt"
+          (
+            cd "$repo"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            if ! git diff --cached --quiet; then
+              git commit -m "Publish seenzus-gateway $GITHUB_REF_NAME"
+            fi
+            git tag -a "$GITHUB_REF_NAME" -m "seenzus-gateway $GITHUB_REF_NAME" HEAD
+          )
+          # No published private assets are changed before both refs advance.
+          release_id=$(private --prepare "$repo")
+          git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"
+          private --recover "$repo" --release-id "$release_id"
+      - name: Publish verified public sources for the immutable OTA tag, including recovery
+        env:
+          GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
+        run: |
+          python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --promote

@@ -1,0 +1,141 @@
+package engine_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
+	"github.com/neuron-future/seenzus-gateway/internal/service"
+)
+
+// Only the test binary linked as docker uses this fixture. Seed a running
+// snapshot, then withhold the first post-up observation until released.
+func TestMain(m *testing.M) {
+	dir := os.Getenv("SEENZUS_GATEWAY_TEST_UP_DIR")
+	if dir == "" || strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") != "docker" {
+		os.Exit(m.Run())
+	}
+	args := os.Args[1:]
+	up := filepath.Join(dir, "up")
+	switch args[0] {
+	case "compose":
+		if !slices.Equal(args[len(args)-2:], []string{"up", "--detach"}) ||
+			!slices.Contains(args, filepath.Join(dir, "compose.zigbee2mqtt.yml")) || os.WriteFile(up, nil, 0600) != nil {
+			os.Exit(1)
+		}
+	case "ps":
+		if _, err := os.Stat(up); os.IsNotExist(err) {
+			fmt.Println("zigbee2mqtt")
+			return
+		}
+		if os.WriteFile(filepath.Join(dir, "waiting"), nil, 0600) != nil {
+			os.Exit(1)
+		}
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "release")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if os.Getenv("SEENZUS_GATEWAY_TEST_UP_STATE") == "running" {
+			fmt.Println("zigbee2mqtt")
+		}
+	default:
+		os.Exit(1)
+	}
+}
+
+func TestUpInvalidatesCompanions(t *testing.T) {
+	for _, state := range []string{"exited", "running"} {
+		t.Run(state, func(t *testing.T) {
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "docker")
+			if runtime.GOOS == "windows" {
+				stub += ".exe"
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(exe, stub); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("SEENZUS_GATEWAY_TEST_UP_DIR", dir)
+			t.Setenv("SEENZUS_GATEWAY_TEST_UP_STATE", state)
+			t.Setenv("GORACE", "atexit_sleep_ms=0")
+			if bin, err := engine.DockerPath(); err != nil || !strings.EqualFold(bin, stub) {
+				t.Skip("protected Docker selection ignores test PATH")
+			}
+			if err := os.Mkdir(filepath.Join(dir, "engine"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "engine", "configuration.yaml"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := engine.New(dir, dir, 2, 3)
+			if err := c.SaveServices(engine.ServiceStates{"zigbee2mqtt": {Enabled: true}}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			view := c.WatchCompanions(ctx)
+			defer view.Close()
+			list := func() map[string]any {
+				t.Helper()
+				data, err := service.Run(ctx, c, "list", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range data.([]map[string]any) {
+					if row["name"] == "zigbee2mqtt" {
+						return row
+					}
+				}
+				t.Fatal("missing companion")
+				return nil
+			}
+			view.WaitFirst(ctx)
+			if row := list(); row["running"] != true || row["running_unknown"] != nil {
+				t.Fatalf("warm snapshot: %v", row)
+			}
+			if err := c.Up(ctx); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(dir, "waiting")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no post-up ps")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if row := list(); row["running"] != false || row["running_unknown"] != true {
+				t.Fatalf("unconfirmed status: %v", row)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				row := list()
+				if _, unknown := row["running_unknown"]; !unknown {
+					if row["running"] != (state == "running") {
+						t.Fatalf("confirmed status: %v", row)
+					}
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("ps did not settle")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}

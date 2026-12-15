@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect local fixture",
+        "data": {
+          "port": "Port"
+        }
+      },
+      "login": {
+        "title": "Connect local fixture",
+        "data": {
+          "password": "Password"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+name: seenzus-gateway
+services:
+  seenzus-gateway-engine:
+    image: seenzus-gateway-engine:2026.12.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SEENZUS_GATEWAY_PORT:-8123}:8123"
+    environment:
+      UV_INDEX_URL: "${UV_INDEX_URL:-https://pypi.org/simple}"
+    volumes:
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/config"
+    networks: [seenzus-gateway-net]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+networks:
+  seenzus-gateway-net: {}

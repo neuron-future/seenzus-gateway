@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+Dockerfile text eol=lf
+LICENSE text eol=lf
+# Preserve verbatim upstream license text, including their trailing spaces.
+NOTICE text eol=lf -whitespace
+THIRD_PARTY_NOTICES.txt text eol=lf -whitespace

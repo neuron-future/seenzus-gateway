@@ -1,0 +1,29 @@
+ARG GO_IMAGE=golang:1.27-bookworm
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=0.3.2
+ARG OTA_PUBLIC_KEY_HEX=""
+RUN set -eu; pin=""; \
+  if [ -n "${OTA_PUBLIC_KEY_HEX:-}" ]; then \
+    test "${#OTA_PUBLIC_KEY_HEX}" -eq 64; \
+    case "$OTA_PUBLIC_KEY_HEX" in *[!a-f0-9]*) exit 1;; esac; \
+    pin="-X github.com/neuron-future/seenzus-gateway/internal/updater.publicKeyHex=$OTA_PUBLIC_KEY_HEX"; \
+  fi; \
+  CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -buildvcs=false -trimpath \
+  -ldflags="-s -w -X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion=$VERSION $pin" -o /seenzus-gateway ./cmd/seenzus-gateway; \
+  if [ -n "$OTA_PUBLIC_KEY_HEX" ]; then \
+    LC_ALL=C grep -aFq "$OTA_PUBLIC_KEY_HEX" /seenzus-gateway; \
+  fi
+
+FROM scratch
+COPY --from=build /usr/share/doc/ca-certificates/copyright /usr/local/share/licenses/seenzus-gateway/ca-certificates-copyright
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /seenzus-gateway /usr/local/bin/seenzus-gateway
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/local/share/licenses/seenzus-gateway/
+ENTRYPOINT ["/usr/local/bin/seenzus-gateway"]
+CMD ["daemon"]

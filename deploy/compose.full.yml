@@ -1,0 +1,99 @@
+name: seenzus-gateway
+services:
+  seenzus-gateway:
+    image: ${SEENZUS_GATEWAY_IMAGE:-seenzus-gateway:0.3.2}
+    restart: unless-stopped
+    depends_on:
+      seenzus-gateway-engine:
+        condition: service_started
+    # Dashboard on loopback, authenticated V2 on private IPv4. Engine IPC stays private.
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,size=32m"]
+    environment:
+      SEENZUS_GATEWAY_HOME: /var/lib/seenzus-gateway
+      SEENZUS_GATEWAY_EXTERNAL_ENGINE: "1"
+      SEENZUS_GATEWAY_HOST_NETWORK: "1"
+      SEENZUS_GATEWAY_PORT: "${SEENZUS_GATEWAY_PORT:-8123}"
+      SEENZUS_GATEWAY_LISTEN: "127.0.0.1:${SEENZUS_GATEWAY_CONTROL_PORT:-9792}"
+      SEENZUS_GATEWAY_XIAOMI_CALLBACK_BIND: disabled
+      LANG: "${SEENZUS_GATEWAY_LANG:-en_US.UTF-8}"
+    volumes:
+      - engine-ipc:/run/seenzus-gateway:ro
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/control:/var/lib/seenzus-gateway"
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/var/lib/seenzus-gateway/engine"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/seenzus-gateway", "status", "--json"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+  seenzus-gateway-init:
+    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.1}
+    network_mode: none
+    restart: "no"
+    entrypoint: ["python", "-I", "/guard.py", "provision"]
+    volumes:
+      - ./engine_guard.py:/guard.py:ro
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/config"
+  seenzus-gateway-engine:
+    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.1}
+    depends_on:
+      seenzus-gateway-init:
+        condition: service_completed_successfully
+    entrypoint: ["python", "-I", "/guard.py", "socket"]
+    restart: unless-stopped
+    environment:
+      UV_INDEX_URL: "${UV_INDEX_URL:-https://pypi.org/simple}"
+    volumes:
+      - ./engine_guard.py:/guard.py:ro
+      - engine-ipc:/run/seenzus-gateway
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/config"
+    networks: [seenzus-gateway-net]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  # Local MQTT devices and Zigbee2MQTT use this broker. The seenzus connector uses its own cloud endpoint.
+  mosquitto:
+    profiles: [mosquitto, zigbee2mqtt]
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "${SEENZUS_GATEWAY_MQTT_BIND:-127.0.0.1}:${SEENZUS_GATEWAY_MQTT_PORT:-1883}:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/mosquitto:/mosquitto/data"
+    networks: [seenzus-gateway-net]
+  zigbee2mqtt:
+    profiles: [zigbee2mqtt]
+    image: koenkk/zigbee2mqtt:latest
+    restart: unless-stopped
+    devices:
+      - "${SEENZUS_GATEWAY_ZIGBEE_DEVICE:-/dev/ttyACM0}:/dev/ttyACM0"
+    volumes:
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/zigbee2mqtt:/app/data"
+      - /run/udev:/run/udev:ro
+    ports:
+      - "127.0.0.1:${SEENZUS_GATEWAY_ZIGBEE_PORT:-8080}:8080"
+    environment:
+      ZIGBEE2MQTT_CONFIG_MQTT_SERVER: mqtt://mosquitto:1883
+      ZIGBEE2MQTT_CONFIG_SERIAL_PORT: /dev/ttyACM0
+    networks: [seenzus-gateway-net]
+  matter-server:
+    profiles: [matter]
+    image: ghcr.io/home-assistant-libs/python-matter-server:stable
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - --storage-path
+      - /data
+      - --paa-root-cert-dir
+      - /data/credentials
+      - --listen-address
+      - "${SEENZUS_GATEWAY_MATTER_BIND:-172.17.0.1}"
+    volumes:
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/matter:/data"
+networks:
+  seenzus-gateway-net: {}
+volumes:
+  engine-ipc: {}

@@ -1,0 +1,88 @@
+"""Prepare a single, immutable multi-platform OCI layout for skopeo copy."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import tarfile
+
+import engine_packages as packages
+
+INDEX = "application/vnd.oci.image.index.v1+json"
+ROOT = "usr/share/licenses/debian/"
+FILES = {"PACKAGES.tsv", "os-release", "sources.list.d/debian.sources"}
+
+
+def blob(layout, descriptor):
+    value = packages.digest(descriptor["digest"])
+    path = layout / "blobs/sha256" / value[7:]
+    with path.open("rb") as f:
+        if (path.stat().st_size != descriptor["size"] or
+                hashlib.file_digest(f, "sha256").hexdigest() != value[7:]):
+            raise ValueError("OCI blob size or digest mismatch")
+    return path
+
+
+def metadata(layer, dest):
+    # The final scratch image is a single COPY. Reject layout changes instead
+    # of guessing which layer overrides a Debian metadata file.
+    found = set()
+    with tarfile.open(layer, "r|gz") as archive:
+        for member in archive:
+            path = member.name.removeprefix("./")
+            if not path.startswith(ROOT) or path[len(ROOT):] not in FILES:
+                continue
+            name = path[len(ROOT):]
+            if name in found or not member.isfile() or not 0 < member.size <= 4 << 20:
+                raise ValueError("Invalid Debian metadata member")
+            target = dest / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_bytes(archive.extractfile(member).read())
+            found.add(name)
+    if found != FILES:
+        raise ValueError("Missing Debian metadata")
+
+
+def prepare(layout, dest):
+    path = layout / "index.json"
+    raw = path.read_bytes()
+    index = json.loads(raw)
+    # BuildKit exports either a wrapper index or the multi-arch index itself.
+    if len(index["manifests"]) == 1:
+        desc, = index["manifests"]
+        if desc["mediaType"] != INDEX:
+            raise ValueError("Missing multi-platform index")
+        raw = blob(layout, desc).read_bytes()
+        index = json.loads(raw)
+    elif index.get("mediaType") is None:
+        index["mediaType"] = INDEX
+        raw = json.dumps(index, separators=(",", ":")).encode()
+    if index["mediaType"] != INDEX or len(index["manifests"]) != 2:
+        raise ValueError("Expected exactly two OCI platforms")
+    code = hashlib.sha256(raw).hexdigest()
+    (layout / "blobs/sha256" / code).write_bytes(raw)
+    ref = "sha256:" + code
+    inventory = f"# index\t{ref}\n".encode()
+    for arch in packages.ARCHES:
+        entry, = [x for x in index["manifests"] if x["platform"]["os"] == "linux"
+                  and x["platform"]["architecture"] == arch]
+        manifest = json.loads(blob(layout, entry).read_bytes())
+        config = json.loads(blob(layout, manifest["config"]).read_bytes())
+        if (config["os"], config["architecture"]) != ("linux", arch):
+            raise ValueError("Platform config mismatch")
+        layer, = manifest["layers"]
+        metadata(blob(layout, layer), dest / arch)
+        inventory += packages.section(arch, entry["digest"], (dest / arch / "PACKAGES.tsv").read_bytes())
+    (dest / packages.NAME).write_bytes(packages.validate(inventory, ref))
+    # One unambiguous root descriptor for skopeo. Its digest is the one
+    # recorded in the inventory, signed manifest and registry verification.
+    path.write_text(json.dumps({"schemaVersion": 2, "manifests": [
+        {"mediaType": INDEX, "digest": ref, "size": len(raw)}]}), encoding="utf-8")
+    return ref
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("layout", type=Path)
+    parser.add_argument("metadata", type=Path)
+    args = parser.parse_args()
+    print(prepare(args.layout, args.metadata))

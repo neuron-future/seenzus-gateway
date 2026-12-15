@@ -1,0 +1,15 @@
+services:
+  zigbee2mqtt:
+    image: koenkk/zigbee2mqtt:latest
+    restart: unless-stopped
+    devices:
+      - "${SEENZUS_GATEWAY_ZIGBEE_DEVICE:-/dev/ttyACM0}:/dev/ttyACM0"
+    volumes:
+      - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/zigbee2mqtt:/app/data"
+      - /run/udev:/run/udev:ro
+    ports:
+      - "127.0.0.1:${SEENZUS_GATEWAY_ZIGBEE_PORT:-8080}:8080"
+    environment:
+      ZIGBEE2MQTT_CONFIG_MQTT_SERVER: mqtt://mosquitto:1883
+      ZIGBEE2MQTT_CONFIG_SERIAL_PORT: /dev/ttyACM0
+    networks: [seenzus-gateway-net]

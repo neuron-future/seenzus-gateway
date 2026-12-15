@@ -1,0 +1,12 @@
+{
+  "config": {
+    "step": {
+      "homes_select": {
+        "title": "选择家庭",
+        "data": {
+          "home_infos": "接入的家庭"
+        }
+      }
+    }
+  }
+}

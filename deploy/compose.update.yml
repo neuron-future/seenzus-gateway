@@ -1,0 +1,3 @@
+services:
+  seenzus-gateway-engine:
+    image: "${SEENZUS_GATEWAY_MANAGED_ENGINE:?verified image required}"

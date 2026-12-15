@@ -1,0 +1,178 @@
+package catalog
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+var invalidPending = config.NewError(4, "invalid_pending_install", "The pending integration or its local approval record is missing, unsafe or inconsistent.")
+
+// Open each directory relative to its parent. Root alone permits in-tree
+// links, so also check the entry type and identity of the opened directory.
+func openDir(parent *os.Root, name string) (*os.Root, error) {
+	st, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() || st.Mode()&(os.ModeIrregular|os.ModeSymlink) != 0 {
+		return nil, invalidPending
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, invalidPending
+	}
+	held, err := dir.Stat(".")
+	if err != nil || !os.SameFile(st, held) {
+		dir.Close()
+		return nil, invalidPending
+	}
+	return dir, nil
+}
+
+func regular(dir *os.Root, name string) (os.FileInfo, error) {
+	st, err := dir.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, invalidPending
+	}
+	return st, nil
+}
+
+func readLocalFile(dir *os.Root, name string, limit int64) ([]byte, error) {
+	st, err := regular(dir, name)
+	if err != nil || st.Size() > limit {
+		return nil, invalidPending
+	}
+	f, err := dir.Open(name)
+	if err != nil {
+		return nil, invalidPending
+	}
+	defer f.Close()
+	held, err := f.Stat()
+	if err != nil || !held.Mode().IsRegular() || held.Size() > limit || !os.SameFile(st, held) {
+		return nil, invalidPending
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) != held.Size() {
+		return nil, invalidPending
+	}
+	return b, nil
+}
+
+func validLicenseURL(p Plan) bool {
+	u, err := url.Parse(p.LicenseURL)
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
+		return false
+	}
+	rel, ok := strings.CutPrefix(p.LicenseURL, p.Repository+"/blob/"+p.Commit+"/")
+	if !ok || !fs.ValidPath(rel) || strings.ContainsAny(rel, "\\:") ||
+		strings.Contains(rel, "..") || strings.ContainsFunc(rel, unicode.IsControl) {
+		return false
+	}
+	name := strings.TrimPrefix(strings.ToLower(rel), "custom_components/"+p.Domain+"/")
+	return slices.Contains(licenseNames, name)
+}
+
+func readRecord(dir *os.Root, domain string) (Plan, error) {
+	// Allow for JSON escaping of the original license.
+	b, err := readLocalFile(dir, provenance, 2<<20)
+	var p Plan
+	if err != nil || !utf8.Valid(b) || json.Unmarshal(b, &p) != nil || p.Domain != domain ||
+		!commitPattern.MatchString(p.Commit) || strings.ToLower(p.Commit) != p.Commit {
+		return Plan{}, invalidPending
+	}
+	repo, err := repository(p.Repository)
+	if err != nil || p.Repository != "https://github.com/"+repo || !validLicenseURL(p) {
+		return Plan{}, invalidPending
+	}
+	diskLicense, err := readLocalFile(dir, ".seenzus-gateway-license", maxLicense)
+	if err != nil || !validLicenseText(diskLicense) || strings.TrimSpace(p.LicenseText) == "" || string(diskLicense) != p.LicenseText {
+		return Plan{}, invalidPending
+	}
+	digest := sha256.Sum256(diskLicense)
+	if p.LicenseSHA256 != hex.EncodeToString(digest[:]) {
+		return Plan{}, invalidPending
+	}
+	return p, nil
+}
+
+// A nil directory means no manifest. A non-nil plan always comes with
+// the still-open directory containing the marker, ready for activation.
+func localInstall(root, domain string) (*os.Root, *Plan, error) {
+	if !domainPattern.MatchString(domain) {
+		return nil, nil, invalidPending
+	}
+	dir, err := os.OpenRoot(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, name := range []string{"engine", "custom_components", domain} {
+		child, err := openDir(dir, name)
+		dir.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		dir = child
+	}
+	_, markerErr := regular(dir, pending)
+	_, manifestErr := regular(dir, "manifest.json")
+	if errors.Is(markerErr, os.ErrNotExist) {
+		if _, err := regular(dir, provenance); err != nil && !errors.Is(err, os.ErrNotExist) {
+			dir.Close()
+			return nil, nil, err
+		}
+		if manifestErr != nil {
+			dir.Close()
+			if errors.Is(manifestErr, os.ErrNotExist) {
+				return nil, nil, nil
+			}
+			return nil, nil, manifestErr
+		}
+		return dir, nil, nil
+	}
+	if markerErr != nil || manifestErr != nil {
+		dir.Close()
+		return nil, nil, invalidPending
+	}
+	plan, err := readRecord(dir, domain)
+	if err != nil {
+		dir.Close()
+		return nil, nil, err
+	}
+	return dir, &plan, nil
+}
+
+// ActivationPending distinguishes an absent manifest (os.ErrNotExist) from
+// an invalid pending installation, which must never trigger a fresh download.
+func ActivationPending(root, domain string) (bool, error) {
+	dir, plan, err := localInstall(root, domain)
+	if err != nil {
+		return false, err
+	}
+	if dir == nil {
+		return false, os.ErrNotExist
+	}
+	defer dir.Close()
+	return plan != nil, nil
+}

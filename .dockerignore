@@ -1,0 +1,13 @@
+*
+!LICENSE
+!NOTICE
+!THIRD_PARTY_NOTICES.txt
+!engine/
+engine/*
+!engine/Dockerfile
+!engine/prepare_image.py
+!engine/trim_arm64.py
+!engine/extract_base_reqs.py
+!engine/constraints-*.txt
+!engine/configuration.yaml.tmpl
+!engine/entrypoint.sh

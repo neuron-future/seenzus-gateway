@@ -1,0 +1,48 @@
+package flow
+
+import (
+	"os"
+	"testing"
+
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
+)
+
+func TestManagedFlowPromptNeverHitsDisk(t *testing.T) {
+	root := t.TempDir()
+	c := engine.New(root, "", 1, 2)
+	var prompt Prompt
+	ctx := WithPrompt(t.Context(), &prompt)
+	v, e := describe(ctx, c, map[string]any{"type": "form", "data_schema": []any{map[string]any{"name": "password", "type": "string", "default": "private fixture"}}}, "form")
+	if e != nil || prompt.Fields == nil || v["schema_file"] != nil || v["fields"] != nil {
+		t.Fatal("unexpected public fields", e)
+	}
+	v, e = describe(ctx, c, map[string]any{"type": "external", "url": "https://example.invalid/login?state=fixture"}, "external")
+	if e != nil || prompt.URL == "" || v["authorization_file"] != nil {
+		t.Fatal("missing in-memory handoff")
+	}
+	_, e = describe(ctx, c, map[string]any{"type": "menu", "menu_options": []any{"search", "invalid/id"}}, "menu")
+	if e != nil || !prompt.IncompleteMenu {
+		t.Fatal("partially filtered menu indistinguishable from a complete schema")
+	}
+	entries, e := os.ReadDir(root)
+	if e != nil || len(entries) != 0 {
+		t.Fatal("managed prompt created on-disk state", e, len(entries))
+	}
+}
+
+func TestSafeSubmissionRequiresSameLiveSchema(t *testing.T) {
+	row := map[string]any{"name": "name", "type": "string"}
+	m := map[string]any{"type": "form", "step_id": "user", "data_schema": []any{row}}
+	ctx := ExpectedSchema(t.Context(), SchemaHash("form", "user", m["data_schema"]))
+	if !matchesExpected(ctx, m) {
+		t.Fatal("same schema denied")
+	}
+	row["selector"] = map[string]any{"text": map[string]any{"type": "password"}}
+	if matchesExpected(ctx, m) {
+		t.Fatal("a changed same-step form accepted old data")
+	}
+	m["type"] = "external"
+	if matchesExpected(ctx, m) {
+		t.Fatal("redirect accepted stale form")
+	}
+}

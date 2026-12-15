@@ -1,0 +1,16 @@
+**
+!go.mod
+!go.sum
+!skill.go
+!SKILL.md
+!LICENSE
+!NOTICE
+!THIRD_PARTY_NOTICES.txt
+!cmd/
+!internal/
+!deploy/
+!web/
+web/*
+!web/*.go
+!web/dist/
+**/*_test.go

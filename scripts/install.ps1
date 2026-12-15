@@ -1,0 +1,204 @@
+﻿[CmdletBinding(DefaultParameterSetName='Local')]
+param(
+    [Parameter(ParameterSetName='Local')][string] $BinaryPath,
+    [Parameter(ParameterSetName='Remote', Mandatory)][string] $ReleaseUrl,
+    [string] $EngineImage,
+    [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $Sha256,
+    [ValidateSet('auto','task','service')][string] $Mode = 'auto',
+    [ValidateSet('codex','claude','agy','cursor','all')][string] $Client,
+    [switch] $ReadOnly, [switch] $NoHosts, [switch] $DryRun
+)
+$ErrorActionPreference = 'Stop'
+function Assert-SeenzusGatewayPrivilegedFile([string] $Path) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return }
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $base = [Environment]::GetFolderPath('ProgramFiles') + '\'
+    $item = Get-Item -LiteralPath $Path -Force
+    if (!$item.FullName.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '管理员模式只允许运行位于 Program Files 下、权限受保护的本地发布包。请先将发布包复制到受保护目录，或使用普通用户终端。'
+    }
+    while ($item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '管理员安装路径不得包含重解析点。' }
+        $acl = Get-Acl -LiteralPath $item.FullName
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($null -eq $descriptor.DiscretionaryAcl -or $trusted -notcontains $descriptor.Owner.Value) {
+            throw "不可信的文件所有者或访问控制表 $($item.FullName)"
+        }
+        $mask = 0x500D0156
+        if ($item.FullName -eq [IO.Path]::GetPathRoot($item.FullName)) { $mask = 0x500D0040 }
+        foreach ($ace in $descriptor.DiscretionaryAcl) {
+            if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -or $ace.AceType -eq 'AccessDenied') { continue }
+            if ($ace.AceType -ne 'AccessAllowed' -or (($ace.AccessMask -band $mask) -and $trusted -notcontains $ace.SecurityIdentifier.Value)) {
+                throw "拒绝从可被非管理员修改的位置运行程序 $($item.FullName)"
+            }
+        }
+        if ($item -is [IO.FileInfo]) { $item = $item.Directory } else { $item = $item.Parent }
+    }
+}
+$elevated = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($elevated) {
+    Assert-SeenzusGatewayPrivilegedFile $PSCommandPath
+    if ($ReleaseUrl) { throw '请先用普通用户身份下载并验证发布包，再将其复制到受保护目录。' }
+}
+if ($ReadOnly -and !$Client) { throw '-ReadOnly 需要同时指定 -Client。' }
+if ($Client -and $Mode -eq 'service') { throw '系统服务和个人 Agent 请分开安装。' }
+$download = $null
+$locked = $null
+$package = Split-Path -Parent $PSScriptRoot
+try {
+    if ($PSCmdlet.ParameterSetName -eq 'Remote') {
+        if (!$Sha256 -or $ReleaseUrl -cnotmatch '\Ahttps://github\.com/[\w-]+/[\w.-]+/releases/download/[\w.-]+/seenzus-gateway-windows-amd64\.exe\z') {
+            throw '请提供 GitHub Release 的 Windows 可执行文件 HTTPS 地址和可信的 -Sha256。'
+        }
+        if ($DryRun) {
+            Write-Host '预演。安装时将下载 Windows 发布文件，核对 SHA-256，再执行安装。'
+            Write-Host "启动方式 $Mode，跳过 hosts $NoHosts，Agent $Client，只读 $ReadOnly。"
+            return
+        }
+        $download = Join-Path ([IO.Path]::GetTempPath()) ('seenzus-gateway-' + [guid]::NewGuid().ToString('N') + '.exe')
+        Invoke-WebRequest -Uri $ReleaseUrl -UseBasicParsing -OutFile $download -TimeoutSec 180
+        $BinaryPath = $download
+    } elseif (!$BinaryPath) {
+        $BinaryPath = Join-Path $package 'seenzus-gateway.exe'
+        Assert-SeenzusGatewayPrivilegedFile (Join-Path $package 'SHA256SUMS.txt')
+        $checks = @(Get-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt'))
+        if ($checks.Count -ne 1 -or $checks[0] -cnotmatch '\A([0-9a-f]{64})  seenzus-gateway\.exe\z') {
+            throw '找不到有效的发布包校验值。使用本地构建产物请显式指定 -BinaryPath。'
+        }
+        if (!$Sha256) { $Sha256 = $Matches[1] }
+    }
+    $file = Get-Item -LiteralPath $BinaryPath
+    if ($file -isnot [IO.FileInfo] -or $file.Extension -ine '.exe' -or
+        $file.FullName -notmatch '\A[A-Za-z]:\\' -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '需要本地 Windows 可执行文件。'
+    }
+    $exe = $file.FullName
+    Assert-SeenzusGatewayPrivilegedFile $exe
+    $locked = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+    if ($Sha256 -and (Get-FileHash -Algorithm SHA256 -InputStream $locked).Hash -ine $Sha256) {
+        throw 'SHA-256 不匹配，安装已终止。'
+    }
+    $options = @('install','--mode',$Mode.ToLowerInvariant(),'--yes','--json')
+    if ($NoHosts) { $options += '--no-hosts' }
+    if ($DryRun) {
+        & $exe @options --dry-run
+        if ($LASTEXITCODE) { throw '安装预演失败。' }
+        if ($Client) {
+            $registration = @('agent','install','--client',$Client.ToLowerInvariant(),'--dry-run','--json')
+            if ($ReadOnly) { $registration += '--read-only' }
+            & $exe @registration
+            if ($LASTEXITCODE) { throw 'Agent 预演失败。' }
+        }
+        return
+    }
+    if ($Mode -eq 'auto') {
+        $preview = & $exe @options --dry-run
+        if ($LASTEXITCODE) { throw '无法确定启动方式。' }
+        $Mode = ($preview | ConvertFrom-Json).data.mode
+        if ($Mode -eq 'service' -and $Client) {
+            throw '检测到系统服务环境。请分开安装系统服务与个人 Agent。'
+        }
+        $options[2] = $Mode
+    }
+    if ($Mode -eq 'service') {
+        if (!$elevated) { throw '系统服务需要使用管理员终端和权限受保护的本地发布包。' }
+        $refFile = Join-Path $package 'engine-image.txt'
+        if (!$EngineImage -and (Test-Path -LiteralPath $refFile)) {
+            Assert-SeenzusGatewayPrivilegedFile $refFile
+            $EngineImage = [IO.File]::ReadAllText($refFile).TrimEnd([char[]]"`r`n")
+        }
+        if ($EngineImage -and $EngineImage -cnotmatch '\Aghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}\z') {
+            throw '需要包含可信 SHA-256 摘要的 GHCR 引擎引用。'
+        }
+        # Docker, Compose and image preparation run under the service account.
+    } else {
+        if ($elevated) { throw '个人任务安装请使用普通用户终端。' }
+        $locations = @(
+            (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Docker\Docker\resources\bin\docker.exe')
+        )
+        $locations += Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DockerDesktop\resources\bin\docker.exe'
+        $docker = $locations | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (!$docker) {
+            $docker = (Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        }
+        if (!$docker) { throw '请安装 Docker Desktop。' }
+        & $docker info --format '{{.ServerVersion}}' | Out-Null
+        if ($LASTEXITCODE) { throw '请先启动 Docker。' }
+        & $docker compose version | Out-Null
+        if ($LASTEXITCODE) { throw '请安装 Docker Compose。' }
+        $engine = 'seenzus-gateway-engine:2026.12.1'
+        $localImage = & $docker image ls --quiet $engine
+        if ($LASTEXITCODE) { throw '无法查询本地镜像。' }
+        if (!$localImage) {
+            $refFile = Join-Path $package 'engine-image.txt'
+            if (!$EngineImage -and (Test-Path -LiteralPath $refFile)) {
+                $EngineImage = [IO.File]::ReadAllText($refFile).TrimEnd([char[]]"`r`n")
+                if (!$EngineImage) { throw '引擎镜像引用为空。' }
+            }
+            if ($EngineImage) {
+                if ($EngineImage -cnotmatch '\Aghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}\z') {
+                    throw '需要包含可信 SHA-256 摘要的 GHCR 引擎引用。'
+                }
+                & $docker pull $EngineImage
+                if ($LASTEXITCODE) { throw '引擎镜像拉取失败。' }
+                $refs = & $docker image inspect --format '{{json .RepoDigests}}' $EngineImage
+                if ($LASTEXITCODE -or ($refs | ConvertFrom-Json) -cnotcontains $EngineImage) { throw '引擎镜像摘要不匹配。' }
+                & $docker image tag $EngineImage $engine
+                if ($LASTEXITCODE) { throw '无法标记引擎镜像。' }
+            } elseif (!$ReleaseUrl -and (Test-Path -LiteralPath (Join-Path $package 'engine\Dockerfile') -PathType Leaf)) {
+                & $docker build -t $engine -f (Join-Path $package 'engine\Dockerfile') $package
+                if ($LASTEXITCODE) { throw '引擎构建失败。' }
+            } else { throw '请使用完整发布包，或使用 -EngineImage 指定可信引擎摘要。' }
+        }
+        & $docker image inspect $engine --format '{{.Id}}' | Out-Null
+        if ($LASTEXITCODE) { throw '引擎镜像校验失败。' }
+    }
+    if (!$NoHosts) {
+        Write-Host '将检查小米登录所需的本机回环映射。需要修改 hosts 时，Windows 可能会请求一次管理员确认。'
+    }
+    $oldRef = $env:SEENZUS_GATEWAY_SERVICE_ENGINE
+    try {
+        if ($Mode -eq 'service') { $env:SEENZUS_GATEWAY_SERVICE_ENGINE = $EngineImage }
+        $raw = & $exe @options
+    } finally { $env:SEENZUS_GATEWAY_SERVICE_ENGINE = $oldRef }
+    if ($LASTEXITCODE) { throw "安装失败。$raw" }
+    $plan = ($raw | ConvertFrom-Json).data
+    if ($plan.hosts_warning) { Write-Warning $plan.hosts_warning }
+    Write-Host "已安装 $($plan.binary)，启动方式 $($plan.mode)，hosts 处理结果 $($plan.hosts)。"
+    $dashboard = 'http://127.0.0.1:9792/'
+    $ready = $false
+    $deadline = [DateTime]::UtcNow.AddMinutes(8)
+    $oldData = $env:SEENZUS_GATEWAY_HOME
+    try {
+        if ($plan.mode -eq 'service') {
+            $env:SEENZUS_GATEWAY_HOME = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'seenzus-gateway\data'
+        }
+        while ([DateTime]::UtcNow -lt $deadline) {
+            try {
+                $page = Invoke-WebRequest -Uri $dashboard -UseBasicParsing -TimeoutSec 4 -MaximumRedirection 0
+                if ($page.StatusCode -eq 200 -and $page.Content -match '<title>seenzus-gateway') {
+                    $status = & $exe status --target local --json
+                    if (!$LASTEXITCODE -and ($status | ConvertFrom-Json).data.engine.managed) {
+                        $ready = $true
+                        break
+                    }
+                }
+            } catch { Write-Verbose '等待本地网关启动。' }
+            Start-Sleep -Seconds 2
+        }
+    } finally { $env:SEENZUS_GATEWAY_HOME = $oldData }
+    if (!$ready) { throw '网关已安装，等待引擎就绪超时。请运行 seenzus-gateway doctor --target local。' }
+    if ($Client) {
+        $registration = @('agent','install','--client',$Client.ToLowerInvariant(),'--yes')
+        if ($ReadOnly) { $registration += '--read-only' }
+        & $exe @registration
+        if ($LASTEXITCODE) { throw '网关已启动，Agent 注册失败。' }
+        Write-Host "已为 $Client 注册 MCP 和 seenzus-gateway 技能。请重启对应客户端。"
+    }
+    Write-Host "seenzus-gateway 已就绪。仪表盘 $dashboard"
+    Write-Host '卸载请使用同一目录中的 uninstall.ps1 -Yes，并沿用安装时的 -Mode 和 -Client。默认保留数据。'
+} finally {
+    if ($locked) { $locked.Dispose() }
+    if ($download -and (Test-Path -LiteralPath $download)) { Remove-Item -LiteralPath $download }
+}

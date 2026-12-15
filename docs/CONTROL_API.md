@@ -1,0 +1,145 @@
+# seenzus-gateway control API
+
+Run `seenzus-gateway --help --json` to enumerate verbs, positional arguments, write permissions and the response schema. `seenzus-gateway up` starts the local daemon on demand. `seenzus-gateway daemon` runs it in the foreground. `seenzus-gateway down` stops the managed containers and exits the daemon. Choose a dedicated directory with `SEENZUS_GATEWAY_HOME`. The default is `seenzus-gateway` under the current user's OS configuration directory.
+
+## HTTP and authorization
+
+Send JSON objects to `POST /v1/<group>/<action>`. Top-level commands use `/v1/<action>`. Parameterless reads also accept GET. For example, `POST /v1/device/list` accepts `{"fields":"id,name,online","limit":20}`. Pass the bearer token in the Authorization header. Responses include `X-seenzus-gateway-Exit` and a JSON object containing `ok`, `data` and, on failure, `error.code`, `error.message` and `error.suggestion`. A configuration flow can return continuation data alongside an error.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Operation completed |
+| 1 | Runtime error |
+| 2 | Invalid input |
+| 3 | Authorization, confirmation or a human step is needed |
+| 4 | Gateway or dependency unavailable, or deadline exceeded |
+
+The daemon creates independent administrator and read-only bearer credentials in `private/daemon.json`. Keep the data directory accessible only to its operator. Give read-only clients the `read_only` credential. `--read-only` additionally restricts each CLI invocation. To run a read-only control surface, use `seenzus-gateway daemon --read-only`. A non-loopback listener requires `SEENZUS_GATEWAY_TLS_CERT` and `SEENZUS_GATEWAY_TLS_KEY` pointing to an operator-provided certificate and key. Remote CLI targets require HTTPS. Target addresses and selection are saved in `targets.json`, with each bearer in a separate protected file. Target management and foreground daemon startup run locally.
+
+## Host-only lifecycle
+
+The local CLI advertises the build version and four additional commands. These are unavailable over HTTP, remote targets and MCP. Preview any change with `--dry-run`. Use `--json` for the usual envelope, and `--yes` to apply changes. Missing uninstall confirmation returns exit 3.
+
+* `seenzus-gateway install` supports Windows `--mode auto|task|service` and `--no-hosts`, Linux systemd `--scope user|system` and macOS launchd user scope. `seenzus-gateway uninstall` takes the same selection. Only an explicit `--purge-data` requests deletion of installer-owned data.
+* `seenzus-gateway agent install --client codex|claude|agy|cursor|all` installs the shared skill and the stdio `seenzus-gateway mcp serve` command. Add `--read-only` to restrict tool access. Run `seenzus-gateway agent uninstall` with the same client selection before binary removal. Existing configuration is backed up locally. Protect backups like the originals.
+* With `deploy/compose.full.yml` on a Linux NAS, use Compose up/down, profiles and offline volume snapshots. The loopback control endpoint remains on 9792. Use `seenzus-gateway auth wait ID --json` to wait for user input or completion after browser handoff.
+
+## CLI workflows
+
+To install a community integration over HTTP, first send its domain and repository or catalog entry to `POST /v1/integration/install` with `dry_run=true`. Show the operator the returned `license_text`, `license_url` and restriction notice. On confirmation, repeat the request with `yes=true`, `approved_commit` and `approved_license_sha256` from that preview. An upstream revision or license change requires a fresh preview. The CLI performs these steps for `seenzus-gateway integration install`.
+
+```sh
+seenzus-gateway integration search mqtt --limit 8
+seenzus-gateway integration list
+seenzus-gateway service enable mosquitto
+seenzus-gateway device list --integration mqtt --fields id,name,online
+seenzus-gateway device get DEVICE_ID
+seenzus-gateway device history ENTITY_ID
+seenzus-gateway device call ENTITY_ID switch.turn_on --dry-run
+seenzus-gateway backup create
+seenzus-gateway backup list
+seenzus-gateway backup restore BACKUP_ID --dry-run
+seenzus-gateway target add workshop https://gateway.example --stdin
+```
+
+Supply one JSON object via `--stdin` or `--data-file`. For target creation it contains `token`. For manual connector binding, use `seenzus-gateway connector bind seenzus --manual --stdin` with `broker`, `bridge_id`, `topic_root`, `username` and `password`. Broker schemes are `mqtt`, `mqtts`, `ws` and `wss`. Choose an encrypted scheme for credentials crossing the local machine. The Go process connects directly to the selected broker. The engine uses its own MQTT integration for device discovery. Unbind using `seenzus-gateway connector unbind`.
+
+Device IDs identify physical devices. Entity IDs select an individual measurement or actuator. Device calls resolve members of the synchronized pool and check the service before dispatch. The default seven-day history comes from the engine recorder. Cold starts and reconnects synchronize registries asynchronously. Wait for `seenzus-gateway status` to report `data.pool.ready=true` before requesting devices. [Integration flows and companion services](INTEGRATIONS.md)
+
+## Signed gateway updates
+
+Use `seenzus-gateway status --section update` or `POST /v1/gateway/status` with `{"section":"update"}` for a summary. The `all` section includes it too. MCP exposes a read-only summary through `seenzus_gateway_get_status` with either section. No MCP tool can start a download, change the update policy or replace a binary.
+
+Update operations use the running gateway. The table lists JSON fields for `POST /v1/update/<action>`. Only `status` accepts a read-only credential or a parameterless GET. All other actions require administrator access, including previews. The CLI supports `--json` and `--target`. Supply booleans and numbers as JSON values over HTTP.
+
+| CLI | Body fields | Behavior |
+|---|---|---|
+| `seenzus-gateway update status` | None | Inspect cached status without contacting a release server. |
+| `seenzus-gateway update check` | Optional `download` | Check the configured channel. Use `--download` to stage a native release manually when automatic download is off. |
+| `seenzus-gateway update apply` | `dry_run` or `yes`, optional `version`, `engine` | Preview with `--dry-run`. To install, bind the approval to the intended version with `--version X.Y.Z --yes`. Use `--engine --yes` for an explicit engine-only operation. |
+| `seenzus-gateway update dismiss X.Y.Z` | `version` | Suppress the notice for that version. |
+| `seenzus-gateway update config` | Any subset of `enabled`, `channel`, `auto_download`, `auto_apply`, `check_interval_minutes` | Select `stable` or `beta` and an interval of 15–10080 minutes. For example, `seenzus-gateway update config --auto-download true --auto-apply false` keeps installation manual. |
+| `seenzus-gateway update rollback` | `dry_run` or `yes` | Preview or restore the retained binary and receipt from the most recent committed update. |
+
+When `signing_key_configured` is false, the daemon rejects updates and reports `signing_key_unconfigured` unless another local error takes priority. Full status includes `current_version`, `channel`, `mode`, `state`, `latest_version`, `notes_url`, `notes_summary`, `checked_at`, `staged_sha256`, `dismissed_version`, `last_error` and `upgrade_hint` as applicable. Treat notes as untrusted display text. Only link to `https://github.com/neuron-future/seenzus-gateway-ota/releases` or its exact `/tag/vX.Y.Z` pages. The default stable manifest is `https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json`. `available` indicates a newer release. Only `ready` confirms the native payload has been staged and verified. In `notify_only` mode display the deployment-specific `upgrade_hint` as text. Windows Task, Linux systemd and macOS launchd support one-click native OTA and automatic rollback. Windows Service and Docker/NAS only check the signed manifest. For Service, apply and rollback return `update_notify_only`. The Service hint preflights the new package and removes the old service without purging data before running `.\scripts\install.ps1 -Mode service` in administrator PowerShell from the verified release directory under Program Files. For containers use the original Compose project. A data path with an unsafe ancestor disables in-place updates and may report `unsafe_home`.
+
+An accepted application may interrupt the connection. Poll `GET /api/v1/health` until `ready` is true and the expected version matches, then verify update status before reporting success. A `rolled_back` outcome means the previous gateway was restored. Investigate the failed version before attempting another upgrade. Update-source URLs and verification keys are outside this API.
+
+## Backup and migration
+
+Before stopping containers for a snapshot, the daemon records exactly which services are running. After an interrupted snapshot, restart `seenzus-gateway daemon` with the same data root. It restores that set, including a broker-only or fully stopped gateway, and removes unpublished archive fragments. The status field `runtime_recovery_pending` remains true until recovery finishes. An explicit `seenzus-gateway down` can supersede pending runtime recovery.
+
+Before migrating a gateway, stop accepting new commands on the old gateway and create the final backup. An in-place restore keeps a separate local record of completed and pending device operations. A replacement host can recognize replays recorded up to its imported snapshot. Keep the old gateway offline after switching over. If a broker is unavailable during unbind, retry once it returns so the gateway can confirm removal of its retained presence and catalog.
+
+Create a snapshot while the daemon is running. The daemon quiesces its managed containers, archives durable data and restores the previous runtime state. `backup restore ID --dry-run` checks the archive. Use `--yes` to authorize replacement. Archives contain credentials in recoverable form and require the same access protections as the active gateway.
+
+On a replacement machine, start `seenzus-gateway daemon` once under the destination account with an empty dedicated `SEENZUS_GATEWAY_HOME`. Transfer the archive and its `backups/.signing-key` into that initialized gateway's protected `backups/` directory through a trusted channel. Keep both readable only by the destination operator. List the imported snapshot, verify it with `backup restore ID --dry-run`, then restore it with `--yes`. An unprivileged Linux destination maps restored ownership to its local user and group. After a committed restore, the snapshot's desired engine state and enabled companion services determine which containers start. A rollback resumes the services that were running before restore.
+
+### Device control identity and temperature
+
+seenzus-gateway reserves all addressed entity IDs together and holds that reservation through state readback. Immediately before dispatch it reads current state, device registrations, config entries, active reauthentication flows and finally the entity registry. The selected registry record ID, device ID and third-party config entry must still match the original selection. The live projection must still meet the public pool policy and represent a direct entity. Changes or missing registry identity cause rejection before the service request.
+
+seenzus-gateway uses the unmodified HA Core REST service API. Its entity selector accepts an `entity_id` and has no precondition for an entity registry record ID. An external rename or reassignment between the final registry reply and Core resolving the service request therefore remains possible. The local reservation serializes seenzus-gateway callers. State readback confirms the observed result and cannot undo a service already executed by Core.
+
+For light control, `color_temp` is measured in mireds. seenzus-gateway sends `color_temp_kelvin = round(1000000 / color_temp)` and confirms the Kelvin state attribute within 1 K. Specify one temperature unit per request.
+
+### MCP and browser authorization
+
+`seenzus-gateway mcp serve` uses newline-delimited JSON-RPC over stdio. The same tools are available at the daemon's authenticated `/mcp` endpoint. Use `seenzus-gateway mcp config --client codex --transport stdio` or the [agent guide](../SKILL.md) for client setup. Backup restore is available to an operator in the CLI and dashboard.
+
+| Access | MCP tools |
+| --- | --- |
+| Read status and discover integrations | `seenzus_gateway_get_status`, `seenzus_gateway_search_integrations` |
+| Read devices and measurements | `seenzus_gateway_list_devices`, `seenzus_gateway_get_device`, `seenzus_gateway_get_device_history` |
+| Control devices and configure services | `seenzus_gateway_control_device`, `seenzus_gateway_set_service` |
+| Authorize integrations and configure seenzus | `seenzus_gateway_connect_integration`, `seenzus_gateway_configure_connector` |
+| Remove an integration (operator only) | `seenzus_gateway_remove_integration` |
+
+The first nine tools are available by default, subject to credential permissions. Removal requires the gateway operator's credential, `--allow-destructive` and explicit user confirmation for the selected account.
+
+Open the dashboard with `seenzus-gateway ui --open`, or use `seenzus-gateway ui` to print its URL. For a personal installation with the default listener, opening the loopback address establishes an operator session after the browser posts to `/api/web/local-bootstrap`. This trusts users and processes on the gateway machine. Linux system units, Windows services and NAS installations disable this bootstrap. Run `seenzus-gateway ui` as the machine operator using the service data directory to issue a short-lived link. Keep the listener private. If you publish it through a reverse proxy, configure `SEENZUS_GATEWAY_PUBLIC_URL=https://gateway.example` so that even requests forwarded to loopback require credentials. Non-loopback listeners require TLS.
+
+For remote access, the CLI uses the selected gateway operator credential to request a 90-second, single-use link. Open it privately. The browser removes the ticket from the URL fragment and exchanges it at `/api/web/ticket-login`. Use `seenzus-gateway ui --read-only` for a read-only session. A host-only HttpOnly cookie and a separate session proof authorize subsequent same-origin browser requests. The sign-in page also accepts a gateway credential under its advanced option. Signing out invalidates that session.
+
+When `--open` needs a ticket, seenzus-gateway launches a short-lived local HTML file in the owner's restricted `SEENZUS_GATEWAY_HOME/browser-handoff/` directory. The system launcher receives a file path. The page replaces itself with the gateway URL, and a cleanup helper removes the file after 90 seconds. Gateway backups exclude this directory.
+
+Installed accounts request their icons from `GET /api/web/icon/{domain}` using the browser session and proof. seenzus-gateway checks the component's local icon and logo, then its seven-day disk cache, then the official Home Assistant brands CDN. The gateway can serve stale cached images offline. The dashboard uses initials when no supported raster image is available.
+
+Operators can issue and revoke named, optionally expiring Agent credentials in the access panel. Copy the token at issuance. The local runtime store retains its hash and scope outside the snapshot swap so restoring a backup cannot revive revoked credentials. The read-only scope allows the five read tools. The admin scope also allows the four write tools. Operator browser login uses the local gateway identity.
+
+The connection tool returns `input_required` for a verified non-sensitive step or `action_required` with an expiring `auth_url` for a browser step. Only the initiating identity can poll or submit a conversation step. Submit `session_id`, `step_id`, `revision` and `data` to `POST /v1/auth/submit` with the operator CLI, or use `seenzus_gateway_connect_integration` with `operation: "submit"`. Display the translated labels to the user and submit the corresponding opaque option values. Use the exact step and revision returned by the gateway. Private credentials, consent and provider callbacks belong on the gateway page.
+
+seenzus-gateway stores the host's initial locale as `language` in `config.json`. The standard engine includes Simplified Chinese and English. Existing gateways without this setting acquire a default at initialization. The gateway supplies the language at onboarding and synchronizes the engine's preferred language at startup. An individual connection can request `language` explicitly. For each field, seenzus-gateway uses the localized engine resources, falls back to English and finally supplies a readable label.
+
+For the gateway-hosted `--out-of-band` seenzus flow, the administrator chooses the service in a claimed browser session. A phone can authorize the short pairing link on mobile data. Keep the initiating browser session open until the gateway confirms the binding.
+
+### Pair a seenzus client
+
+The dashboard offers the cn and global production services. Run `seenzus-gateway connector bind seenzus --mode relay --environment cn`. These dashboard presets control what the UI displays. The authenticated operator API retains its existing custom-origin support. To use a private pairing service from a trusted CLI, specify `--environment custom --api-base <URL>`. A trusted local CLI can set `SEENZUS_GATEWAY_CUSTOM_ENVIRONMENT=staging-lab` for that command to send an explicit V2 environment label. The default is `custom`. Use 1–32 lowercase ASCII letters, digits or hyphens. Production labels are reserved for their matching origins. Use the local loopback listener without a configured proxy or machine gateway. Remote, browser and MCP callers cannot set this override. Keep the invitation private. It expires at the earlier of the cloud deadline and ten minutes. For explicit LAN pairing use `seenzus-gateway connector bind seenzus --mode lan`.
+
+On LAN, the app decodes the base64url JSON in `<scheme>://pair?mode=lan&code=…`. It connects to the invitation's HTTPS address using TLS 1.3 and verifies that the SHA-256 digest of the peer's DER leaf certificate exactly matches `cert_sha256` **before sending credentials**. Use the advertised port. It serves only `POST /api/pair/claim`. The app sends one JSON object containing `claim_token`, `environment`, `source` (id, name, type) and `mqtt` (scheme, host, port, bridgeId, username, password, optional topicRoot and path). Non-loopback brokers with credentials require encrypted transport. A valid claim consumes the invitation and closes its listener. To select a particular interface, set `SEENZUS_GATEWAY_PAIR_LAN_IP` to its private IPv4 or Tailscale address before starting the daemon.
+
+An operator-issued LAN invitation can complete the binding on receipt. With an MCP-issued LAN invitation, inspect the proposed broker, bridge and topic in the dashboard or from a separate operator terminal.
+
+```sh
+seenzus-gateway connector bind seenzus --mode lan --operation inspect
+seenzus-gateway connector bind seenzus --mode lan --operation approve --approval-id <id>
+```
+
+Use `reject` to discard the proposal. The approval ID identifies that specific candidate. The scanner sends MQTT credentials directly to seenzus-gateway. An Agent may initiate a relay invitation for a trusted preset. MCP never contacts a supplied custom address. Revoking the initiating Agent's access prevents pending invitations from establishing a binding.
+
+Relay pairing uses Device Flow. Open the QR link on a phone or in a browser. seenzus-gateway polls the same service, validates the single-use authorization and prepares a private candidate. Sync starts only after the server confirms the commit. During an outage, `pending_commit` remains true until confirmation, rejection or expiry. Direct relay commits survive restarts. A claimed browser authorization (`--out-of-band`) requires its original session to stay active. If authorization expires or the result is lost, generate a fresh invitation. Only select `--callback-scope local` or `--callback-scope lan` when explicitly using the legacy callback flow.
+
+### Xiaomi authorization
+
+The Xiaomi login card lets the user select a region and review the pinned installation license on first install. Once accepted, seenzus-gateway supplies the validated language, redirect and network defaults. After login, the initiating Agent receives household choices with their device counts. The browser can close as soon as the handoff appears.
+
+The callback receiver is temporary. It checks the exact hostname, port, path, state and single-use request before forwarding to the local engine. Use `SEENZUS_GATEWAY_XIAOMI_CALLBACK_BIND=loopback` for an existing loopback mapping or an isolated local test. That setting binds 127.0.0.1:8123 and does not advertise a name. In automatic mode, a verified local name and a free listener are needed. A proxy's synthetic 198.18.0.0/15 address alone cannot establish ownership. When automatic delivery is unavailable, paste the new page's address into the original gateway page. Keep that address out of chat and logs.
+
+On a standard Windows installation, automatic delivery requires the callback name to resolve to this machine through a verified local assignment. A locally assigned hostname can use Bonjour on Windows or macOS, or Avahi on Linux. On a Windows PC without an existing assignment, use the paste field on the original login page.
+
+The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) defined by `v2Namespace` in `internal/connector/seenzus/gateway.go`.
+
+### Custom gateway management
+
+Pairing a relay does not grant V2 management rights. The generic `custom` label is always isolated. To trust a specific operator-controlled service, set `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=staging-lab` in the local daemon process environment and restart it. Each comma-separated label must match `^[a-z0-9-]{1,32}$`. Empty lists, malformed entries and the catch-all label disable custom trust. Only approve labels whose relay and broker you control. Trust applies to every binding with that label. MCP, browser and remote callers cannot change this list. Unlisted labels omit `integration_pairing` and receive HTTP 403 for management and LAN grants. All TLS, binding and session checks still apply.

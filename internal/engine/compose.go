@@ -1,0 +1,290 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/neuron-future/seenzus-gateway/deploy"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+var overlay = map[string]string{"mosquitto": "mosquitto", "zigbee2mqtt": "zigbee2mqtt", "matter-server": "matter"}
+var companions = []string{"mosquitto", "zigbee2mqtt", "matter-server"}
+
+type ServiceState struct {
+	Enabled        bool   `json:"enabled"`
+	EntryID        string `json:"entry_id,omitempty"`
+	DisablePending bool   `json:"disable_pending,omitempty"`
+}
+type ServiceStates map[string]ServiceState
+
+func (c *Client) Services() (ServiceStates, error) {
+	s := ServiceStates{}
+	err := config.ReadPrivate(c.Root, "services.json", &s)
+	if errors.Is(err, os.ErrNotExist) {
+		return ServiceStates{}, nil
+	}
+	if s == nil {
+		s = ServiceStates{}
+	}
+	return s, err
+}
+func (c *Client) SaveServices(s ServiceStates) error {
+	return config.WritePrivate(c.Root, "services.json", s)
+}
+func (c *Client) Project() string {
+	key := filepath.Clean(c.Root)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	hash := sha256.Sum256([]byte(key))
+	return "seenzus-gateway-" + hex.EncodeToString(hash[:6])
+}
+
+func DockerPath() (string, error) {
+	if secureDocker() {
+		return trustedDocker(false)
+	}
+	if exe, err := exec.LookPath("docker"); err == nil {
+		return exe, nil
+	}
+	if runtime.GOOS == "windows" {
+		exe := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "DockerDesktop", "resources", "bin", "docker.exe")
+		if _, err := os.Stat(exe); err == nil {
+			return exe, nil
+		}
+	}
+	return "", config.NewError(4, "docker_unavailable", "Docker CLI is unavailable")
+}
+
+// Compose always applies the project selector before command arguments. All
+// resources belong to this data root, including two gateways on the same host.
+func (c *Client) Compose(ctx context.Context, services []string, args ...string) (string, error) {
+	return c.ComposeInput(ctx, nil, services, args...)
+}
+func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []string, args ...string) (string, error) {
+	bin, err := DockerPath()
+	if err != nil {
+		return "", err
+	}
+	base := "compose.base.yml"
+	if config.MachineGateway(c.Root) {
+		if err := deploy.VerifyMachine(c.Deploy); err != nil {
+			return "", err
+		}
+		base = "compose.machine.yml"
+	}
+	argv := []string{"compose", "--project-name", c.Project(), "-f", filepath.Join(c.Deploy, base)}
+	owner := DataOwner()
+	if owner != "" {
+		argv = append(argv, "-f", filepath.Join(c.Deploy, "compose.owner-engine.yml"))
+	}
+	for _, s := range services {
+		suffix, ok := overlay[s]
+		if !ok {
+			return "", errors.New("unknown companion service")
+		}
+		argv = append(argv, "-f", filepath.Join(c.Deploy, "compose."+suffix+".yml"))
+		if s == "mosquitto" && owner != "" {
+			argv = append(argv, "-f", filepath.Join(c.Deploy, "compose.owner-mosquitto.yml"))
+		}
+	}
+	image := config.BuiltinEngine
+	if settings, err := config.Load(c.Root); err == nil && settings.EngineImage != "" {
+		if e := deploy.VerifyUpdate(c.Deploy); e != nil {
+			return "", e
+		}
+		argv = append(argv, "-f", filepath.Join(c.Deploy, "compose.update.yml"))
+		image = settings.EngineImage
+	}
+	cmd, err := DockerCommand(ctx, bin, append(argv, args...)...)
+	if err != nil {
+		return "", err
+	}
+	config.HideWindow(cmd)
+	if cmd.Dir == "" {
+		cmd.Dir = c.Deploy
+	}
+	cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_MANAGED_ENGINE="+image, "SEENZUS_GATEWAY_DATA_DIR="+filepath.ToSlash(c.Root), "SEENZUS_GATEWAY_PORT="+strconv.Itoa(c.EnginePort), "SEENZUS_GATEWAY_MQTT_PORT="+strconv.Itoa(c.BrokerPort))
+	if owner != "" {
+		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
+	}
+	cmd.Stdin = input
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	// The Docker CLI and companion programs can echo configuration on failure.
+	cmd.Stderr = io.Discard
+	if err = cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", config.NewError(4, "compose_failed", "Docker Compose failed; verify Docker, local images, ports and the selected service configuration")
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func (c *Client) Running(ctx context.Context) (bool, error) {
+	id, err := c.Compose(ctx, nil, "ps", "--status", "running", "-q", "seenzus-gateway-engine")
+	return id != "", err
+}
+func (c *Client) Up(ctx context.Context) error {
+	c.ServiceMu.Lock()
+	defer c.ServiceMu.Unlock()
+	if err := os.MkdirAll(filepath.Join(c.Root, "engine"), 0700); err != nil {
+		return err
+	}
+	if err := c.EnsureReadableData(ctx); err != nil {
+		return err
+	}
+	if err := c.prepareTemplate(ctx); err != nil {
+		return err
+	}
+	if config.MachineGateway(c.Root) {
+		// This service cannot reach any host port or external interface. The
+		// runtime entrypoint independently requires durable owner state.
+		if _, err := c.Compose(ctx, nil, "run", "--rm", "--no-deps", "-T", "seenzus-gateway-init"); err != nil {
+			return err
+		}
+	}
+	states, err := c.Services()
+	if err != nil {
+		return err
+	}
+	var overlays []string
+	for _, s := range companions {
+		if states[s].Enabled && !states[s].DisablePending {
+			overlays = append(overlays, s)
+		}
+	}
+	_, err = c.Compose(ctx, overlays, "up", "--detach")
+	// Detached startup gives no guarantee that a companion stayed running.
+	c.Companions.Changed(nil)
+	return err
+}
+func (c *Client) Down(ctx context.Context) error {
+	c.ServiceMu.Lock()
+	defer c.ServiceMu.Unlock()
+	_, err := c.Compose(ctx, companions, "down", "--remove-orphans")
+	if err != nil {
+		c.Companions.Changed(nil)
+	} else {
+		c.Companions.Changed(companionSet(nil))
+	}
+	return err
+}
+
+// ProjectRunning includes companions and one-off containers even when the
+// engine container has already exited or was removed independently.
+func (c *Client) ProjectRunning(ctx context.Context) (bool, error) {
+	services, err := c.RunningServices(ctx)
+	return len(services) > 0, err
+}
+
+func (c *Client) RunningServices(ctx context.Context) ([]string, error) {
+	bin, err := DockerPath()
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := DockerCommand(ctx, bin, "ps", "--filter", "label=com.docker.compose.project="+c.Project(), "--format", `{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}`)
+	if err != nil {
+		return nil, err
+	}
+	config.HideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, config.NewError(4, "docker_unavailable", "Cannot inspect the gateway's running containers")
+	}
+	return parseServices(string(out))
+}
+func parseServices(raw string) ([]string, error) {
+	var result []string
+	for _, line := range strings.Fields(raw) {
+		cols := strings.Split(line, "|")
+		if len(cols) != 3 || !strings.EqualFold(cols[1], "false") || cols[2] != "running" || !knownService(cols[0]) || slices.Contains(result, cols[0]) {
+			return nil, config.NewError(4, "unknown_project_container", "This Compose project contains an unrecognized container or lifecycle state; quiesce it before backup or restore")
+		}
+		result = append(result, cols[0])
+	}
+	slices.Sort(result)
+	return result, nil
+}
+func knownService(name string) bool {
+	_, ok := overlay[name]
+	return name == "seenzus-gateway-engine" || ok
+}
+func (c *Client) StartOnly(ctx context.Context, names []string) error {
+	c.ServiceMu.Lock()
+	defer c.ServiceMu.Unlock()
+	if len(names) == 0 {
+		return nil
+	}
+	var overlays []string
+	for i, name := range names {
+		if !knownService(name) || slices.Contains(names[:i], name) {
+			return errors.New("invalid service set")
+		}
+		if name != "seenzus-gateway-engine" {
+			overlays = append(overlays, name)
+		}
+	}
+	_, err := c.Compose(ctx, overlays, append([]string{"up", "--detach", "--no-deps"}, names...)...)
+	return err
+}
+
+// The packaged template remains authoritative. M1 adds the history API for
+// device history. Publish the file only if no user configuration exists.
+func (c *Client) prepareTemplate(ctx context.Context) error {
+	path := filepath.Join(c.Root, "engine", "configuration.yaml")
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	source, err := c.Compose(ctx, nil, "run", "--rm", "--no-deps", "-T", "--entrypoint", "cat", "seenzus-gateway-engine", "/usr/local/share/seenzus-gateway/configuration.yaml")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".seenzus-gateway-template-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = io.WriteString(tmp, source+"\nhistory:\n")
+	if err == nil {
+		err = tmp.Sync()
+	}
+	ce := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if ce != nil {
+		return ce
+	}
+	// A competing owner that created the final file keeps it unchanged.
+	if err = os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+func (c *Client) ServiceRunning(ctx context.Context, s string) (bool, error) {
+	if _, ok := overlay[s]; !ok {
+		return false, fmt.Errorf("unknown companion service")
+	}
+	id, err := c.Compose(ctx, []string{s}, "ps", "--status", "running", "-q", s)
+	return id != "", err
+}

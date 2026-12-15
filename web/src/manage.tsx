@@ -1,0 +1,654 @@
+import { tr } from "./i18n";
+import { useEffect, useState } from "preact/hooks";
+import {
+  Archive,
+  ArrowRight,
+  ClipboardList,
+  DatabaseBackup,
+  ChevronRight,
+  KeyRound,
+  Link2,
+  Plus,
+  Server,
+  Terminal,
+} from "lucide-preact";
+import {
+  api,
+  command,
+  date,
+  message,
+  serviceHint,
+  serviceName,
+  type Audit,
+  type Backup,
+  type Connector,
+  type Service,
+  type Token,
+} from "./api";
+import { PairPanel } from "./pair";
+import { CopyButton, Dot, Empty, Modal, Notice, Switch } from "./ui";
+
+export type Confirmation = {
+  title: () => string;
+  description: () => string;
+  label: () => string;
+  run: () => Promise<void>;
+};
+export function Confirm({
+  item,
+  close,
+}: {
+  item: Confirmation;
+  close: () => void;
+}) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  return (
+    <Modal
+      title={item.title()}
+      close={() => {
+        if (!busy) close();
+      }}
+    >
+      <p>{item.description()}</p>
+      <Notice text={error} />
+      <div class="actions end">
+        <button class="btn" disabled={busy} onClick={close}>
+          {tr("取消", "Cancel")}
+        </button>
+        <button
+          class="danger"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await item.run();
+              close();
+            } catch (e) {
+              setError(message(e));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? tr("执行中…", "Working…") : item.label()}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+export function AgentGuide({
+  close,
+  access,
+}: {
+  close: () => void;
+  access: () => void;
+}) {
+  const phrases = [
+    tr("帮我接入米家设备", "Connect my Xiaomi Home devices"),
+    tr("帮我开启本地 Mosquitto 并接入 MQTT", "Start Mosquitto locally and connect MQTT"),
+    tr("列出当前可接入的第三方集成", "List available third-party integrations"),
+  ];
+  return (
+    <Modal title={tr("通过 Agent 添加", "Add via agent")} close={close}>
+      <p>
+        {tr("复制一条口令，发送给已连接 seenzus-gateway 的 Agent。需要授权时，Agent 会发来专属链接。", "Copy a prompt and send it to an agent connected to seenzus-gateway. If authorization is needed, the agent will send you a private link.")}
+      </p>
+      <div class="agent-phrases">
+        {phrases.map((p) => (
+          <div key={p}>
+            <span>{p}</span>
+            <CopyButton value={p} label={tr("复制口令", "Copy prompt")} />
+          </div>
+        ))}
+      </div>
+      <div class="actions">
+        <button class="primary" onClick={access}>
+          {tr("Agent / MCP 接入", "Connect an agent via MCP")} <ArrowRight size={15} />
+        </button>
+        <CopyButton
+          value="seenzus-gateway mcp config --client codex"
+          label={tr("复制配置命令", "Copy setup command")}
+        />
+      </div>
+    </Modal>
+  );
+}
+export function ServicePanel({
+  svc,
+  admin,
+  toggle,
+  revision,
+}: {
+  svc: Service;
+  admin: boolean;
+  toggle: () => void;
+  revision: number;
+}) {
+  const eventText: Record<string, string> = {
+    service_message: tr("服务消息", "Service message"),
+    listening: tr("开始监听", "Listening"),
+    starting: tr("正在启动", "Starting"),
+    stopping: tr("正在停止", "Stopping"),
+    warning: tr("警告", "Warning"),
+    error: tr("错误", "Error"),
+    client_connected: tr("客户端已连接", "Client connected"),
+    client_disconnected: tr("客户端已断开", "Client disconnected"),
+  };
+  const [rows, setRows] = useState<{ time?: string; event: string }[]>([]),
+    [error, setError] = useState("");
+  useEffect(() => {
+    const c = new AbortController();
+    command<typeof rows>(
+      "service",
+      "logs",
+      { id: svc.name, limit: 30 },
+      c.signal,
+    )
+      .then((v) => {
+        setRows(v);
+        setError("");
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) setError(message(e));
+      });
+    return () => c.abort();
+  }, [svc.name, revision]);
+  return (
+    <>
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">
+            <Server size={14} />
+            {tr("本地伴随服务", "Local services")}
+          </span>
+          <h1>{serviceName(svc.name)}</h1>
+          <p>{serviceHint(svc.name)}</p>
+        </div>
+      </div>
+      <section class="panel pad">
+        <div class="line">
+          <span class="stack">
+            <strong>{tr("启用服务", "Enable service")}</strong>
+            <small>
+              <Dot tone={svc.running && !svc.running_unknown ? "good" : "muted"} />
+              {svc.disable_pending
+                ? tr("正在停用", "Disabling")
+                : svc.running_unknown
+                  ? tr("运行状态待确认", "Checking status")
+                  : svc.running
+                    ? tr("正在运行", "Running")
+                    : tr("已停止", "Stopped")}
+            </small>
+          </span>
+          <Switch
+            value={svc.enabled}
+            disabled={!admin}
+            onChange={toggle}
+            label={tr("启用服务", "Enable service")}
+          />
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>
+            <Terminal size={17} />
+            {tr("近期服务日志", "Recent service logs")}
+          </h2>
+        </div>
+        <Notice text={error} />
+        {rows.length ? (
+          <ul class="events">
+            {rows
+              .slice()
+              .reverse()
+              .map((r, i) => (
+                <li key={i}>
+                  <time>{date(r.time, true)}</time>
+                  <span>{eventText[r.event] || r.event}</span>
+                </li>
+              ))}
+          </ul>
+        ) : (
+          !error && <Empty>{tr("暂无服务日志", "No service logs yet")}</Empty>
+        )}
+      </section>
+    </>
+  );
+}
+export function AccessPanel({
+  connector,
+  openRequest,
+  admin,
+  confirm,
+  refresh,
+}: {
+  connector: Connector;
+  openRequest: number;
+  admin: boolean;
+  confirm: (c: Confirmation) => void;
+  refresh: () => void;
+}) {
+  const [pairing, setPairing] = useState(openRequest > 0);
+  useEffect(() => {
+    if (openRequest) setPairing(true);
+  }, [openRequest]);
+  const [tokens, setTokens] = useState<Token[]>([]),
+    [modal, setModal] = useState(false),
+    [secret, setSecret] = useState(""),
+    [show, setShow] = useState(false),
+    [error, setError] = useState(""),
+    [formError, setFormError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const address = location.origin + "/mcp";
+  const config = JSON.stringify(
+    {
+      mcpServers: {
+        "seenzus-gateway": {
+          type: "http",
+          url: address,
+          headers: { Authorization: "Bearer <SEENZUS_GATEWAY_AGENT_TOKEN>" },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  async function load() {
+    if (!admin) return;
+    try {
+      setTokens((await api<Token[]>("tokens", { action: "list" })) || []);
+      setError("");
+    } catch (e) {
+      setError(message(e));
+    }
+  }
+  useEffect(() => {
+    void load();
+  }, [admin]);
+  function close() {
+    setModal(false);
+    setSecret("");
+    setShow(false);
+    setFormError("");
+  }
+  return (
+    <>
+      <div class="page-head">
+        <div>
+          <h1>{tr("seenzus 与 Agent 接入", "seenzus & agents")}</h1>
+        </div>
+      </div>
+      <Notice text={error} />
+      <section class="panel">
+        <div class="panel-head">
+          <h2>
+            <Link2 size={17} />
+            {tr("seenzus 连接器", "seenzus connector")}
+          </h2>
+          <span class="pill">
+            <Dot tone={connector.connected ? "good" : "muted"} />
+            {connector.pending_commit ? tr("等待确认", "Awaiting confirmation") : connector.pending_cleanup
+              ? tr("等待解绑", "Unpairing")
+              : connector.connected
+                ? tr("已连接", "Connected")
+                : connector.bound
+                  ? tr("未连接", "Disconnected")
+                  : tr("未绑定", "Not paired")}
+          </span>
+        </div>
+        <div class="pad line">
+          <div class="stack">
+            <strong>
+              {connector.bound
+                ? [connector.environment, connector.world_name].filter(Boolean).join(" · ") || tr("已绑定", "Paired")
+                : connector.machine_name || tr("本机网关", "Local gateway")}
+            </strong>
+            <small>
+              {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("将本机设备接入 seenzus", "Connect local devices to seenzus")}
+            </small>
+            {connector.bound && (
+              <small>
+                {connector.source_name && connector.source_name + " · "}
+                {tr("已同步", "Synced")} {connector.device_count ?? 0} {tr("台设备", connector.device_count === 1 ? "device" : "devices")}
+                {connector.connected && typeof connector.heartbeat_seconds === "number" &&
+                  tr(" · 心跳 ", " · heartbeat ") + connector.heartbeat_seconds + tr(" 秒前", connector.heartbeat_seconds === 1 ? " second ago" : " seconds ago")}
+              </small>
+            )}
+          </div>
+          {admin && !connector.pending_commit &&
+            (connector.bound ? (
+              <button
+                class="btn"
+                onClick={() =>
+                  confirm({
+                    title: () => tr("解绑 seenzus", "Unpair from seenzus"),
+                    description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
+                    label: () => tr("确认解绑", "Confirm unpairing"),
+                    run: async () => {
+                      await command("connector", "unbind", {
+                        kind: "seenzus",
+                        yes: true,
+                      });
+                      refresh();
+                    },
+                  })
+                }
+              >
+                {tr("解除绑定", "Unpair")}
+              </button>
+            ) : (
+              <button
+                class="primary"
+                onClick={() => setPairing((v) => !v)}
+                aria-expanded={pairing}
+              >
+                {pairing ? tr("收起配对", "Hide pairing") : tr("绑定 seenzus", "Pair with seenzus")}{" "}
+                <ChevronRight size={14} />
+              </button>
+            ))}
+        </div>
+        {pairing && !connector.bound && admin && (
+          <PairPanel
+            machineName={connector.machine_name}
+            bound={() => {
+              setPairing(false);
+              refresh();
+            }}
+          />
+        )}
+      </section>
+      <section class="panel" id="mcp-access">
+        <div class="panel-head">
+          <h2>
+            <Terminal size={17} />
+            {tr("MCP 接入", "MCP setup")}
+          </h2>
+        </div>
+        <div class="pad stack">
+          <label>{tr("服务地址", "Service URL")}</label>
+          <div class="codebox">
+            <code>{address}</code>
+            <CopyButton value={address} />
+          </div>
+          <details>
+            <summary>{tr("客户端配置", "Client configuration")}</summary>
+            <pre>{config}</pre>
+            <CopyButton value={config} label={tr("复制配置", "Copy configuration")} />
+          </details>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>
+            <KeyRound size={17} />
+            {tr("Agent 令牌", "Agent tokens")}
+          </h2>
+          {admin && (
+            <button class="btn small" onClick={() => setModal(true)}>
+              <Plus size={14} />
+              {tr("签发令牌", "Issue token")}
+            </button>
+          )}
+        </div>
+        {admin ? (
+          tokens.length ? (
+            tokens.map((t) => (
+              <div class="list-row" key={t.id}>
+                <span class="tile">
+                  <KeyRound size={16} />
+                </span>
+                <span class="fill">
+                  <strong>{t.name}</strong>
+                  <small>
+                    {t.scope === "admin" ? tr("管理员", "Administrator") : tr("只读", "Read-only")} ·{" "}
+                    {t.expires_at ? tr("到期 ", "Expires ") + date(t.expires_at) : tr("长期有效", "No expiration")}
+                  </small>
+                </span>
+                <button
+                  class="btn small"
+                  onClick={() =>
+                    confirm({
+                      title: () => tr("吊销令牌", "Revoke token"),
+                      description: () =>
+                        tr("使用「", "Apps using “") + t.name + tr("」的应用将失去访问权限。", "” will lose access."),
+                      label: () => tr("确认吊销", "Confirm revocation"),
+                      run: async () => {
+                        await api("tokens", { action: "revoke", id: t.id });
+                        await load();
+                      },
+                    })
+                  }
+                >
+                  {tr("吊销", "Revoke")}
+                </button>
+              </div>
+            ))
+          ) : (
+            <Empty>{tr("尚未签发 Agent 令牌", "No agent tokens yet")}</Empty>
+          )
+        ) : (
+          <Empty>{tr("需要管理员权限查看和管理令牌", "Administrator access is required to view and manage tokens.")}</Empty>
+        )}
+      </section>
+      {modal && (
+        <Modal
+          title={secret ? tr("保存新令牌", "Save your new token") : tr("签发 Agent 令牌", "Issue agent token")}
+          close={() => {
+            if (!busy) close();
+          }}
+        >
+          {secret ? (
+            <>
+              <p>{tr("此密钥仅展示一次。请复制到客户端的凭据设置中。", "This token is shown only once. Copy it to your client's credential settings.")}</p>
+              <input
+                aria-label={tr("新令牌", "New token")}
+                readOnly
+                type={show ? "text" : "password"}
+                value={secret}
+                autoComplete="off"
+              />
+              <div class="actions">
+                <button class="btn" onClick={() => setShow(!show)}>
+                  {show ? tr("隐藏", "Hide") : tr("显示", "Show")}
+                </button>
+                <CopyButton value={secret} />
+                <button class="primary" onClick={close}>
+                  {tr("完成", "Done")}
+                </button>
+              </div>
+            </>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const f = new FormData(e.currentTarget);
+                setBusy(true);
+                setFormError("");
+                try {
+                  const dateValue = String(f.get("expires") || "");
+                  const v = await api<{ token: string }>("tokens", {
+                    action: "issue",
+                    name: f.get("name"),
+                    scope: f.get("scope"),
+                    ...(dateValue
+                      ? { expires_at: new Date(dateValue).toISOString() }
+                      : {}),
+                  });
+                  setSecret(v.token);
+                  await load();
+                } catch (err) {
+                  setFormError(message(err));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <label>
+                {tr("名称", "Name")}
+                <input
+                  name="name"
+                  required
+                  maxLength={80}
+                  placeholder={tr("例如，桌面助手", "For example, Desktop assistant")}
+                />
+              </label>
+              <label>
+                {tr("权限", "Access")}
+                <select name="scope">
+                  <option value="read_only">{tr("只读", "Read-only")}</option>
+                  <option value="admin">{tr("管理员", "Administrator")}</option>
+                </select>
+              </label>
+              <label>
+                {tr("到期日期", "Expiration date")} <small>{tr("可选", "Optional")}</small>
+                <input type="datetime-local" name="expires" />
+              </label>
+              <Notice text={formError} />
+              <button class="primary" disabled={busy}>
+                {tr("签发令牌", "Issue token")}
+              </button>
+            </form>
+          )}
+        </Modal>
+      )}
+    </>
+  );
+}
+export function LogsPanel({
+  audit,
+  admin,
+  confirm,
+  revision,
+}: {
+  audit: Audit[];
+  admin: boolean;
+  confirm: (c: Confirmation) => void;
+  revision: number;
+}) {
+  const [backups, setBackups] = useState<Backup[]>([]),
+    [error, setError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [tick, setTick] = useState(0);
+  useEffect(() => {
+    const c = new AbortController();
+    command<Backup[]>("backup", "list", {}, c.signal)
+      .then((v) => {
+        setBackups(v || []);
+        setError("");
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) setError(message(e));
+      });
+    return () => c.abort();
+  }, [tick, revision]);
+  return (
+    <>
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">
+            <ClipboardList size={14} />
+            {tr("网关维护", "Gateway maintenance")}
+          </span>
+          <h1>{tr("实时日志与备份", "Logs & backups")}</h1>
+          <p>{tr("查看近期操作，创建和恢复统一快照。", "Review recent activity and create or restore gateway snapshots.")}</p>
+        </div>
+      </div>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>
+            <Terminal size={17} />
+            {tr("近期操作", "Recent activity")}
+          </h2>
+          <span class="subtle">{tr("自动刷新", "Auto-refresh")}</span>
+        </div>
+        {audit.length ? (
+          <ul class="events">
+            {audit.slice(0, 30).map((a, i) => (
+              <li key={i}>
+                <time>{date(a.time, true)}</time>
+                <code>
+                  {a.group} / {a.action}
+                </code>
+                <span>
+                  <Dot tone={a.ok ? "good" : "warn"} />
+                  {a.ok ? tr("成功", "Success") : tr("失败", "Failed")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <Empty>{tr("暂无操作记录", "No activity yet")}</Empty>
+        )}
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>
+            <DatabaseBackup size={17} />
+            {tr("网关快照", "Gateway snapshots")}
+          </h2>
+          {admin && (
+            <button
+              class="btn small"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await command("backup", "create", { yes: true });
+                  setTick((x) => x + 1);
+                } catch (e) {
+                  setError(message(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Plus size={14} />
+              {busy ? tr("正在创建…", "Creating…") : tr("创建快照", "Create snapshot")}
+            </button>
+          )}
+        </div>
+        <Notice text={error} />
+        {backups.length
+          ? backups.map((b) => (
+              <div class="list-row" key={b.id}>
+                <span class="tile">
+                  <Archive size={16} />
+                </span>
+                <div class="fill">
+                  <strong>{date(b.created)}</strong>
+                  <small>
+                    {b.id} · {(b.bytes / 1048576).toFixed(2)} MiB
+                  </small>
+                </div>
+                {admin && (
+                  <button
+                    class="btn small"
+                    onClick={() =>
+                      confirm({
+                        title: () => tr("恢复网关快照", "Restore gateway snapshot"),
+                        description: () =>
+                          tr("当前配置和设备数据将被快照「", "Replace the current settings and device data with snapshot “") +
+                          b.id +
+                          tr("」替换。服务将按快照状态重新启动。", "”? Services will restart according to the snapshot."),
+                        label: () => tr("确认恢复", "Confirm restore"),
+                        run: async () => {
+                          await command("backup", "restore", {
+                            id: b.id,
+                            yes: true,
+                          });
+                          setTick((x) => x + 1);
+                        },
+                      })
+                    }
+                  >
+                    {tr("恢复", "Restore")}
+                  </button>
+                )}
+              </div>
+            ))
+          : !error && <Empty>{tr("尚未创建快照", "No snapshots yet")}</Empty>}
+      </section>
+    </>
+  );
+}

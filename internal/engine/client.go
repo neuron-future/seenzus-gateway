@@ -1,0 +1,158 @@
+// Package engine owns the local engine transport and its Compose project.
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+type Client struct {
+	Root, Deploy           string
+	EnginePort, BrokerPort int
+	base                   string
+	http                   *http.Client
+	tokenMu                sync.RWMutex
+	token                  string
+	// Serialize credential transitions even when several requests arrive at boot.
+	onboardMu  sync.Mutex
+	ServiceMu  sync.Mutex
+	Companions *CompanionView // daemon display only, installed before serving
+	FlowMu     sync.Mutex
+}
+
+func New(root, deploy string, enginePort, brokerPort int) *Client {
+	if p, err := filepath.Abs(root); err == nil {
+		root = p
+	}
+	if p, err := filepath.Abs(deploy); err == nil {
+		deploy = p
+	}
+	// Requests and bearer credentials stay on the loopback connection.
+	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext, IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 8}
+	if config.ExternalEngine(root) {
+		transport.DialContext = config.SocketDial
+	}
+	return &Client{Root: root, Deploy: deploy, EnginePort: enginePort, BrokerPort: brokerPort, base: "http://127.0.0.1:" + strconv.Itoa(enginePort), http: &http.Client{Transport: transport, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+type HTTPError struct{ Status int }
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("engine HTTP %d", e.Status) }
+func StatusIs(err error, status int) bool {
+	var h *HTTPError
+	return errors.As(err, &h) && h.Status == status
+}
+
+func (c *Client) setToken(t string) { c.tokenMu.Lock(); c.token = t; c.tokenMu.Unlock() }
+func (c *Client) credentials() (string, error) {
+	c.tokenMu.RLock()
+	t := c.token
+	c.tokenMu.RUnlock()
+	if t != "" {
+		return t, nil
+	}
+	var s authState
+	if err := config.ReadPrivate(c.Root, "engine.json", &s); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", config.NewError(4, "engine_uninitialized", "Local engine credentials are not ready")
+		}
+		return "", err
+	}
+	if s.Token == "" {
+		return "", config.NewError(4, "engine_uninitialized", "Local engine initialization is incomplete")
+	}
+	// Do not cache a disk read over a concurrently refreshed session.
+	return s.Token, nil
+}
+func (c *Client) REST(ctx context.Context, method, path string, body any) (any, error) {
+	token, err := c.credentials()
+	if err != nil {
+		return nil, err
+	}
+	return c.request(ctx, method, path, body, token)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body any, token string) (any, error) {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return nil, errors.New("invalid engine request path")
+	}
+	var reader io.Reader
+	var mime string
+	switch v := body.(type) {
+	case nil:
+	case url.Values:
+		reader = strings.NewReader(v.Encode())
+		mime = "application/x-www-form-urlencoded"
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, errors.New("invalid request data")
+		}
+		reader = bytes.NewReader(b)
+		mime = "application/json"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
+	if err != nil {
+		return nil, errors.New("invalid engine request")
+	}
+	if mime != "" {
+		req.Header.Set("Content-Type", mime)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, config.NewError(4, "engine_unavailable", "Local engine API is unavailable")
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return nil, &HTTPError{res.StatusCode}
+	}
+	if res.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	var result any
+	err = json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(&result)
+	if errors.Is(err, io.EOF) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("invalid engine response")
+	}
+	return result, nil
+}
+
+func stringField(v any, key string) string {
+	obj, _ := v.(map[string]any)
+	s, _ := obj[key].(string)
+	return s
+}
+func wait(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

@@ -1,0 +1,148 @@
+package config
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// ValidateSystemData gates both system installation and every daemon start,
+// before recovery, setup, or evaluation of any existing Compose templates.
+func ValidateSystemData(root string) error {
+	const target = "/var/lib/seenzus-gateway"
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	if abs != target {
+		if real, e := filepath.EvalSymlinks(abs); e == nil && real == target {
+			return errors.New("system data cannot be accessed through a link")
+		}
+		return nil
+	}
+	if ExternalEngine(root) {
+		return nil
+	}
+	for _, dir := range []string{"/", "/var", "/var/lib"} {
+		info, e := os.Lstat(dir)
+		if e != nil || !info.IsDir() || !systemOwner(info) {
+			return errors.New("system data parent must be root-owned and protected")
+		}
+	}
+	// The installer receipt and lock are siblings of the binary, outside
+	// the data tree. They must never inherit the runtime exception.
+	for _, path := range []string{"/usr/local/bin/seenzus-gateway.install.json", "/usr/local/bin/seenzus-gateway.install.json.lock"} {
+		st, e := os.Lstat(path)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil || !st.Mode().IsRegular() || !systemOwner(st) {
+			return errors.New("unsafe system installation receipt or lock")
+		}
+	}
+	return validateSystemTree(abs)
+}
+
+func systemOwner(info fs.FileInfo) bool {
+	s, ok := info.Sys().(*syscall.Stat_t)
+	return ok && s.Uid == 0 && info.Mode().Perm()&0022 == 0 &&
+		(info.IsDir() || info.Mode().IsRegular() && s.Nlink == 1)
+}
+
+func validateSystemTree(root string) error {
+	return validateSystemTreeWith(root, filepath.WalkDir)
+}
+
+var errRuntimeMoved = errors.New("container runtime entry disappeared during validation")
+
+// Retry a fresh enumeration, never turn a missed check into an admission.
+func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		err := inspectSystemTree(root, walk)
+		if err != errRuntimeMoved {
+			return err
+		}
+	}
+	return errRuntimeMoved
+}
+
+func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) error {
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || !systemOwner(info) || info.Mode().Perm()&0077 != 0 {
+		return errors.New("system gateway data must be a root-owned private directory (0700); migrate to a fresh directory offline")
+	}
+	var mount uint64
+	err = walk(root, func(path string, d fs.DirEntry, walkErr error) error {
+		// Only these two bind mounts contain files created by container
+		// users. Never relax the host's credentials, receipts or templates.
+		rel, e := filepath.Rel(root, path)
+		if e != nil {
+			return e
+		}
+		top, _, child := strings.Cut(rel, "/")
+		runtimeData := top == "mosquitto" || top == "engine"
+		lookupError := func(err error) error {
+			if runtimeData && child && errors.Is(err, fs.ErrNotExist) {
+				return errRuntimeMoved
+			}
+			return err
+		}
+		if walkErr != nil {
+			return lookupError(walkErr)
+		}
+		st, e := d.Info()
+		if e != nil {
+			return lookupError(e)
+		}
+		if runtimeData {
+			stat, ok := st.Sys().(*syscall.Stat_t)
+			if !ok || st.Mode().Perm()&0002 != 0 ||
+				(!st.IsDir() && (rel == top || !st.Mode().IsRegular() || stat.Nlink != 1)) {
+				return fmt.Errorf("unsafe container runtime data: %s", path)
+			}
+		} else if !systemOwner(st) {
+			return fmt.Errorf("unsafe system data ownership or permissions: %s", path)
+		}
+		var attr unix.Statx_t
+		if e := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &attr); e != nil {
+			return lookupError(e)
+		}
+		if attr.Mask&unix.STATX_MNT_ID == 0 {
+			return errors.New("cannot verify system mount boundary")
+		}
+		if path == root {
+			mount = attr.Mnt_id
+		}
+		if mount != attr.Mnt_id {
+			return errors.New("unexpected mount in system data")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	stamp, _ := os.ReadFile(filepath.Join(root, ".seenzus-gateway-installed-data"))
+	if string(stamp) == fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\n/usr/local/bin/seenzus-gateway"))) {
+		return nil
+	}
+	// Reviewed imports are never marked as installer-owned for --purge-data.
+	approved, _ := os.ReadFile(filepath.Join(root, ".seenzus-gateway-system-reviewed"))
+	if string(approved) == "reviewed-system-import-v1\n" {
+		return nil
+	}
+	return errors.New("unmanaged system data: migrate offline into a new root-only directory and review its configuration, credentials and deploy templates before explicit approval")
+}

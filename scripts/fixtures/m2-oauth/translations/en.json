@@ -1,0 +1,12 @@
+{
+  "config": {
+    "step": {
+      "homes_select": {
+        "title": "Select households",
+        "data": {
+          "home_infos": "Households"
+        }
+      }
+    }
+  }
+}

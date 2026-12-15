@@ -1,0 +1,144 @@
+#!/bin/sh
+set -eu
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+scope=user
+client=
+mode=
+binary=
+url=
+digest=
+engine_image=
+package=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+dry=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --binary-path) binary=$2; shift ;;
+        --release-url) url=$2; shift ;;
+        --sha256) digest=$2; shift ;;
+        --engine-image) engine_image=$2; shift ;;
+        --client) client=$2; shift ;;
+        --scope) scope=$2; shift ;;
+        --dry-run) dry=--dry-run ;;
+        --read-only) mode=--read-only ;;
+        --yes) ;;
+        *) fail "Unknown option: $1" ;;
+    esac
+    shift
+done
+case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) target=darwin-arm64 ;;
+    Linux:x86_64) target=linux-amd64 ;;
+    Linux:aarch64|Linux:arm64) target=linux-arm64 ;;
+    *) fail "No release for this OS and architecture." ;;
+esac
+case "$scope" in
+    user) ;;
+    system)
+        [ "$target" != darwin-arm64 ] || fail "macOS uses a per-user LaunchAgent."
+        [ -z "$client" ] || fail "Register MCP separately as the intended user."
+        if [ -z "$dry" ] && [ "$(id -u)" != 0 ]; then fail "System installation requires root."; fi
+        ;;
+    *) fail "Use --scope user or --scope system." ;;
+esac
+case "$client" in
+    codex|claude|agy|cursor|all) ;;
+    '') [ -z "$mode" ] || fail "--read-only requires --client." ;;
+    *) fail "Unknown MCP client." ;;
+esac
+if [ -n "$url" ]; then
+    [ -z "$binary" ] && [ -n "$digest" ] || fail "Specify only --release-url and a trusted --sha256."
+    case "$url" in *[!A-Za-z0-9_./:-]*) fail "Invalid release URL." ;; esac
+    printf '%s\n' "$url" | grep -Eq "^https://github[.]com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/releases/download/[A-Za-z0-9_.-]+/seenzus-gateway-$target$" || fail "Use the GitHub Release binary for $target."
+elif [ -z "$binary" ]; then
+    binary="$package/seenzus-gateway"
+    if [ -z "$digest" ]; then
+        digest=$(awk 'NR == 1 && NF == 2 && $2 == "seenzus-gateway" { print $1 } END { if (NR != 1) exit 1 }' "$package/SHA256SUMS.txt")
+        [ -n "$digest" ] || fail "Missing package checksum."
+    fi
+fi
+if [ -n "$digest" ]; then
+    case "$digest" in *[!0-9a-fA-F]*) fail "Invalid SHA-256." ;; esac
+    [ "$(printf %s "$digest" | wc -c)" -eq 64 ] || fail "Invalid SHA-256."
+fi
+if [ -n "$dry" ] && [ -n "$url" ]; then
+    printf 'Preview: verify %s, install %s autostart, client=%s %s\n' "$target" "$scope" "$client" "$mode"
+    exit 0
+fi
+if [ -n "$digest" ]; then
+    # Run the exact verified bytes from a private directory, even when the
+    # original archive was extracted to a shared or replaceable location.
+    temp=$(mktemp -d /tmp/seenzus-gateway-install.XXXXXXXX)
+    trap 'rm -f "$temp/seenzus-gateway"; rmdir "$temp"' EXIT
+    trap 'exit 1' INT HUP TERM
+    if [ -n "$url" ]; then
+        curl -q --proto '=https' --proto-redir '=https' --max-time 180 -fsSL -o "$temp/seenzus-gateway" "$url"
+    else
+        [ -f "$binary" ] && [ ! -L "$binary" ] || fail "A regular local executable is required."
+        cat < "$binary" > "$temp/seenzus-gateway"
+    fi
+    binary="$temp/seenzus-gateway"
+fi
+case "$binary" in /*) ;; *) binary="$PWD/$binary" ;; esac
+[ -f "$binary" ] && [ ! -L "$binary" ] || fail "A regular local executable is required."
+if [ -n "$digest" ]; then
+    if command -v sha256sum >/dev/null; then actual=$(sha256sum < "$binary")
+    else actual=$(shasum -a 256 < "$binary"); fi
+    expected=$(printf %s "$digest" | tr A-F a-f)
+    [ "$(printf '%s' "$actual" | cut -c1-64)" = "$expected" ] || fail "SHA-256 mismatch."
+    chmod 700 "$binary"
+fi
+[ -x "$binary" ] || fail "Set executable permissions on the trusted local binary first."
+
+if [ -z "$dry" ]; then
+    docker info --format '{{.ServerVersion}}' >/dev/null || fail "Start Docker first."
+    docker compose version >/dev/null || fail "Install Docker Compose first."
+    engine=seenzus-gateway-engine:2026.12.1
+    local_image=$(docker image ls --quiet "$engine")
+    if [ -z "$local_image" ]; then
+        if [ -z "$engine_image" ] && [ -f "$package/engine-image.txt" ]; then
+            engine_image=$(cat "$package/engine-image.txt")
+            [ -n "$engine_image" ] || fail "Empty engine reference."
+        fi
+        if [ -n "$engine_image" ]; then
+            case "$engine_image" in *[!a-z0-9_./:@-]*) fail "Invalid engine reference." ;; esac
+            printf '%s\n' "$engine_image" | grep -Eq '^ghcr[.]io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}$' || fail "Use a pinned GHCR engine digest."
+            docker pull "$engine_image"
+            refs=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$engine_image")
+            printf '%s\n' "$refs" | grep -Fxq "$engine_image" || fail "Engine digest mismatch."
+            docker image tag "$engine_image" "$engine"
+        elif [ -z "$url" ] && [ -f "$package/engine/Dockerfile" ]; then
+            docker build -t "$engine" -f "$package/engine/Dockerfile" "$package"
+        else
+            fail "Use a complete ZIP or pass --engine-image with a trusted digest."
+        fi
+    fi
+    docker image inspect "$engine" --format '{{.Id}}' >/dev/null
+fi
+"$binary" install --scope "$scope" --yes $dry
+if [ -z "$dry" ]; then
+    if [ "$scope" = system ]; then export SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway; fi
+    ready=
+    attempt=0
+    while [ "$attempt" -lt 240 ]; do
+        attempt=$((attempt + 1))
+        if curl -q --noproxy '*' --max-time 4 -fsS http://127.0.0.1:9792/ 2>/dev/null | grep -q '<title>seenzus-gateway' &&
+           status=$("$binary" status --target local --json) &&
+           printf '%s\n' "$status" | grep -q '"engine":{"managed":true'; then
+            ready=1
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$ready" ] || fail "Startup timed out. Run seenzus-gateway doctor --target local."
+fi
+if [ -n "$client" ]; then
+    "$binary" agent install --client "$client" --yes $mode $dry
+fi
+if [ -z "$dry" ]; then
+    printf 'seenzus-gateway ready at http://127.0.0.1:9792/\n'
+    if [ -n "$client" ]; then printf 'MCP and skill installed for %s. Restart the client.\n' "$client"; fi
+    printf 'Uninstall with scripts/uninstall.sh --yes --scope %s and the same --client selection.\n' "$scope"
+fi

@@ -1,0 +1,473 @@
+package authsession
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf16"
+
+	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/flow"
+)
+
+// A remote session belongs to exactly one running binding and one cloud
+// conversation. Only immutable, allowlisted snapshots cross the MQTT boundary.
+// A status read never waits behind an engine restart.
+type remoteSession struct {
+	binding      context.Context
+	snapshot     atomic.Pointer[object]
+	approved     bool
+	submitted    bool
+	inputsMu     sync.Mutex
+	inputsClosed bool
+	inputs       map[string]struct{}
+	homes        []Option
+}
+
+func (m *Manager) Changes() <-chan struct{} { return m.remoteChanges }
+
+func (m *Manager) remoteChanged() {
+	select {
+	case m.remoteChanges <- struct{}{}:
+	default:
+	}
+}
+
+func (s *session) remoteExpired() bool {
+	return !time.Now().Before(s.limit)
+}
+
+func (m *Manager) remoteFor(binding context.Context, owner string) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed {
+		for _, s := range m.sessions {
+			if s.remote != nil && s.remote.binding == binding && s.owner == owner && s.ctx.Err() != context.Canceled {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*session, error) {
+	id, err := config.Random()
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || len(m.sessions) >= 128 || binding.Err() != nil {
+		return nil, missing()
+	}
+	count := 0
+	for _, s := range m.sessions {
+		if s.remote != nil && s.ctx.Err() == nil {
+			count++
+		}
+	}
+	if count >= 16 {
+		return nil, missing()
+	}
+	limit := time.Now().Add(m.ttl)
+	life, cancel := context.WithDeadline(binding, limit)
+	lang := m.DefaultLanguage
+	if lang == "" {
+		lang = "en"
+	}
+	s := &session{id: id, owner: owner, ctx: life, cancel: cancel, req: Request{Kind: "integration", Operation: "connect", Domain: domain, Language: lang}, view: View{State: "pending", Stage: "start", Kind: "integration", Domain: domain, Revision: 1}, remote: &remoteSession{binding: binding}}
+	s.limit, s.expires = limit, limit
+	s.issuer.Commit = func(fn func() error) error {
+		if binding.Err() != nil || life.Err() != nil || s.remoteExpired() {
+			return missing()
+		}
+		return fn()
+	}
+	if life.Err() != nil {
+		cancel()
+		return nil, missing()
+	}
+	m.sessions[id] = s
+	access.RegisterBindingBarrier(life, s.remote.clearInputs)
+	context.AfterFunc(life, func() { m.expireRemote(s) })
+	return s, nil
+}
+
+// Called after cancellation, outside Connector.stop (which may hold the gate).
+func (m *Manager) expireRemote(s *session) {
+	s.remote.clearInputs()
+	// Notify even when a long-running install holds the daemon gate. Readers
+	// derive the receipt from the immutable deadline and last revision.
+	keep := s.ctx.Err() == context.DeadlineExceeded && s.remote.binding.Err() == nil
+	if keep {
+		m.remoteChanged()
+	}
+	m.backgroundGate.Lock()
+	defer m.backgroundGate.Unlock()
+	s.mu.Lock()
+	s.timerMu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timerMu.Unlock()
+	m.expiredView(s)
+	if keep {
+		v := s.remoteSnapshot(remoteFailure("expired"), s.view.Revision)
+		s.remote.snapshot.Store(&v)
+	} else {
+		s.remote.snapshot.Store(nil)
+	}
+	m.release(s)
+	m.mu.Lock()
+	if remaining := time.Until(s.limit.Add(time.Minute)); keep && remaining > 0 && !m.closed && m.sessions[s.id] == s {
+		s.timerMu.Lock()
+		s.timer = time.AfterFunc(remaining, func() {
+			m.mu.Lock()
+			delete(m.sessions, s.id)
+			m.mu.Unlock()
+		})
+		s.timerMu.Unlock()
+	} else {
+		delete(m.sessions, s.id)
+	}
+	m.mu.Unlock()
+}
+
+// The caller serializes mutations with the daemon gate. A stale submission
+// cannot enqueue a second job. All background work rechecks binding lifetime.
+func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string, body object) (object, error) {
+	if ctx.Err() != nil || binding.Err() != nil {
+		return nil, missing()
+	}
+	s := m.remoteFor(binding, owner)
+	if action == "status" {
+		if len(body) != 1 {
+			return nil, invalid()
+		}
+		if s == nil {
+			return nil, nil
+		}
+		if v := s.remote.snapshot.Load(); v != nil {
+			// The timer can fire while an engine call is still unwinding.
+			if !time.Now().Before(s.limit.Add(time.Minute)) {
+				return nil, nil
+			}
+			if s.remoteExpired() && mapAt((*v)["step"])["code"] != "expired" {
+				return s.remoteSnapshot(remoteFailure("expired"), (*v)["revision"].(int)+1), nil
+			}
+			return *v, nil
+		}
+		return nil, nil
+	}
+	if action == "start" {
+		domain := stringAt(body, "domain")
+		if len(body) != 2 || !domainID.MatchString(domain) {
+			return nil, invalid()
+		}
+		if s != nil && s.remoteExpired() {
+			m.mu.Lock()
+			delete(m.sessions, s.id)
+			m.mu.Unlock()
+			s = nil
+		}
+		if s != nil {
+			snap := s.remote.snapshot.Load()
+			if snap == nil {
+				return nil, missing()
+			}
+			kind := mapAt((*snap)["step"])["kind"]
+			if kind != "done" && kind != "failed" {
+				if domain != s.req.Domain {
+					return nil, invalid()
+				}
+				return *snap, nil
+			}
+			s.cancel()
+		}
+		var err error
+		s, err = m.remoteStart(binding, owner, domain)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		defer m.release(s)
+		return m.scheduleRemote(s, Input{Action: "start"}), nil
+	}
+	if s == nil || len(body) != 5 || (action != "submit" && action != "callback") {
+		return nil, invalid()
+	}
+	s.mu.Lock()
+	defer m.release(s)
+	v := s.remote.snapshot.Load()
+	if v == nil || s.ctx.Err() != nil || s.remoteExpired() || body["sessionId"] != s.id || body["revision"] != float64(s.view.Revision) || body["stepId"] != (*v)["stepId"] {
+		return nil, invalid()
+	}
+	data := mapAt(body["data"])
+	step := mapAt((*v)["step"])
+	if (action == "callback") != (step["kind"] == "oauth") {
+		return nil, invalid()
+	}
+	in, ok := s.remoteInput(step, data)
+	if !ok {
+		return nil, invalid()
+	}
+	if action == "callback" {
+		if s.window == nil || !s.window.PasteAsync(stringAt(in.Data, "url")) {
+			return nil, invalid()
+		}
+		s.view.Revision++
+		return m.remotePublish(s, object{"kind": "waiting"}), nil
+	}
+	if step["kind"] == "license" && s.view.Stage == "xiaomi_login" {
+		// Bind consent to this session's immutable plan. Installation is deferred
+		// until the region is chosen and still pins commit and license SHA.
+		s.remote.approved = true
+		s.view.Revision++
+		return m.remotePublish(s, s.remoteStep()), nil
+	}
+	if step["kind"] == "form" || step["kind"] == "credentials" {
+		if !s.remote.remember(step, in.Data, s.view.Fields) {
+			return nil, invalid()
+		}
+		s.remote.submitted = true
+	}
+	s.view.Revision++
+	return m.scheduleRemote(s, in), nil
+}
+
+func (m *Manager) scheduleRemote(s *session, in Input) object {
+	result := m.remotePublish(s, object{"kind": "waiting"})
+	go func() {
+		m.backgroundGate.Lock()
+		defer m.backgroundGate.Unlock()
+		s.mu.Lock()
+		defer m.release(s)
+		if s.ctx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 4*time.Minute)
+		defer cancel()
+		if in.Action == "submit" {
+			ctx = flow.ExpectedSchema(ctx, s.schemaHash)
+		}
+		if err := m.advance(ctx, s, in); err != nil {
+			s.fail(remoteErrorCode(err))
+		}
+		if ctx.Err() == context.DeadlineExceeded && s.view.Stage != "completed" {
+			s.fail("timeout")
+		}
+		if s.ctx.Err() == nil {
+			m.finishStep(ctx, s)
+			if s.view.Stage == "progress" {
+				go m.followRemote(s)
+			}
+		}
+	}()
+	return result
+}
+
+func (s *session) remoteSnapshot(step object, revision int) object {
+	return object{"sessionId": s.id, "revision": revision, "domain": s.req.Domain, "stepId": "step-" + strconv.Itoa(revision), "step": step}
+}
+
+// Reserve 16 KiB of the 64 KiB MQTT budget for the result envelope and topic.
+const maxRemoteSnapshot = 48 << 10
+
+func (m *Manager) remotePublish(s *session, step object) object {
+	v := s.remoteSnapshot(step, s.view.Revision)
+	if raw, err := json.Marshal(v); err != nil || len(raw) > maxRemoteSnapshot {
+		s.fail("unsupported_step")
+		v = s.remoteSnapshot(remoteFailure("unsupported_step"), s.view.Revision)
+	}
+	s.remote.snapshot.Store(&v)
+	m.remoteChanged()
+	return v
+}
+
+func (s *session) remoteStep() object {
+	v := s.view
+	switch v.Stage {
+	case "completed":
+		return object{"kind": "done"}
+	case "xiaomi":
+		if s.window != nil {
+			select {
+			case <-s.window.Delivered():
+				return object{"kind": "waiting"}
+			default:
+			}
+			if !s.remote.echoesInput(v.AuthorizationURL) {
+				return object{"kind": "oauth", "url": v.AuthorizationURL}
+			}
+		}
+	case "progress":
+		return object{"kind": "waiting"}
+	case "license", "xiaomi_login":
+		if v.License != nil && !s.remote.approved {
+			text := strings.TrimSpace(v.License.Notice + "\n" + v.License.Text)
+			if text != "" && len(utf16.Encode([]rune(text))) <= 16000 && !s.remote.echoesInput(text) {
+				return object{"kind": "license", "text": text}
+			}
+		} else if v.Stage == "xiaomi_login" {
+			return remoteOptions("region", v.Regions)
+		}
+	case "menu":
+		return s.remoteMenu(v)
+	case "form":
+		if !s.schemaExact || len(v.Fields) == 0 || len(v.Fields) > 16 {
+			return nil
+		}
+		if s.xiaomiAuto != nil && len(v.Fields) == 1 && v.Fields[0].Name == "home_infos" {
+			return remoteOptions("home_infos", s.remote.homes)
+		}
+		if len(v.Fields) <= 3 {
+			fields := []string{}
+			seen := map[string]bool{}
+			for _, f := range v.Fields {
+				if remoteLimits[f.Name] == 0 || seen[f.Name] || (f.Type != "password" && f.Type != "text") {
+					return s.remoteForm()
+				}
+				seen[f.Name] = true
+				fields = append(fields, f.Name)
+			}
+			return object{"kind": "credentials", "fields": fields}
+		}
+		return s.remoteForm()
+	case "failed":
+		return remoteFailure(v.Reason)
+	case "expired":
+		return remoteFailure("expired")
+	}
+	return nil
+}
+
+var remoteLimits = map[string]int{"username": 256, "password": 1024, "token": 4096}
+
+func remoteOptions(field string, rows []Option) object {
+	if len(rows) == 0 || len(rows) > 256 {
+		return nil
+	}
+	options := make([]object, len(rows))
+	for i, o := range rows {
+		label := strings.TrimSpace(o.Label)
+		if label == "" || len(utf16.Encode([]rune(label))) > 120 {
+			return nil
+		}
+		id := o.Value
+		if field == "home_infos" {
+			id = "home-" + strconv.Itoa(i)
+		}
+		options[i] = object{"id": id, "name": label}
+	}
+	return object{"kind": "select", "field": field, "options": options, "multiple": field == "home_infos"}
+}
+
+func (s *session) remoteInput(step, data object) (Input, bool) {
+	var in Input
+	switch step["kind"] {
+	case "menu":
+		id := stringAt(data, "next_step_id")
+		opts, ok := step["options"].([]object)
+		if !ok || len(data) != 1 || len(opts) != len(s.view.MenuOptions) {
+			return in, false
+		}
+		for i, o := range opts {
+			if o["id"] == id {
+				return Input{Action: "submit", Data: object{"next_step_id": s.view.MenuOptions[i].Value}}, true
+			}
+		}
+	case "form":
+		return s.remoteFormInput(step, data)
+	case "license":
+		return Input{Action: "confirm"}, len(data) == 1 && data["accepted"] == true
+	case "credentials":
+		fields := step["fields"].([]string)
+		if len(data) != len(fields) {
+			return in, false
+		}
+		for _, k := range fields {
+			value := stringAt(data, k)
+			if value == "" || len(utf16.Encode([]rune(value))) > remoteLimits[k] {
+				return in, false
+			}
+		}
+		return Input{Action: "submit", Data: data}, true
+	case "oauth":
+		code, state := stringAt(data, "code"), stringAt(data, "state")
+		login, err := url.Parse(s.view.AuthorizationURL)
+		if len(data) != 2 || err != nil || code == "" || len(code) > 4096 || strings.ContainsAny(code, "\x00\r\n") || subtle.ConstantTimeCompare([]byte(state), []byte(login.Query().Get("state"))) != 1 {
+			return in, false
+		}
+		// Window.PasteAsync accepts a query and uses the pinned loopback endpoint.
+		query := url.Values{"code": {code}, "state": {state}}.Encode()
+		return Input{Action: "paste", Data: object{"url": query}}, len(query) <= 8192
+	case "select":
+		if len(data) != 1 {
+			return in, false
+		}
+		if step["field"] == "region" {
+			region := stringAt(data, "region")
+			return Input{Action: "login", Data: object{"cloud_server": region}}, regionOK(region)
+		}
+		ids, ok := data["home_infos"].([]any)
+		options := step["options"].([]object)
+		if !ok || len(ids) == 0 || len(ids) > len(options) {
+			return in, false
+		}
+		allowed := map[string]string{}
+		for i, o := range options {
+			allowed[stringAt(o, "id")] = s.view.Fields[0].Options[i].Value
+		}
+		selected := []any{}
+		for _, raw := range ids {
+			id, _ := raw.(string)
+			value, ok := allowed[id]
+			if !ok {
+				return in, false
+			}
+			delete(allowed, id)
+			selected = append(selected, value)
+		}
+		return Input{Action: "submit", Data: object{"home_infos": selected}}, true
+	}
+	return in, false
+}
+
+// The engine already waits up to 30 seconds on a submitted form. Beyond
+// that budget probe the saved flow only, never resubmit the user's data.
+func (m *Manager) followRemote(s *session) {
+	for delay := 500 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		m.backgroundGate.Lock()
+		s.mu.Lock()
+		again := false
+		if s.ctx.Err() == nil && s.view.Stage == "progress" && s.flowID != "" {
+			ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+			err := m.flow(flow.ProgressCheck(ctx), s, nil)
+			cancel()
+			if s.ctx.Err() == nil {
+				if err == nil && s.view.Stage != "progress" {
+					m.finishStep(s.ctx, s)
+				} else {
+					again = true
+				}
+			}
+		}
+		m.release(s)
+		m.backgroundGate.Unlock()
+		if !again {
+			return
+		}
+	}
+}

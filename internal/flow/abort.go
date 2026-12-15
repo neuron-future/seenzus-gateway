@@ -1,0 +1,186 @@
+package flow
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
+)
+
+// Target identifies the durable owner even when a failed call saved a flow
+// before returning its ID to the browser session.
+type Target struct{ Action, Domain, EntryID, RequestID, FlowID string }
+
+func Abort(ctx context.Context, c *engine.Client, t Target) error {
+	if !identifier.MatchString(t.RequestID) || !domainID.MatchString(t.Domain) {
+		return required("Invalid authorization owner")
+	}
+	key := "connect/" + t.Domain + "/" + t.RequestID
+	if t.Action == "reauth" && identifier.MatchString(t.EntryID) {
+		key = "reauth/" + t.EntryID + "/" + t.RequestID
+	} else if t.Action != "connect" {
+		return required("Invalid authorization action")
+	}
+	return abandon(ctx, c, key, t)
+}
+
+// CleanupOrphans runs once after onboarding, before the daemon admits new sessions.
+func CleanupOrphans(ctx context.Context, c *engine.Client) error {
+	return abandon(ctx, c, "", Target{})
+}
+
+func abandon(ctx context.Context, c *engine.Client, only string, t Target) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for !c.FlowMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer c.FlowMu.Unlock()
+	var state sessions
+	if err := config.ReadPrivate(c.Root, "flows.json", &state); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return abandonLocked(ctx, c, state, func(k string, s session) bool {
+		return only == "" || (k == only && s.Domain == t.Domain && (t.FlowID == "" || s.FlowID == t.FlowID))
+	})
+}
+
+// The caller holds FlowMu. Use the caller's state so publishing a new flow
+// cannot overwrite the result of a successful retry with an older snapshot.
+func retryPending(ctx context.Context, c *engine.Client, state sessions, domain string) map[string]bool {
+	if !domainID.MatchString(domain) {
+		return nil
+	}
+	var ids map[string]bool
+	for _, s := range state {
+		if s.AbortPending && !s.Completed && s.Domain == domain {
+			if ids == nil {
+				ids = make(map[string]bool)
+			}
+			ids[s.FlowID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	retry, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_ = abandonLocked(retry, c, state, func(_ string, s session) bool {
+		return s.AbortPending && s.Domain == domain
+	})
+	return ids
+}
+
+func abandonLocked(ctx context.Context, c *engine.Client, state sessions, match func(string, session) bool) error {
+	owners := map[string]int{}
+	for _, s := range state {
+		if !s.Abandoned || s.AbortPending {
+			owners[s.FlowID]++
+		}
+	}
+	// Retire the entire batch before any DELETE can exhaust the shared
+	// deadline. Even unattempted requests must remain closed and retryable.
+	var keys []string
+	changed := false
+	for k, s := range state {
+		if !match(k, s) || s.Completed || (s.Abandoned && !s.AbortPending) || reserved(k) || !identifier.MatchString(s.FlowID) || owners[s.FlowID] != 1 {
+			continue
+		}
+		parts := strings.Split(k, "/")
+		if len(parts) != 3 || !identifier.MatchString(parts[2]) {
+			continue
+		}
+		switch parts[0] {
+		case "connect":
+			if !domainID.MatchString(s.Domain) || parts[1] != s.Domain {
+				continue
+			}
+		case "reauth":
+			if !identifier.MatchString(s.EntryID) || parts[1] != s.EntryID {
+				continue
+			}
+		default:
+			continue
+		}
+		keys = append(keys, k)
+		if !s.Abandoned || !s.AbortPending {
+			s.Abandoned = true
+			s.AbortPending = true
+			state[k] = s
+			changed = true
+		}
+	}
+	if changed {
+		if err := config.WritePrivate(c.Root, "flows.json", state); err != nil {
+			return err
+		}
+	}
+
+	// Only acknowledged deletions leave the retry set. A crash before the
+	// second write is safe because a repeat DELETE may return 404.
+	// Serve untried requests first, including after a daemon restart.
+	slices.SortFunc(keys, func(a, b string) int {
+		if n := cmp.Compare(state[a].AbortAttempts, state[b].AbortAttempts); n != 0 {
+			return n
+		}
+		return cmp.Compare(a, b)
+	})
+	var result error
+	changed = false
+	deadline, bounded := ctx.Deadline()
+	for i, k := range keys {
+		if err := ctx.Err(); err != nil {
+			result = errors.Join(result, err)
+			break
+		}
+		// Split the remaining time dynamically so fast responses give time
+		// back to later requests. Keep a useful minimum for large batches.
+		itemCtx := ctx
+		var cancel context.CancelFunc
+		if remaining := len(keys) - i; bounded && remaining > 1 {
+			left := time.Until(deadline)
+			if left <= 0 {
+				result = errors.Join(result, context.DeadlineExceeded)
+				break
+			}
+			share := min(left, max(250*time.Millisecond, left/time.Duration(remaining)))
+			itemCtx, cancel = context.WithTimeout(ctx, share)
+		}
+		s := state[k]
+		_, err := c.REST(itemCtx, "DELETE", path+"/"+s.FlowID, nil)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil && !engine.StatusIs(err, 404) {
+			if s.AbortAttempts < 1<<30 {
+				s.AbortAttempts++
+				state[k] = s
+				changed = true
+			}
+			result = errors.Join(result, err)
+			continue
+		}
+		s.AbortPending = false
+		s.AbortAttempts = 0
+		state[k] = s
+		changed = true
+		result = errors.Join(result, removePrompt(c, s.FlowID))
+	}
+	if changed {
+		result = errors.Join(result, config.WritePrivate(c.Root, "flows.json", state))
+	}
+	return result
+}

@@ -1,0 +1,201 @@
+"""Offline release.yml rehearsal. Requires PyYAML, Bash, Git and cryptography.
+
+Run python -B scripts/test_ota_recovery.py. Only file:// Git transport is
+enabled. A disposable bare repository pulls both refs in one transaction.
+"""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from test_ota_release import pages, policy, ota, synthetic_release
+
+TAG = "v" + policy.version()
+REF = "refs/tags/" + TAG
+API = pages.API
+STATE = Path("state.json")
+
+
+def event(action):
+    with Path("events").open("a") as f:
+        print(action, file=f)
+
+
+def fake_gh(self, *args, output=None):
+    """Persist API state between the workflow's separate prepare/recover commands."""
+    assert self.token == "fixture"
+    state = json.loads(STATE.read_text())
+    record = state["record"]
+    fault = os.environ["FAULT"]
+
+    def save():
+        STATE.write_text(json.dumps(state))
+
+    if args[:2] == ("release", "create"):
+        assert not record and args[2:6] == (TAG, "--draft", "--verify-tag", "--generate-notes")
+        assert {Path(p).name for p in args[6:]} == pages.asset_names(TAG)
+        event("draft")
+        state["serial"] += 1
+        state["record"] = {"id": state["serial"], "draft": True, "tag_name": TAG}
+        for path in args[6:]:
+            state["assets"][Path(path).name] = Path(path).read_bytes().hex()
+            if fault == "upload":
+                save()
+                raise RuntimeError("interrupted upload")
+        save()
+        return b""
+    if args == ("api", "--paginate", "--slurp", API):
+        return json.dumps([[{"tag_name": "other"}], [record] if record else []])
+    assert record
+    url = f"{API}/{record['id']}"
+    assets = state["assets"]
+    if args == ("api", url):
+        return json.dumps(record)
+    if args == ("api", "--paginate", "--slurp", url + "/assets"):
+        items = [{"id": i, "name": name, "state": "uploaded", "size": len(data) // 2}
+                 for i, (name, data) in enumerate(assets.items(), 1)]
+        return json.dumps([items[:4], items[4:]])
+    if args[:3] == ("api", "-H", "Accept: application/octet-stream"):
+        assert args[3].startswith(API + "/assets/")
+        output.write(bytes.fromhex(list(assets.values())[int(args[3].split("/")[-1]) - 1]))
+        return
+    assert record["draft"]
+    if args == ("api", "-X", "DELETE", url):
+        event("delete")
+        state.update(record=None, assets={})
+    elif args == ("api", "-X", "PATCH", url, "-F", "draft=false"):
+        event("promote")
+        if fault == "patch":
+            raise RuntimeError("interrupted promotion")
+        record["draft"] = False
+    else:
+        raise AssertionError(args)
+    save()
+    return json.dumps(record)
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args])
+
+
+def rehearse(root):
+    import yaml
+    bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
+    workflow = yaml.load(policy.read(".github/workflows/release.yml"), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    gate = jobs["inspect"]["steps"][-1]["run"]
+    steps = jobs["publish"]["steps"]
+    check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
+    assert jobs["verify"]["if"] == "needs.inspect.outputs.build == 'true'"
+    assert all(s["if"] == "steps.pages.outputs.build == 'true'" for s in steps[check+1:-1])
+    inspect = steps[check]["run"]
+    # Source assets have their own independent offline archive and promotion tests.
+    publish = steps[-2]["run"].replace('--source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt"', '')
+    atomic = 'git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"'
+    assert publish.count(atomic) == 1
+    publish = publish.replace(atomic, r'''
+          echo atomic >> events
+          if [[ "$FAULT" == race ]]; then
+            git -C public.git fetch --atomic --no-tags ../rival HEAD:refs/heads/main "$tag:$tag"
+          fi
+          git -C public.git fetch --atomic --no-tags "../$repo" HEAD:refs/heads/main "$tag:$tag"
+    ''')
+    key = ota.signer(io.BytesIO(os.urandom(32)))
+    pin = ota.public_hex(key)
+    synthetic_release(root / "release", key)
+    synthetic_release(root / "other", key, "2")
+    git(root, "init", "-q", "-b", "main", "base")
+    git(root / "base", "commit", "-qm", "base", "--allow-empty")
+    env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, ROTATION_TO="",
+               GITHUB_REF_NAME=TAG, GH_TOKEN="fixture", SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY="fixture",
+               RUNNER_TEMP=".", GITHUB_OUTPUT="result", PYTHON=sys.executable.replace("\\", "/"))
+
+    def step(script, fault, **extra):
+        script = script.replace("git@github.com:neuron-future/seenzus-gateway-ota.git", '"$BARE"')
+        script = script.replace("/usr/bin/python3 -B scripts/ota_pages.py", '"$PYTHON" -B "$HARNESS" cli')
+        assert " push " not in script and "git@" not in script and "gh " not in script
+        (case / "result").write_text("")
+        result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=script.encode(),
+                                capture_output=True, env=dict(env, FAULT=fault, BARE=bare.as_uri(), **extra))
+        assert not list(case.glob("seenzus-gateway-pages.*"))
+        return result, (case / "result").read_text().strip()
+
+    def run(fault, expected, error=""):
+        (case / "events").write_text("")
+        result, decision = step(gate, fault)
+        assert result.returncode == 0 and decision in ("build=true", "build=false"), result.stderr
+        result, build = step(inspect, fault, BUILD_ALLOWED=decision.split("=")[1])
+        if result.returncode == 0 and build == "build=true":
+            assert decision == build
+            (case / "events").write_text("build\n")
+            result, _ = step(publish, fault)
+        actions = (case / "events").read_text().split()
+        state = json.loads((case / STATE).read_text())
+        print(case.name, fault, "exit", result.returncode, actions, state["record"],
+              "assets", len(state["assets"]), flush=True)
+        assert actions == expected.split(), result.stderr
+        assert (result.returncode != 0) == bool(error) and error.encode() in result.stderr, result.stderr
+        return state
+
+    for name in ("first", "race", "patch", "published", "upload"):
+        case = root / name
+        case.mkdir()
+        bare = case / "public.git"
+        git(case, "clone", "-q", "--bare", str(root / "base"), str(bare))
+        (case / STATE).write_text(json.dumps(dict(serial=0, record=None, assets={})))
+        if name == "race":
+            rival = case / "rival"
+            git(case, "clone", "-q", str(bare), "rival")
+            pages.stage(rival, pages.public_files(root / "other", TAG, pin.encode()), pin.encode())
+            git(rival, "commit", "-qm", "rival")
+            git(rival, "tag", "-a", TAG, "-m", "rival")
+            state = run("race", "build draft atomic", "rejected")
+            assert state["record"]["draft"] and len(state["assets"]) == len(pages.asset_names(TAG))
+            snapshot = git(bare, "show-ref")
+            assert git(bare, "rev-parse", REF) == git(rival, "rev-parse", REF)
+            assert run("", "", "Private asset differs") == state
+            assert git(bare, "show-ref") == snapshot
+            continue
+        if name == "upload":
+            partial = run("upload", "build draft", "interrupted upload")
+            assert partial["record"]["draft"] and len(partial["assets"]) == 1
+            assert REF.encode() not in git(bare, "show-ref")
+            state = run("", "build delete draft atomic promote")
+            assert state["record"]["id"] != partial["record"]["id"]
+        elif name == "patch":
+            draft = run("patch", "build draft atomic promote", "interrupted promotion")
+            assert draft["record"]["draft"]
+            snapshot = git(bare, "show-ref")
+            state = run("", "promote")
+            assert git(bare, "show-ref") == snapshot and state["assets"] == draft["assets"]
+        else:
+            state = run("", "build draft atomic promote")
+        assert not state["record"]["draft"] and set(state["assets"]) == pages.asset_names(TAG)
+        assert git(bare, "rev-parse", REF + "^{commit}") == git(bare, "rev-parse", "main")
+        if name == "published":
+            snapshot = git(bare, "show-ref")
+            assert run("", "") == state and git(bare, "show-ref") == snapshot
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Assertions must be enabled")
+    if sys.argv[1:] and sys.argv[1] == "cli":
+        del sys.argv[1]
+        pages.Releases.gh = fake_gh
+        policy.OUTPUT = Path.cwd().parent
+        pages.main()
+    else:
+        for name in list(os.environ):
+            if name.startswith(("GH_", "GITHUB_", "GIT_")):
+                del os.environ[name]
+        os.environ.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                          GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="/dev/null",
+                          GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+                          GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org")
+        with tempfile.TemporaryDirectory(prefix="ota-recovery-") as scratch:
+            rehearse(Path(scratch))
+        print("PASS 5/5, scratch removed")
