@@ -73,6 +73,7 @@ type committedState struct {
 type sessionPublisher struct {
 	queue          sendQueue
 	acks           sync.WaitGroup
+	handoffs       sync.WaitGroup
 	ws             bool
 	sessionCtx     context.Context
 	transport      *transportFence
@@ -202,11 +203,11 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 			var diffs []stateDiff
 			for _, d := range v.Devices {
 				for _, e := range d.Entities {
-					current[e.ID] = e
 					if previous == nil {
 						initial = append(initial, e)
 						continue
 					}
+					current[e.ID] = e
 					if old, exists := previous[e.ID]; !exists || !reflect.DeepEqual(old, e) {
 						stateChanged := !exists || old.State != e.State || old.Available != e.Available || old.LastUpdated != e.LastUpdated || !reflect.DeepEqual(old.Attributes, e.Attributes)
 						diffs = append(diffs, stateDiff{e, stateChanged})
@@ -252,6 +253,20 @@ func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source,
 	return p.sendStateInGeneration(ctx, e, source, id, nil)
 }
 
+func snapshotMember(v pool.Snapshot, id string) (pool.Entity, bool) {
+	if id == "" {
+		return pool.Entity{}, false
+	}
+	for _, device := range v.Devices {
+		for _, e := range device.Entities {
+			if e.ID == id {
+				return e, true
+			}
+		}
+	}
+	return pool.Entity{}, false
+}
+
 func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Entity, source, id string, expected *uint64) *mqttJob {
 	if p.connector != nil && id == "" {
 		if local := p.connector.local.Load(); local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
@@ -261,10 +276,17 @@ func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Ent
 	var view stateSnapshot
 	if p.connector != nil && p.connector.pool != nil {
 		v, changed := p.connector.pool.View()
-		if expected != nil && (!v.Ready || v.Generation != *expected) {
-			return nil
+		if expected != nil {
+			if !v.Ready || v.Generation != *expected {
+				return nil
+			}
+			if _, ok := snapshotMember(v, e.ID); !ok {
+				return nil
+			}
 		}
 		view.generation, view.revision = v.Generation, changed
+	} else if expected != nil {
+		return nil
 	}
 	j := p.stateJob(ctx, "readback", view, stateDiff{entity: e}, source, id)
 	if j == nil || p.send(ctx, j) != admitted {
@@ -396,22 +418,46 @@ func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source
 	if source == "full_snapshot" {
 		op = "full"
 	}
-	for _, e := range s.entities {
+	// Only a completed write or an already committed replacement can
+	// establish the startup baseline. Unattempted tail entries stay absent.
+	for i := 0; i < len(s.entities); {
+		e := s.entities[i]
 		j, state := p.submitObserved(ctx, &s, stateDiff{entity: e}, op, source, id)
 		switch state {
 		case obsolete:
-			// A queued value revoked by a revision was never sent. Even
-			// A -> B -> A during this sweep must get a subsequent diff.
-			delete(s.baseline, e.ID)
-		case skipped:
+			i++
 			continue
+		case skipped:
+			// A newer committed state already covers this entity.
 		case admitted:
 			if !j.wait(ctx) {
 				return
 			}
+		case stopped:
+			if op != "startup" || j == nil || time.Now().Before(j.deadline) || ctx.Err() != nil || p.abandoned.Load() || !p.client.IsConnectionOpen() {
+				return
+			}
+			// A congested queue may recover without another pool event.
+			// Retry the unsent tail at QoS 0 after a pause. If the view
+			// changes first, let syncPool reconcile against the partial baseline.
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-s.revision:
+				timer.Stop()
+				return
+			case <-timer.C:
+				continue
+			}
 		default:
 			return
 		}
+		if s.baseline != nil {
+			s.baseline[e.ID] = e
+		}
+		i++
 	}
 }
 
@@ -725,27 +771,15 @@ func (j *mqttJob) recheck(p *sessionPublisher, stage sendDecision) (sendDecision
 				return invalidated, "pool_generation"
 			}
 			if w.entity.ID != "" {
-				found := false
-				for _, d := range v.Devices {
-					for _, e := range d.Entities {
-						if e.ID != w.entity.ID {
-							continue
-						}
-						found = true
-						if stage == queued && j.op != "readback" && !reflect.DeepEqual(e, w.entity) {
-							return obsolete, ""
-						}
-						break
-					}
-					if found {
-						break
-					}
-				}
+				e, found := snapshotMember(v, w.entity.ID)
 				if !found {
 					if stage == queued {
 						return obsolete, ""
 					}
 					return invalidated, "pool_membership"
+				}
+				if stage == queued && j.op != "readback" && !reflect.DeepEqual(e, w.entity) {
+					return obsolete, ""
 				}
 			}
 		default:
@@ -841,6 +875,12 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 	}
 	accepted := false
 	defer func() {
+		// The gate has already been released and the transport fenced.
+		// While we own this turn no other handoff can start. Offline
+		// cleanup joins separately, outside its one-second send budget.
+		if p.abandoned.Load() && j.op != "offline" {
+			p.handoffs.Wait()
+		}
 		p.queue.release(j, accepted)
 		if accepted {
 			p.acks.Go(func() { p.confirm(ctx, j) })
@@ -921,7 +961,8 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	var phase atomic.Uint32
 	result := make(chan mqtt.Token, 1)
 	j.handoff = time.Now()
-	go func(revision <-chan struct{}) {
+	revision := j.revision()
+	p.handoffs.Go(func() {
 		// Linearize the last revocable point with the result sequence barrier.
 		p.queue.mu.Lock()
 		select {
@@ -940,7 +981,7 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 		token := p.client.Publish(j.topic, j.qos, j.retained, j.raw)
 		phase.Store(uint32(admitted))
 		result <- token
-	}(j.revision())
+	})
 	timer := time.NewTimer(time.Until(j.deadline))
 	defer timer.Stop()
 	soft := ctx.Done()

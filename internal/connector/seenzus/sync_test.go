@@ -542,7 +542,13 @@ func TestMQTTSnapshotFailure(t *testing.T) {
 		v := fixtureSnapshot(100)
 		v.Devices[0].Entities[0].State = "22"
 		p.replace(v)
-		checkStates(t, m.take(), 1, 1, "ha_state_changed", "")
+		// The rejected startup candidate and all its unattempted siblings
+		// must now be delivered, even if only one value changed.
+		got := m.take()
+		checkStates(t, got, 100, 1, "ha_state_changed", "")
+		if got[0].data["state"] != "22" {
+			t.Fatal("did not deliver newest state")
+		}
 	})
 }
 

@@ -136,7 +136,7 @@ func TestMQTTDisconnectPausedBeforeSocketClose(t *testing.T) {
 		}
 		start := time.Now()
 		cancel()
-		<-done
+		synctest.Wait()
 		// Assert the fence without waiting for the asynchronous Disconnect.
 		if len(pub.stateGate) != 0 || !f.conn.fenced.Load() || ctx.Err() == nil {
 			t.Fatal("gate released before synchronous fence")
@@ -145,6 +145,10 @@ func TestMQTTDisconnectPausedBeforeSocketClose(t *testing.T) {
 		checkFencedPipe(t, f, broker)
 		if client.disconnects.Load() != 1 || client.quiesce.Load() != 0 || time.Now() != start {
 			t.Fatal("abort did not immediately close transport")
+		}
+		<-done
+		if time.Since(start) > 4*time.Second || client.admitted.Load() != client.started.Load() {
+			t.Fatal("unjoined Publish after abort")
 		}
 	})
 }
@@ -215,15 +219,14 @@ func TestMQTTStartupAdmissionRevision(t *testing.T) {
 					<-done
 					return
 				}
-				select {
-				case <-done:
-				default:
-					t.Fatal("invalidation did not interrupt admission")
-				}
 				if !pub.abandoned.Load() || ctx.Err() == nil || len(pub.stateGate) != 0 || !time.Now().Equal(start) {
 					t.Fatal("slow or incomplete abort")
 				}
 				checkFencedPipe(t, f, broker)
+				<-done
+				if time.Since(start) > 4*time.Second || client.admitted.Load() != client.started.Load() {
+					t.Fatal("pending admission outlived sync loop")
+				}
 			})
 		})
 	}

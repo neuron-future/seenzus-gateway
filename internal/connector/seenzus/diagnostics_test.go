@@ -39,7 +39,11 @@ func TestMQTTDiagnosticBoundary(t *testing.T) {
 		}
 		c.history.finish(a, "retry")
 	}
-	status, err := c.Do(t.Context(), "status", nil)
+	remote, err := c.Do(t.Context(), "status", nil)
+	if err != nil || obj(remote)["mqtt_diagnostics"] != nil {
+		t.Fatal("unverified request received local diagnostics")
+	}
+	status, err := c.Do(WithLocalDiagnostics(t.Context()), "status", nil)
 	if err != nil {
 		t.Fatal("local status failed")
 	}
@@ -148,7 +152,7 @@ func TestMQTTAttemptExit(t *testing.T) {
 				failed.err = fmt.Errorf("invalid %s", untrustedDetail)
 				stalled := &syncToken{done: make(chan struct{})}
 				release := make(chan struct{})
-				defer close(release)
+
 				switch kind {
 				case "connect_error":
 					m.connect = failed
@@ -199,6 +203,17 @@ func TestMQTTAttemptExit(t *testing.T) {
 					want = "abandon:publish_deadline:write_pending"
 				case "blocked":
 					want = "abandon:publish_deadline:admit"
+					time.Sleep(12 * time.Second)
+					synctest.Wait()
+					if !m.closed.Load() {
+						t.Fatal("handoff delayed fence")
+					}
+					select {
+					case <-done:
+						t.Fatal("unjoined publication")
+					default:
+					}
+					close(release)
 				case "overflow":
 					want = "publish:refusal:queue_full"
 					data := make([]byte, maxCommandBytes+1)

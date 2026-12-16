@@ -197,12 +197,14 @@ func TestMQTTPahoAbandonedAdmission(t *testing.T) {
 			}
 			start := time.Now()
 			cancel()
-			if <-done || time.Now() != start || !pub.abandoned.Load() || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
+			synctest.Wait()
+			if time.Now() != start || !pub.abandoned.Load() || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
 				t.Fatal("retirement failed to fence")
 			}
 			checkFencedPipe(t, f, broker)
-			time.Sleep(4 * time.Second)
-			synctest.Wait()
+			if <-done || time.Since(start) > 4*time.Second {
+				t.Fatal("retirement failed to join within admission timeout")
+			}
 			if client.admitted.Load() != 1 || client.disconnects.Load() != 1 {
 				t.Fatal("retirement did not drain")
 			}
@@ -283,4 +285,56 @@ func TestMQTTPahoAbandonedAdmission(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestMQTTOfflineDeadlinePrecedesHandoffJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &syncFixturePool{view: fixtureSnapshot(0), changed: make(chan struct{})}
+		c := &Connector{pool: p}
+		b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "fixture"}
+		m := &syncClient{base: routes(b).base}
+		release := make(chan struct{})
+		var entered, exited atomic.Bool
+		m.setHook(func(e publication) mqtt.Token {
+			if e.topic == "presence" && e.data["status"] == "offline" {
+				entered.Store(true)
+				<-release
+				exited.Store(true)
+			}
+			return nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.sessionWithClient(ctx, b, func(*mqtt.ClientOptions) mqtt.Client { return m })
+		}()
+		synctest.Wait()
+		cancel()
+		time.Sleep(time.Second - time.Millisecond)
+		synctest.Wait()
+		if !entered.Load() || m.closed.Load() {
+			t.Fatal("offline budget ended early")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if !m.closed.Load() {
+			t.Fatal("offline fence missed deadline")
+		}
+		select {
+		case <-done:
+			t.Fatal("session left a live Publish")
+		default:
+		}
+		close(release)
+		<-done
+		if !exited.Load() {
+			t.Fatal("handoff not joined")
+		}
+		rows := c.history.status()["records"].([]mqttExit)
+		if len(rows) != 1 || rows[0].Trigger != "abandon:offline:deadline" || rows[0].Admit != 1000 || rows[0].Kind != "shutdown" {
+			t.Fatal("wrong offline decision")
+		}
+	})
 }

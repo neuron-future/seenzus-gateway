@@ -229,6 +229,15 @@ func (c *Connector) status(b Binding) object {
 	}
 	return result
 }
+
+type localDiagnosticsKey struct{}
+
+// WithLocalDiagnostics marks a daemon request after authentication and
+// loopback socket verification. No command argument can opt into it.
+func WithLocalDiagnostics(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localDiagnosticsKey{}, true)
+}
+
 func (c *Connector) Do(ctx context.Context, action string, args object) (any, error) {
 	c.life.Lock()
 	defer c.life.Unlock()
@@ -254,7 +263,9 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 	switch action {
 	case "status":
 		result := c.status(b)
-		result["mqtt_diagnostics"] = c.history.status()
+		if ctx.Value(localDiagnosticsKey{}) == true {
+			result["mqtt_diagnostics"] = c.history.status()
+		}
 		return result, nil
 	case "unbind":
 		c.clearPair()
@@ -445,6 +456,7 @@ func wait(ctx context.Context, t mqtt.Token) bool {
 }
 
 func (p *sessionPublisher) retire(ctx context.Context) bool {
+	defer p.handoffs.Wait()
 	defer p.closeClient(100)
 	defer p.acks.Wait()
 	for _, name := range []string{"catalog", "presence"} {
@@ -598,6 +610,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			pub.acks.Wait()
 		}
 		pub.closeClient(100)
+		pub.handoffs.Wait()
 		abandoned = pub.abandoned.Load()
 	}()
 	// An ordered Paho callback never calls Publish or waits for a PUBACK.

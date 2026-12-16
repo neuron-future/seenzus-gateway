@@ -321,3 +321,149 @@ func TestMQTTPendingCatalogGenerationFence(t *testing.T) {
 		checkFencedPipe(t, f, broker)
 	})
 }
+
+func TestMQTTStartupQueueTimeoutRecovery(t *testing.T) {
+	for _, mode := range []string{"idle", "revision"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := &syncFixturePool{view: fixtureSnapshot(3), changed: make(chan struct{})}
+				m := &syncClient{base: "fixture"}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pub := sessionPublisher{client: m, topics: topics{base: m.base}, connector: &Connector{pool: p}, sessionCtx: ctx, sessionCancel: cancel, stateGate: make(chan struct{}, 1)}
+				first := &syncToken{done: make(chan struct{})}
+				held := map[string]*syncToken{"state/sensor.test000": first}
+				for _, id := range []string{"a", "b", "c", "d"} {
+					held["result/"+id] = &syncToken{done: make(chan struct{})}
+				}
+				m.setHook(func(e publication) mqtt.Token {
+					if tok := held[e.topic]; tok != nil {
+						return tok
+					}
+					return nil
+				})
+				go pub.syncPool(ctx)
+				if got := m.take(); len(got) != 2 || got[1].topic != "state/sensor.test000" {
+					t.Fatal("first state not in flight")
+				}
+				// Keep a second large result queued at every handoff, while each
+				// individual ACK still beats its own ten-second deadline.
+				var requests sync.WaitGroup
+				send := func(id string) {
+					requests.Go(func() {
+						if !pub.publish(ctx, "result", pub.topics.path("result/"+id), false, object{"data": strings.Repeat("x", 70<<10)}, 0) {
+							t.Error("urgent publication failed")
+						}
+					})
+					synctest.Wait()
+				}
+				send("a")
+				send("b")
+				close(first.done)
+				synctest.Wait()
+				time.Sleep(4 * time.Second)
+				send("c")
+				send("d")
+				time.Sleep(4 * time.Second)
+				close(held["result/a"].done)
+				time.Sleep(time.Second)
+				close(held["result/b"].done)
+				time.Sleep(1200 * time.Millisecond)
+				close(held["result/c"].done)
+				synctest.Wait()
+				close(held["result/d"].done)
+				requests.Wait()
+				got := m.take()
+				if len(got) != 4 || ctx.Err() != nil || pub.abandoned.Load() {
+					t.Fatal("unhealthy session or premature snapshot retry", len(got))
+				}
+				for i, e := range got {
+					if e.topic != "result/"+string("abcd"[i]) {
+						t.Fatal("incorrect urgent ordering")
+					}
+				}
+				if mode == "revision" {
+					p.replace(fixtureSnapshot(3))
+					got = m.take()
+					checkStates(t, got, 2, 1, "ha_state_changed", "")
+				} else {
+					time.Sleep(700 * time.Millisecond)
+					if len(m.take()) != 0 {
+						t.Fatal("busy retry")
+					}
+					time.Sleep(100 * time.Millisecond)
+					got = m.take()
+					checkStates(t, got, 2, 0, "startup_snapshot", "")
+				}
+				if got[0].topic != "state/sensor.test001" || got[1].topic != "state/sensor.test002" {
+					t.Fatal("did not resume only missing tail")
+				}
+				p.replace(fixtureSnapshot(3))
+				if len(m.take()) != 0 {
+					t.Fatal("confirmed states duplicated")
+				}
+			})
+		})
+	}
+}
+
+func TestMQTTReadbackMembershipBeforeAndDuringHandoff(t *testing.T) {
+	for _, phase := range []string{"before", "queued", "handing_off", "admitted"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := &syncFixturePool{view: fixtureSnapshot(2), changed: make(chan struct{})}
+				m := &syncClient{base: "fixture"}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var fenced atomic.Bool
+				pub := sessionPublisher{client: m, topics: topics{base: m.base}, connector: &Connector{pool: p}, sessionCtx: ctx, sessionCancel: cancel, stateGate: make(chan struct{}, 1), fenceTransport: func() { fenced.Store(true) }}
+				v, _ := p.View()
+				e := v.Devices[0].Entities[1]
+				release := make(chan struct{})
+				var entered, exited atomic.Bool
+				m.setHook(func(e publication) mqtt.Token {
+					entered.Store(true)
+					defer exited.Store(true)
+					if phase == "handing_off" {
+						<-release
+					}
+					return &syncToken{done: make(chan struct{})}
+				})
+				if phase == "before" {
+					p.replace(fixtureSnapshot(1))
+				}
+				if phase == "queued" {
+					pub.stateGate <- struct{}{}
+				}
+				done := make(chan bool, 1)
+				go func() { done <- pub.sendStateInGeneration(ctx, e, "command", "read", &v.Generation).wait(ctx) }()
+				synctest.Wait()
+				if phase != "before" {
+					p.replace(fixtureSnapshot(1))
+				}
+				synctest.Wait()
+				hard := phase == "handing_off" || phase == "admitted"
+				if entered.Load() != hard || fenced.Load() != hard || m.closed.Load() != hard {
+					t.Fatal("wrong membership revocation phase")
+				}
+				if phase == "queued" {
+					<-pub.stateGate
+				}
+				if phase == "handing_off" {
+					if len(pub.stateGate) != 0 {
+						t.Fatal("state gate held during join")
+					}
+					select {
+					case <-done:
+						t.Fatal("producer returned before Publish")
+					default:
+					}
+				}
+				close(release)
+				if <-done || exited.Load() != hard {
+					t.Fatal("removed entity delivered or Publish still running")
+				}
+			})
+		})
+	}
+}

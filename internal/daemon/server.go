@@ -533,6 +533,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
+	if (group == "connector" || group == "") && action == "status" && s.localSocket(r) {
+		ctx = seenzus.WithLocalDiagnostics(ctx)
+	}
 	if group == "connector" && action == "bind" {
 		ctx = s.pairingContext(ctx, principal{"local-admin", access.Admin}, "cli", "")
 	}
