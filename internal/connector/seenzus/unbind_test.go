@@ -12,6 +12,7 @@ import (
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/control"
 )
 
 // Count every CONNECT attempt, including any protocol fallback.
@@ -56,6 +57,23 @@ func checkUnbound(t *testing.T, c *Connector) {
 		c.lastHeartbeat.Load() != 0 || c.synced.Load() != 0 || c.pairing != nil || c.lastOwner != "" || c.lastFailure != "" {
 		t.Fatal("stale public index or session state")
 	}
+}
+
+func storeUnbindFixture(t *testing.T, c *Connector, b Binding) Binding {
+	t.Helper()
+	out, err := c.storeBinding(Binding{}, b)
+	if err != nil || obj(out)["binding_id"] != nil {
+		t.Fatal("unexpected bind result")
+	}
+	got, err := c.load()
+	if err != nil || !control.ValidUnbindOption("binding_id", got.BindingID) {
+		t.Fatal("missing durable binding ID")
+	}
+	b.BindingID = got.BindingID
+	if got != b {
+		t.Fatal("unexpected stored binding")
+	}
+	return got
 }
 
 func TestUnbindCONNACK(t *testing.T) {
@@ -117,9 +135,7 @@ func TestUnbindCONNACK(t *testing.T) {
 			if tc.name == "tls" {
 				b.Broker = strings.Replace(b.Broker, "mqtt://", "mqtts://", 1)
 			}
-			if _, err := c.storeBinding(Binding{}, b); err != nil {
-				t.Fatal(err)
-			}
+			b = storeUnbindFixture(t, c, b)
 			if tc.code == 4 || tc.code == 5 {
 				c.session(t.Context(), b)
 				if got, err := c.load(); err != nil || got != b {
@@ -127,7 +143,7 @@ func TestUnbindCONNACK(t *testing.T) {
 				}
 			}
 			before := calls.Load()
-			out, err := c.Do(t.Context(), "unbind", object{"force": false})
+			out, err := c.Do(t.Context(), "unbind", object{"force": false, "bridge_id": b.BridgeID, "binding_id": b.BindingID})
 			if calls.Load()-before != 1 {
 				t.Fatal("expected exactly one broker connection during retirement")
 			}
@@ -209,9 +225,7 @@ func TestRetirementVersionNegotiation(t *testing.T) {
 			})
 			c := testPairConnector(t)
 			c.parent = nil
-			if _, err := c.storeBinding(Binding{}, b); err != nil {
-				t.Fatal(err)
-			}
+			b = storeUnbindFixture(t, c, b)
 			_, err := c.Do(t.Context(), "unbind", object{"bridge_id": b.BridgeID})
 			if calls.Load() != tc.attempts || handshakes.Load() != tc.attempts {
 				t.Fatal("wrong number of protocol attempts")
@@ -238,9 +252,7 @@ func TestInterruptedLocalRetirement(t *testing.T) {
 			b, calls := unbindBroker(t, func(net.Conn) { t.Error("local-only recovery contacted broker") })
 			c := testPairConnector(t)
 			c.parent = nil
-			if _, err := c.storeBinding(Binding{}, b); err != nil {
-				t.Fatal(err)
-			}
+			b = storeUnbindFixture(t, c, b)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			interrupt := func(force bool) {
@@ -292,9 +304,7 @@ func TestUnbindRequiresMatchingBridge(t *testing.T) {
 	b, calls := unbindBroker(t, func(net.Conn) { t.Error("stale request contacted broker") })
 	c := testPairConnector(t)
 	c.parent = nil
-	if _, err := c.storeBinding(Binding{}, b); err != nil {
-		t.Fatal(err)
-	}
+	b = storeUnbindFixture(t, c, b)
 	old := b.BridgeID
 	if _, err := c.Do(t.Context(), "unbind", object{"bridge_id": old, "force": true}); err != nil {
 		t.Fatal(err)
@@ -314,10 +324,53 @@ func TestUnbindRequiresMatchingBridge(t *testing.T) {
 	}
 	checkStale(Binding{})
 	b.BridgeID = "new-bridge"
-	if _, err := c.storeBinding(Binding{}, b); err != nil {
-		t.Fatal(err)
+	prior := b.BindingID
+	b = storeUnbindFixture(t, c, b)
+	if b.BindingID == prior {
+		t.Fatal("reused replacement identity")
 	}
 	checkStale(b)
+}
+
+func TestLegacyBindingIdentity(t *testing.T) {
+	b, calls := unbindBroker(t, func(net.Conn) { t.Error("unexpected broker connection") })
+	c := testPairConnector(t)
+	c.parent = nil
+	b.Retiring = true
+	if err := config.WritePrivate(c.root, bindingFile, b); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := c.Do(t.Context(), "status", nil); err != nil || obj(out)["binding_id"] != nil {
+		t.Fatal("unscoped status exposed local identity")
+	}
+	if got, err := c.load(); err != nil || got != b {
+		t.Fatal("unscoped read mutated legacy binding")
+	}
+	ctx := WithLocalBindingID(t.Context())
+	out, err := c.Do(ctx, "status", nil)
+	if err != nil || !control.ValidUnbindOption("binding_id", obj(out)["binding_id"]) {
+		t.Fatal("legacy binding not upgraded")
+	}
+	b.BindingID = str(obj(out)["binding_id"])
+	c = New(c.root, nil)
+	out, err = c.Do(ctx, "status", nil)
+	if err != nil || obj(out)["binding_id"] != b.BindingID || obj(out)["pending_cleanup"] != true {
+		t.Fatal("restart lost legacy identity or retirement")
+	}
+	for _, id := range []any{nil, 1, "", strings.Repeat("a", 63), strings.Repeat("f", 65), strings.Repeat("A", 64), strings.Repeat("g", 64)} {
+		_, err := c.Do(ctx, "unbind", object{"binding_id": id, "force": true})
+		var fault *config.Fault
+		if !errors.As(err, &fault) || fault.Code != "invalid_request" {
+			t.Fatal("accepted malformed binding ID")
+		}
+	}
+	if got, err := c.load(); err != nil || got != b {
+		t.Fatal("invalid requests changed binding")
+	}
+	if _, err := c.Do(ctx, "unbind", object{"binding_id": b.BindingID, "bridge_id": b.BridgeID, "force": true}); err != nil || calls.Load() != 0 {
+		t.Fatal("matching local confirmation failed")
+	}
+	checkUnbound(t, c)
 }
 
 func TestForceUnbindOnline(t *testing.T) {

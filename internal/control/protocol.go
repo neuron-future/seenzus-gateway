@@ -83,6 +83,7 @@ func Str(a map[string]any, k string) string { v, _ := a[k].(string); return v }
 
 // Unbind preconditions use the exact canonical ID returned by status.
 var bridgeID = regexp.MustCompile(`^[a-z0-9._]+(-[a-z0-9._]+)*$`)
+var bindingID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func ValidUnbindOption(key string, value any) bool {
 	switch key {
@@ -92,6 +93,9 @@ func ValidUnbindOption(key string, value any) bool {
 	case "bridge_id":
 		id, ok := value.(string)
 		return ok && len(id) <= 160 && bridgeID.MatchString(id)
+	case "binding_id":
+		id, ok := value.(string)
+		return ok && bindingID.MatchString(id)
 	}
 	return false
 }

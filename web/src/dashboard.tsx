@@ -106,7 +106,8 @@ export function Dashboard({
             poolReady = !!value.pool?.ready;
             setStatus(value);
             setConfirm((item) => item?.localUnbind &&
-              (!value.connector?.bound || value.connector.bridge_id !== item.localUnbind.bridgeID)
+              (!value.connector?.bound || value.connector.bridge_id !== item.localUnbind.bridgeID ||
+                value.connector.binding_id !== item.localUnbind.bindingID)
               ? null : item);
           })
           .catch((e) => {

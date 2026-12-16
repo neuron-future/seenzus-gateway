@@ -34,7 +34,7 @@ export type Confirmation = {
   description: () => string;
   label: () => string;
   run: () => Promise<void>;
-  localUnbind?: { bridgeID: string; pending: boolean; run: () => Promise<void> };
+  localUnbind?: { bridgeID: string; bindingID: string; pending: boolean; run: () => Promise<void> };
 };
 export function Confirm({
   item,
@@ -266,12 +266,13 @@ export function AccessPanel({
     [formError, setFormError] = useState(""),
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
-  const bridgeID = connector.bridge_id;
-  async function unbind(bridge_id: string, force = false) {
+  const bridgeID = connector.bridge_id, bindingID = connector.binding_id;
+  async function unbind(bridge_id: string, binding_id: string, force = false) {
     await command("connector", "unbind", {
       kind: "seenzus",
       yes: true,
       bridge_id,
+      binding_id,
       ...(force ? { force: true } : {}),
     });
     setPairing(false);
@@ -356,14 +357,14 @@ export function AccessPanel({
             (connector.bound ? (
               <button
                 class="btn"
-                disabled={!bridgeID}
-                onClick={() => bridgeID &&
+                disabled={!bridgeID || !bindingID}
+                onClick={() => bridgeID && bindingID &&
                   confirm({
                     title: () => tr("解绑 seenzus", "Unpair from seenzus"),
                     description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
                     label: () => tr("确认解绑", "Confirm unpairing"),
-                    run: () => unbind(bridgeID),
-                    localUnbind: { bridgeID, pending: !!connector.pending_cleanup, run: () => unbind(bridgeID, true) },
+                    run: () => unbind(bridgeID, bindingID),
+                    localUnbind: { bridgeID, bindingID, pending: !!connector.pending_cleanup, run: () => unbind(bridgeID, bindingID, true) },
                   })
                 }
               >

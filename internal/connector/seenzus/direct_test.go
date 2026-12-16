@@ -392,9 +392,14 @@ func TestCustomRelayRecovery(t *testing.T) {
 			defer func() { cancel(); <-done }()
 			var stored Binding
 			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-				stored, err = restarted.load()
-				if err == nil && stored.Pending == nil {
-					break
+				// Match Do's locking. An unsynchronized open can block the
+				// recovery worker's atomic file replacement on Windows.
+				if restarted.life.TryLock() {
+					stored, err = restarted.load()
+					restarted.life.Unlock()
+					if err == nil && stored.Pending == nil {
+						break
+					}
 				}
 				if time.Now().After(deadline) {
 					t.Fatal("custom recovery did not finish", err)
@@ -406,7 +411,7 @@ func TestCustomRelayRecovery(t *testing.T) {
 				if calls != 0 || stored.Broker != "" || stored.SessionID != "" {
 					t.Fatal("expired candidate was not discarded locally")
 				}
-			} else if calls != 1 || stored.Environment != "staging-lab" || stored.SourceID != "recovered" || stored.Broker != b.Broker {
+			} else if calls != 1 || stored.Environment != "staging-lab" || stored.SourceID != "recovered" || stored.Broker != b.Broker || stored.BindingID == "" {
 				t.Fatal("custom binding did not commit")
 			}
 		})

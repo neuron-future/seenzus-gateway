@@ -16,6 +16,11 @@ func TestMQTTDiagnosticsRequireAuthenticatedLocalSocket(t *testing.T) {
 	s, auth := entryFixture(t)
 	s.pool = pool.New(nil)
 	s.connector = seenzus.New(s.root, s.pool)
+	if _, err := s.connector.Do(t.Context(), "bind", map[string]any{
+		"manual": true, "broker": "mqtt://127.0.0.1:1", "bridge_id": "fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{"/v1/connector/status", "/v1/status"} {
 		for _, kind := range []string{"local", "remoteTLS", "remotePeer", "forwarded", "missingDestination", "noAuth"} {
 			t.Run(path+"/"+kind, func(t *testing.T) {
@@ -68,6 +73,9 @@ func TestMQTTDiagnosticsRequireAuthenticatedLocalSocket(t *testing.T) {
 					}
 					if _, found := res.Data["mqtt_diagnostics"]; found != (kind == "local") {
 						t.Fatal("diagnostics visibility mismatch")
+					}
+					if _, found := res.Data["binding_id"]; found != (kind == "local") {
+						t.Fatal("binding ID visibility mismatch")
 					}
 				}
 			})

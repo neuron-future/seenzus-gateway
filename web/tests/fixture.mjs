@@ -84,7 +84,8 @@ let autoLogin = false,
   paired = false,
   cleanupPending = false,
   bridgeID = "bridge-fixture",
-  rejectStaleUnbind = false,
+  bindingID = "a".repeat(64),
+  replaceBeforeUnbind = false,
   unbindCalls = 0,
   machineName = "Studio",
   current = null,
@@ -265,6 +266,7 @@ const handleRequest = async (req, res) => {
             world_name: paired ? "演示世界" : undefined,
             source_name: paired ? "书房主机" : undefined,
             bridge_id: paired ? bridgeID : undefined,
+            binding_id: paired ? (replaceBeforeUnbind ? "c".repeat(64) : bindingID) : undefined,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -276,8 +278,9 @@ const handleRequest = async (req, res) => {
       if (group === "connector" && action === "unbind") {
         assert.equal(scope, "admin");
         unbindCalls++;
-        assert.deepEqual(args, { kind: "seenzus", yes: true, bridge_id: bridgeID, ...(args.force ? { force: true } : {}) });
-        if (rejectStaleUnbind) {
+        assert.deepEqual(args, { kind: "seenzus", yes: true, bridge_id: bridgeID, binding_id: bindingID, ...(args.force ? { force: true } : {}) });
+        if (replaceBeforeUnbind) bindingID = "d".repeat(64);
+        if (args.binding_id !== bindingID) {
           res.statusCode = 409;
           return res.end(JSON.stringify({ ok: false, error: { code: "binding_changed", message: "PRIVATE_FIXTURE_DETAIL" } }));
         }
@@ -1069,6 +1072,12 @@ try {
       await localOnly.waitFor();
       assert.equal(unbindCalls, 3);
       // A status refresh invalidates the open dialog, including its force action.
+      bindingID = "b".repeat(64);
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await localOnly.waitFor({ state: "detached" });
+      assert.equal(unbindCalls, 3);
+      await click("解除绑定");
+      await localOnly.waitFor();
       bridgeID = "bridge-replacement";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
@@ -1081,18 +1090,28 @@ try {
       await page.getByText("将本机设备接入 seenzus", { exact: true }).waitFor();
       await localOnly.waitFor({ state: "detached" });
       // A change that races submission can reach the server before the next poll.
-      paired = cleanupPending = rejectStaleUnbind = true;
+      paired = cleanupPending = replaceBeforeUnbind = true;
+      bindingID = "c".repeat(64);
       await reopen();
       await click("解除绑定");
       await localOnly.click();
       await page.getByText(/seenzus 绑定已变更/).waitFor();
       assert.equal(await localOnly.count(), 0);
       assert.ok(await page.getByRole("button", { name: "确认解绑" }).isDisabled());
+      for (const lang of ["en", "zh"]) {
+        await page.evaluate((value) => {
+          const key = "seenzus-gateway.lang";
+          localStorage.setItem(key, value);
+          window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+        }, lang);
+        await page.getByText(lang === "en" ? /The seenzus binding has changed/ : /seenzus 绑定已变更/).waitFor();
+      }
       assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
       assert.ok(paired && cleanupPending);
       await click("取消");
-      rejectStaleUnbind = false;
-      checks.push("unbind confirmation closes on bridge change or removal and locks on a stale submission");
+      replaceBeforeUnbind = false;
+      checks.push("unbind closes on reused bridge ID, changed bridge or removal and locks on stale submission");
+      await reopen();
       await click("解除绑定");
       await localOnly.click();
       await page.getByRole("button", { name: "绑定 seenzus", exact: true }).waitFor();

@@ -63,6 +63,7 @@ export type Connector = {
   source_name?: string;
   device_count?: number;
   bridge_id?: string;
+  binding_id?: string;
   topic_root?: string;
   environment?: string;
   heartbeat_seconds?: number;

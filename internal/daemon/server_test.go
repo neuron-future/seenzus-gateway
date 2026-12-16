@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,9 @@ func TestForceUnbindAuthorization(t *testing.T) {
 		{auth.Admin, `{"force":true,"other":true}`, false, 400},
 		{auth.Admin, `{"force":true,"kind":"other"}`, false, 400},
 		{auth.Admin, `{"bridge_id":null}`, false, 400},
+		{auth.Admin, `{"binding_id":"bad","dry_run":true}`, false, 400},
+		{auth.Admin, `{"binding_id":null}`, false, 400},
+		{auth.Admin, `{"bridge_id":"fixture","binding_id":"` + strings.Repeat("0", 64) + `","force":true}`, false, 409},
 		{auth.Admin, `{"bridge_id":"bad/id","dry_run":true}`, false, 400},
 		{auth.Read, `{"bridge_id":"old","force":true}`, false, 403},
 		{auth.Admin, `{"bridge_id":"old"}`, false, 409},
@@ -62,13 +66,17 @@ func TestForceUnbindAuthorization(t *testing.T) {
 		}
 		check(true)
 	}
+	status, err := s.connector.Do(seenzus.WithLocalBindingID(t.Context()), "status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		credential, bridge string
 		readOnly           bool
 		want               int
 	}{{"", "fixture", false, 401}, {auth.Read, "fixture", false, 403}, {auth.Admin, "fixture", true, 403}, {auth.Admin, "old", false, 409}, {auth.Admin, "fixture", false, 200}} {
 		r := entryReq(localOrigin, "/api/web/command", map[string]any{
-			"group": "connector", "action": "unbind", "args": map[string]any{"kind": "seenzus", "yes": true, "force": true, "bridge_id": tc.bridge},
+			"group": "connector", "action": "unbind", "args": map[string]any{"kind": "seenzus", "yes": true, "force": true, "bridge_id": tc.bridge, "binding_id": status.(map[string]any)["binding_id"]},
 		}, true)
 		if tc.credential != "" {
 			login := entryResponse(s, entryReq(localOrigin, "/api/web/login", map[string]string{"token": tc.credential}, true))
@@ -83,6 +91,88 @@ func TestForceUnbindAuthorization(t *testing.T) {
 		}
 		check(tc.want != 200)
 	}
+}
+
+func TestWebUnbindReusedBridgeID(t *testing.T) {
+	s, auth := entryFixture(t)
+	s.connector = seenzus.New(s.root, nil)
+	broker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	go func() {
+		if peer, err := broker.Accept(); err == nil {
+			peer.Close() // leave the first retirement pending
+		}
+	}()
+	const bridge = "fixture-reused"
+	bind := func(topic string) {
+		t.Helper()
+		out, err := s.connector.Do(t.Context(), "bind", map[string]any{
+			"manual": true, "broker": "mqtt://" + broker.Addr().String(), "bridge_id": bridge, "topic_root": topic,
+		})
+		if err != nil || out.(map[string]any)["binding_id"] != nil {
+			t.Fatal("unexpected manual bind response")
+		}
+	}
+	login := entryResponse(s, entryReq(localOrigin, "/api/web/login", map[string]string{"token": auth.Admin}, true))
+	proof := entryData(t, login)["proof"]
+	cookie := login.Result().Cookies()[0]
+	command := func(group, action string, args map[string]any, want int) map[string]any {
+		t.Helper()
+		r := entryReq(localOrigin, "/api/web/command", map[string]any{"group": group, "action": action, "args": args}, true)
+		r.Header.Set("X-seenzus-gateway-Session-Proof", proof)
+		r.AddCookie(cookie)
+		w := entryResponse(s, r)
+		var reply struct {
+			Data  map[string]any
+			Error *control.Problem
+		}
+		if w.Code != want || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+			t.Fatalf("%s returned %d, want %d", action, w.Code, want)
+		}
+		if want == 409 && (reply.Error == nil || reply.Error.Code != "binding_changed") {
+			t.Fatal("expected binding_changed")
+		}
+		return reply.Data
+	}
+	status := func(topic string, retiring bool) string {
+		t.Helper()
+		v := command("gateway", "status", map[string]any{"section": "connectors"}, 200)["connector"].(map[string]any)
+		if v["bound"] != true || v["bridge_id"] != bridge || v["topic_root"] != topic || v["pending_cleanup"] != retiring ||
+			v["mqtt_diagnostics"] != nil || !control.ValidUnbindOption("binding_id", v["binding_id"]) {
+			t.Fatal("unexpected local dashboard status")
+		}
+		return v["binding_id"].(string)
+	}
+	unbind := func(id string, force bool, want int) {
+		t.Helper()
+		args := map[string]any{"kind": "seenzus", "yes": true, "bridge_id": bridge, "force": force}
+		if id != "" {
+			args["binding_id"] = id
+		}
+		command("connector", "unbind", args, want)
+	}
+	bind("old")
+	old := status("old", false)
+	unbind(old, false, 503)
+	if status("old", true) != old {
+		t.Fatal("retirement changed the identity")
+	}
+	unbind(old, true, 200)
+	bind("new")
+	current := status("new", false)
+	if old == current {
+		t.Fatal("manual replacement reused old identity")
+	}
+	unbind(old, false, 409)
+	unbind(old, true, 409)
+	unbind("", true, 409)
+	if status("new", false) != current {
+		t.Fatal("stale submission changed replacement")
+	}
+	unbind(current, true, 200)
 }
 
 func TestHTTPAuthorizationAndInput(t *testing.T) {

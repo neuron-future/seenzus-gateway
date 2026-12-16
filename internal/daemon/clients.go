@@ -10,6 +10,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"github.com/neuron-future/seenzus-gateway/internal/mcp"
 )
@@ -342,6 +343,9 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		}
 		if req.Args == nil {
 			req.Args = map[string]any{}
+		}
+		if (req.Group == "gateway" || req.Group == "connector") && req.Action == "status" && s.localSocket(r) {
+			ctx = seenzus.WithLocalBindingID(ctx)
 		}
 		value, err = s.clientCall(ctx, p, base, "web", req.Group, req.Action, req.Args)
 	default:

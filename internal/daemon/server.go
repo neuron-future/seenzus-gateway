@@ -310,8 +310,10 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		if cmd.Action == "unbind" {
 			// Validate has checked the command envelope. Only pass connector options.
 			options := map[string]any{"force": control.Bool(args, "force")}
-			if id, ok := args["bridge_id"]; ok {
-				options["bridge_id"] = id
+			for _, key := range []string{"bridge_id", "binding_id"} {
+				if id, ok := args[key]; ok {
+					options[key] = id
+				}
 			}
 			args = options
 		}
@@ -546,6 +548,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if (group == "connector" || group == "") && action == "status" && s.localSocket(r) {
 		ctx = seenzus.WithLocalDiagnostics(ctx)
+		ctx = seenzus.WithLocalBindingID(ctx)
 	}
 	if group == "connector" && action == "bind" {
 		ctx = s.pairingContext(ctx, principal{"local-admin", access.Admin}, "cli", "")

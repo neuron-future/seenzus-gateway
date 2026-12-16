@@ -273,7 +273,7 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 			}
 			switch mode {
 			case "immediate":
-				if b.Broker == "" || b.Pending != nil || rec.Code != 200 || f.commits.Load() != 0 {
+				if b.Broker == "" || b.BindingID == "" || b.Pending != nil || rec.Code != 200 || f.commits.Load() != 0 {
 					t.Fatal("immediate pairing")
 				}
 			case "reject":
@@ -288,10 +288,10 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 				if rec.Code != 202 || b.Pending == nil || c.cancel != nil {
 					t.Fatal("pending state")
 				}
-				raw, _ := c.Do(t.Context(), "status", nil)
+				raw, _ := c.Do(WithLocalBindingID(t.Context()), "status", nil)
 				buf, _ := json.Marshal(raw)
 				checkNoSecrets(t, string(buf), "")
-				if obj(raw)["pending_commit"] != true || obj(raw)["bound"] != false {
+				if obj(raw)["pending_commit"] != true || obj(raw)["bound"] != false || obj(raw)["binding_id"] != nil {
 					t.Fatal("premature status")
 				}
 				if mode == "expire-pending" {
@@ -321,7 +321,7 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 						t.Fatal("restart did not resolve pending transaction")
 					}
 				}
-				if (mode == "offline") != (b.Broker != "" && b.SourceID != "") {
+				if (mode == "offline") != (b.Broker != "" && b.SourceID != "" && b.BindingID != "") {
 					t.Fatal("wrong restart decision")
 				}
 			default:

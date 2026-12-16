@@ -270,6 +270,15 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 	if cmd.Writes && s.scope(p) != "admin" {
 		return nil, forbidden()
 	}
+	// A pre-upgrade browser may still hold an old force confirmation
+	// containing only a reusable bridge ID. Require a fresh confirmation.
+	if source == "web" && group == "connector" && action == "unbind" && control.Bool(args, "force") {
+		_, bridge := args["bridge_id"]
+		_, binding := args["binding_id"]
+		if !bridge || !binding {
+			return nil, config.NewError(3, "binding_changed", "Refresh and confirm the current binding before forcing local unbind.")
+		}
+	}
 	if group == "connector" && action == "bind" && args["mode"] != nil {
 		if s.publicURL != "" && source != "web" {
 			base = s.publicURL

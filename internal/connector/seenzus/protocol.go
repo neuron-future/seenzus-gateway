@@ -46,6 +46,7 @@ func uuid() string {
 }
 
 type Binding struct {
+	BindingID                                           string `json:"binding_id,omitempty"`
 	PairOwner                                           string `json:",omitempty"`
 	WorldID, WorldName                                  string
 	Pending                                             *pendingCommit `json:",omitempty"`
@@ -83,6 +84,8 @@ func brokerIdentity(raw string) string {
 	return u.String()
 }
 func sameBinding(a, b Binding) bool {
+	// The local confirmation ID is assigned on storage, not supplied by a peer.
+	a.BindingID, b.BindingID = "", ""
 	left, right := endpoint(a.Broker), endpoint(b.Broker)
 	a.Broker, b.Broker = left.String(), right.String()
 	return a == b

@@ -233,6 +233,13 @@ func (c *Connector) status(b Binding) object {
 }
 
 type localDiagnosticsKey struct{}
+type localBindingIDKey struct{}
+
+// WithLocalBindingID enables the unbind precondition in authenticated
+// loopback status responses, without enabling diagnostics for the dashboard.
+func WithLocalBindingID(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localBindingIDKey{}, true)
+}
 
 // WithLocalDiagnostics marks a daemon request after authentication and
 // loopback socket verification. No command argument can opt into it.
@@ -253,7 +260,10 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 				return nil, config.NewError(2, "invalid_request", "Invalid connector unbind arguments.")
 			}
 		}
-		if id, supplied := args["bridge_id"]; supplied && (b.Broker == "" || id != b.BridgeID) {
+		bridgeID, checkBridge := args["bridge_id"]
+		bindingID, checkBinding := args["binding_id"]
+		if checkBridge && (b.Broker == "" || bridgeID != b.BridgeID) ||
+			checkBinding && (b.Broker == "" || bindingID != b.BindingID) {
 			return nil, config.NewError(3, "binding_changed", "The connector binding has changed. Check the current binding before retrying.")
 		}
 	}
@@ -275,6 +285,20 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 	switch action {
 	case "status":
 		result := c.status(b)
+		if ctx.Value(localBindingIDKey{}) == true && b.Broker != "" && b.Pending == nil {
+			// Upgrade a legacy binding once under life. Never expose an ID
+			// that a restart or another status reader cannot recover.
+			if b.BindingID == "" {
+				b.BindingID, err = config.Random()
+				if err != nil || config.WritePrivate(c.root, bindingFile, b) != nil {
+					return nil, unavailable()
+				}
+			}
+			if !control.ValidUnbindOption("binding_id", b.BindingID) {
+				return nil, unavailable()
+			}
+			result["binding_id"] = b.BindingID
+		}
 		if ctx.Value(localDiagnosticsKey{}) == true {
 			result["mqtt_diagnostics"] = c.history.status()
 		}
@@ -344,6 +368,11 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 }
 func (c *Connector) storeBinding(b, next Binding) (any, error) {
 	var err error
+	// Every new binding gets a fresh identity even when bridge IDs are reused.
+	next.BindingID, err = config.Random()
+	if err != nil {
+		return nil, unavailable()
+	}
 	// Retain the previous spelling before an equivalent bind overwrites it.
 	if err = rememberBroker(c.root, b); err != nil {
 		return nil, unavailable()

@@ -96,6 +96,24 @@ func newLocalClient(t *testing.T) *localClient {
 	return client
 }
 
+func TestBindingIDStaysLocal(t *testing.T) {
+	c := newLocalClient(t)
+	c.binding.BindingID = fixtureHex(32)
+	c.connector.SetGateway(new(fakeGateway))
+	c.connector.bindingCtx = c.ctx
+	info := c.connector.manage(c.ctx, c.binding, command{Method: "GET", Path: gatewayPrefix + "integrations", Body: object{"owner": strings.Repeat("a", 64)}})
+	grant := c.connector.manage(c.ctx, c.binding, command{Method: "POST", Path: gatewayPrefix + "lan/grant", Body: c.body})
+	if info.Status != 200 || grant.Status != 200 {
+		t.Fatal("expected successful management and LAN grant responses")
+	}
+	for _, v := range []any{c.connector.presence(c.binding, "online"), c.connector.presence(c.binding, "offline"), info.Data, grant.Data} {
+		raw, err := json.Marshal(v)
+		if err != nil || strings.Contains(string(raw), c.binding.BindingID) || strings.Contains(string(raw), "binding_id") {
+			t.Fatal("local binding ID exposed remotely")
+		}
+	}
+}
+
 func (c *localClient) packet(raw []byte) string {
 	iv := make([]byte, 12)
 	rand.Read(iv)
