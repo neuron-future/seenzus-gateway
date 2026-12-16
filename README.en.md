@@ -30,7 +30,13 @@ Connect seenzus if you want control away from home, automations, or to share wit
 The first public package is still being prepared. Once it is released, send this message to your AI:
 
 ```text
-Please install seenzus Gateway for me. First read the README and SKILL.md at https://github.com/neuron-future/seenzus-gateway, check whether this computer meets the requirements, tell me what will change, and wait for my approval before installing. Then help me connect my first device. When an account login is needed, give me the link to the local page. Do not ask me to send you a password.
+Please install seenzus Gateway for me.
+First read the README and SKILL.md at https://github.com/neuron-future/seenzus-gateway.
+Check whether this computer meets the requirements, tell me what will change,
+and wait for my approval before installing.
+Then help me connect my first device.
+When an account login is needed, give me the link to the local page.
+Do not ask me to send you a password.
 ```
 
 To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, with commands). To try it today, [build from source](docs/DEVELOPMENT.md).

@@ -18,7 +18,7 @@
 > [!IMPORTANT]
 > **这台机器要先装好并启动 Docker（含 Docker Compose）。** 安装程序会检查，但不会替你安装。
 
-| 需要准备 | 说明 |
+| 准备 | 说明 |
 |---|---|
 | 系统 | Windows（x64）、macOS（Apple 芯片）、Linux（x64 或 ARM64）。NAS 需要是能运行 Docker Compose 的 Linux 系统。 |
 | Docker | 电脑上可以用 Docker Desktop，Linux 上可以用 Docker Engine 加 Compose 插件。 |
@@ -30,7 +30,11 @@
 首个公开安装包还在准备中。发布以后，把下面这段话发给你的 AI：
 
 ```text
-请帮我安装 seenzus Gateway。先读 https://github.com/neuron-future/seenzus-gateway 里的 README 和 SKILL.md，检查这台电脑符不符合条件，告诉我会改动什么，等我同意再安装。装好后，带我接入第一台设备。需要登录账号时，给我本机页面的链接，不要让我把密码发给你。
+请帮我安装 seenzus Gateway。
+先读 https://github.com/neuron-future/seenzus-gateway 里的 README 和 SKILL.md，
+检查这台电脑符不符合条件，告诉我会改动什么，等我同意再安装。
+装好后，带我接入第一台设备。
+需要登录账号时，给我本机页面的链接，不要让我把密码发给你。
 ```
 
 想自己动手，请看[安装与更新](docs/INSTALL.md)。现在就想试，可以[从源码构建](docs/DEVELOPMENT.md)。
