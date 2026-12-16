@@ -454,6 +454,21 @@ func enqueue(queue chan<- incoming, item incoming) *refusal {
 	}
 	return &refusal{id, item.ack, 429, "command_overload"}
 }
+
+func (c *Connector) handleCommand(ctx context.Context, b Binding, item incoming) (string, response) {
+	req, ok := parseCommand(item.id, item.payload)
+	if !ok {
+		return item.id, response{outcome: outcome{Status: 400, Error: "invalid_json"}}
+	}
+	if item.retained {
+		return req.MsgID, denied(403, "Retained commands cannot execute")
+	}
+	c.requests.Add(1)
+	run, stop := context.WithTimeout(ctx, 12*time.Second)
+	defer stop()
+	return req.MsgID, c.dispatch(run, b, req)
+}
+
 func clientOptions(b Binding) *mqtt.ClientOptions {
 	// Paho checks the Remaining Length before allocating its payload buffer. The
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
@@ -570,22 +585,11 @@ func (c *Connector) session(parent context.Context, b Binding) {
 					if ctx.Err() != nil {
 						return
 					}
-					req, ok := parseCommand(item.id, item.payload)
-					r := response{outcome: outcome{Status: 400, Error: "invalid_json"}}
-					if !ok {
-						req.MsgID = item.id
-					} else if item.retained {
-						r = denied(403, "Retained commands cannot execute")
-					} else {
-						c.requests.Add(1)
-						run, stop := context.WithTimeout(ctx, 12*time.Second)
-						r = c.dispatch(run, b, req)
-						stop()
-					}
+					id, r := c.handleCommand(ctx, b, item)
 					if r.Status >= 400 {
 						c.errors.Add(1)
 					}
-					if !publish(ctx, m, t.path("result/"+req.MsgID), false, result(b, req.MsgID, r.outcome)) {
+					if !publish(ctx, m, t.path("result/"+id), false, result(b, id, r.outcome)) {
 						cancel()
 						return
 					}
@@ -597,7 +601,7 @@ func (c *Connector) session(parent context.Context, b Binding) {
 						}
 					}
 					for _, e := range r.states {
-						publish(ctx, m, t.path("state/"+e.ID), false, state(b, e, "command", req.MsgID))
+						publish(ctx, m, t.path("state/"+e.ID), false, state(b, e, "command", id))
 					}
 				}
 			}

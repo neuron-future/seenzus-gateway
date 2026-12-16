@@ -196,7 +196,7 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 			kind := mapAt((*snap)["step"])["kind"]
 			if kind != "done" && kind != "failed" {
 				if domain != s.req.Domain {
-					return nil, invalid()
+					return nil, config.NewError(3, "authorization_conflict", "An authorization session is active for another integration.")
 				}
 				return *snap, nil
 			}

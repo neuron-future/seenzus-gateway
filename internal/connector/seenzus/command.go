@@ -29,10 +29,13 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		return command{}, false
 	}
 	if path, ok := v["path"].(string); ok && strings.HasPrefix(path, gatewayPrefix) {
-		// Unmarshal silently replaces lone surrogate escapes. Validate the
-		// original bytes before forwarding operator input to the gateway.
-		if (path == gatewayPrefix+"auth/submit" || path == gatewayPrefix+"auth/callback") && !jsontext.Value(raw).IsValid() {
-			return command{}, false
+		// Unmarshal merges duplicate names and replaces lone surrogate escapes.
+		// Check the original bytes before forwarding operator input.
+		switch path {
+		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback":
+			if !jsontext.Value(raw).IsValid() {
+				return command{}, false
+			}
 		}
 		if len(v) != 4 || v["msgId"] != topicID || (v["method"] != "GET" && v["method"] != "POST") || obj(v["body"]) == nil || len(path) > 128 {
 			return command{}, false

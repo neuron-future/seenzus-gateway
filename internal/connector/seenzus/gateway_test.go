@@ -3,10 +3,14 @@ package seenzus
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 )
 
 func TestGatewayWireNamespace(t *testing.T) {
@@ -43,12 +47,6 @@ func checkPairingCapabilities(t *testing.T, c *Connector, b Binding, want bool) 
 	}
 }
 
-type invalidStartGateway struct{ fakeGateway }
-
-func (*invalidStartGateway) Auth(context.Context, context.Context, string, string, object) (object, error) {
-	return nil, config.NewError(2, "invalid_authorization", "fixture")
-}
-
 func TestRemoteGatewayBoundary(t *testing.T) {
 	g := new(fakeGateway)
 	binding, cancel := context.WithCancel(t.Context())
@@ -58,13 +56,6 @@ func TestRemoteGatewayBoundary(t *testing.T) {
 	owner := strings.Repeat("a", 64)
 	r := command{Path: gatewayPrefix + "auth/start", Method: "POST", MsgID: "request", Body: object{"owner": owner, "domain": "xiaomi_home"}}
 	checkPairingCapabilities(t, c, b, false)
-	c.SetGateway(&invalidStartGateway{})
-	invalid := r
-	invalid.MsgID = "bad-language"
-	invalid.Body = object{"owner": owner, "domain": "xiaomi_home", "language": "zh"}
-	if c.dispatch(t.Context(), b, invalid).Status != 400 {
-		t.Fatal("invalid start did not return 400")
-	}
 	c.SetGateway(g)
 	c.pending.Store(true)
 	checkPairingCapabilities(t, c, b, false)
@@ -113,8 +104,99 @@ func TestRemoteGatewayBoundary(t *testing.T) {
 	}
 }
 
+type sessionGateway struct {
+	fakeGateway // Only Info and Search are stubbed.
+	gate        sync.Mutex
+	manager     *authsession.Manager
+}
+
+func (g *sessionGateway) Changes() <-chan struct{} { return g.manager.Changes() }
+
+func (g *sessionGateway) Auth(ctx, binding context.Context, action, owner string, body object) (object, error) {
+	g.gate.Lock()
+	defer g.gate.Unlock()
+	return g.manager.RemoteAuth(ctx, binding, action, owner, body)
+}
+
+func TestRemoteStartWire(t *testing.T) {
+	g := new(sessionGateway)
+	g.manager = authsession.New(t.TempDir(), 1, func(_ context.Context, group, action string, _ object) (any, error) {
+		switch group + "/" + action {
+		case "device/list":
+			return []object{}, nil
+		case "integration/search":
+			return []object{{"domain": "xiaomi_home", "source": "builtin"}}, nil
+		}
+		t.Error("unexpected engine call", group, action)
+		return nil, nil
+	}, &g.gate)
+	defer g.manager.Close()
+	c := &Connector{bindingCtx: t.Context()}
+	c.SetGateway(g)
+	b := Binding{Username: "fixture", Password: "fixture", WorldID: "world", SourceID: "source", BridgeID: "bridge", Environment: "cn", Source: "web_pair", Broker: "mqtts://broker.invalid"}
+	owner := `"owner":"` + strings.Repeat("a", 64) + `"`
+	start := owner + `,"domain":"xiaomi_home"`
+	// Keep the body as raw wire members so duplicate keys survive until parsing.
+	send := func(id, method, action, members string, want int) object {
+		t.Helper()
+		raw := fmt.Sprintf(`{"method":%q,"path":%q,"msgId":%q,"body":{%s}}`, method, gatewayPrefix+"auth/"+action, id, members)
+		msgID, r := c.handleCommand(t.Context(), b, incoming{id: id, payload: []byte(raw)})
+		wire := result(b, msgID, r.outcome)
+		if wire["msgId"] != id || wire["status"] != want {
+			t.Errorf("%s: status %v, want %d with matching message ID", id, wire["status"], want)
+		}
+		return wire
+	}
+	first := send("first", "POST", "start", start, 200)
+	send("first", "POST", "start", start, 409)
+	var current object
+	deadline := time.After(5 * time.Second)
+	for {
+		current = obj(send("read", "GET", "status", owner, 200)["data"])
+		if obj(current["step"])["kind"] == "select" {
+			break
+		}
+		select {
+		case <-g.Changes():
+		case <-deadline:
+			t.Fatal("no active region selection")
+		}
+	}
+	if current["sessionId"] != obj(first["data"])["sessionId"] || current["sessionId"] == nil {
+		t.Fatal("lost active session")
+	}
+	for id, members := range map[string]string{
+		"language": start + `,"language":"zh"`,
+		"unknown":  start + `,"extra":"en"`,
+		"fourth":   start + `,"language":"en","extra":0`,
+		"domain":   owner + `,"domain":"invalid-domain"`,
+	} {
+		if obj(send(id, "POST", "start", members, 400)["data"])["message"] != "Invalid gateway request" {
+			t.Error("wrong validation response", id)
+		}
+	}
+	for id, members := range map[string]string{
+		"duplicate-null":    start + `,"language":null,"language":"zh-Hans"`,
+		"duplicate-invalid": start + `,"language":"zh","language":"en"`,
+		"duplicate-domain":  owner + `,"domain":"other","domain":"xiaomi_home"`,
+		"duplicate-owner":   `"owner":null,` + start,
+	} {
+		if send(id, "POST", "start", members, 400)["error"] != "invalid_json" {
+			t.Error("duplicate reached dispatch", id)
+		}
+	}
+	for id, suffix := range map[string]string{"legacy": "", "localized": `,"language":"zh-Hans"`} {
+		send("conflict-"+id, "POST", "start", owner+`,"domain":"midea"`+suffix, 409)
+		if got := send("reuse-"+id, "POST", "start", start+suffix, 200); !reflect.DeepEqual(got["data"], current) {
+			t.Error("active snapshot changed", id)
+		}
+	}
+	b.Environment = "custom"
+	send("untrusted", "POST", "start", start, 403)
+}
+
 func TestRemoteAuthUnicode(t *testing.T) {
-	for _, path := range []string{"auth/submit", "auth/callback"} {
+	for _, path := range []string{"auth/start", "auth/submit", "auth/callback"} {
 		for input, want := range map[string]bool{
 			`\uD800`: false, `\uDFFF`: false, `\uD800x`: false,
 			`\ud83d\ude00`: true, `\\uD800`: true, `\ufffd`: true,
