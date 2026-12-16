@@ -321,3 +321,109 @@ func TestMQTTTransportLoopback(t *testing.T) {
 		})
 	}
 }
+
+func TestMQTTSnapshotPendingSocketWrite(t *testing.T) {
+	for _, cause := range []string{"unready", "replacement", "cancelFull"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, fence, broker, b := fencedPipe(t, nil)
+				p := &syncFixturePool{view: fixtureSnapshot(1), changed: make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b),
+					stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: fence.Fence}
+				defer pub.closeClient(0)
+				job, stop := context.WithCancel(ctx)
+				defer stop()
+				want := int32(1)
+				if cause == "cancelFull" {
+					v := pub.captureView()
+					go pub.snapshot(job, v.states(v.Devices[0].Entities), "full_snapshot", "old")
+				} else {
+					go pub.syncPool(ctx)
+					cat := readPipePublish(t, broker)
+					if cat.TopicName != pub.topics.path("catalog") || len(cat.Payload) == 0 {
+						t.Fatal("expected startup catalog")
+					}
+					ackPipe(t, broker, cat)
+					want++
+				}
+				// Accept the state into Paho but leave the pipe unread.
+				synctest.Wait()
+				if client.started.Load() != want || client.admitted.Load() != want || fence.conn.fenced.Load() {
+					t.Fatal("expected an admitted QoS 0 state blocked in the socket")
+				}
+				switch cause {
+				case "unready":
+					p.replace(pool.Snapshot{})
+				case "replacement":
+					v := fixtureSnapshot(1)
+					v.Generation++
+					p.replace(v)
+				case "cancelFull":
+					stop()
+				}
+				synctest.Wait()
+				if !fence.conn.fenced.Load() || ctx.Err() == nil || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
+					t.Fatal("pending state did not synchronously retire the transport")
+				}
+				checkFencedPipe(t, fence, broker)
+			})
+		})
+	}
+}
+
+func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
+	for _, path := range []string{"session", "retirement"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "timeout"}
+				peers := make(chan net.Conn, 2)
+				opts := clientOptions(b).SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) {
+					conn, peer := net.Pipe()
+					peers <- peer
+					return conn, nil
+				})
+				var client *observedClient
+				newClient := func(o *mqtt.ClientOptions) mqtt.Client {
+					client = &observedClient{Client: mqtt.NewClient(o)}
+					return client
+				}
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if path == "retirement" {
+						if retireWithOptions(t.Context(), b, opts, newClient) {
+							t.Error("retirement succeeded without a handshake")
+						}
+					} else {
+						new(Connector).sessionWithOptions(t.Context(), b, opts, newClient)
+					}
+				}()
+				// Withhold both CONNACKs. The fallback starts four seconds into
+				// the connector's shared six-second budget.
+				var peer net.Conn
+				for _, version := range []byte{4, 3} {
+					peer = <-peers
+					defer peer.Close()
+					packet, err := packets.ReadPacket(peer)
+					if cp, ok := packet.(*packets.ConnectPacket); err != nil || !ok || cp.ProtocolVersion != version {
+						t.Fatalf("expected CONNECT protocol %d, got %T (%v)", version, packet, err)
+					}
+				}
+				<-done
+				if time.Since(start) != 6*time.Second || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
+					t.Fatal("handshake budget did not trigger immediate disconnect")
+				}
+				if err := packets.NewControlPacket(packets.Connack).Write(peer); err == nil {
+					t.Fatal("fallback accepted a late CONNACK")
+				}
+				synctest.Wait()
+				if client.IsConnectionOpen() {
+					t.Fatal("orphaned MQTT session")
+				}
+			})
+		})
+	}
+}

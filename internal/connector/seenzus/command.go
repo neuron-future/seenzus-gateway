@@ -85,10 +85,25 @@ func digest(v any) string {
 type response struct {
 	outcome
 	states            []pool.Entity
+	stateGeneration   uint64
 	fullSnapshotReady bool
 	fullSnapshot      stateSnapshot
 	catalog           object
 	catalogSnapshot   poolView
+}
+
+// A result PUBACK can straddle a pool rebuild. Pin command states to the
+// ready generation at readback, before recording or publishing the result.
+func (r *response) pinReadbacks(p devicePool) {
+	if len(r.states) == 0 {
+		return
+	}
+	v, _ := p.View()
+	if !v.Ready {
+		r.states = nil
+		return
+	}
+	r.stateGeneration = v.Generation
 }
 
 func denied(status int, reason string) response {
@@ -150,11 +165,18 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 				if entity, ok := raw.(pool.Entity); ok && err == nil {
 					entity.State = str(row["state"])
 					entity.Attributes = obj(row["attributes"])
+					if changed := str(row["last_changed"]); changed != "" {
+						entity.LastChanged = changed
+					}
+					if updated := str(row["last_updated"]); updated != "" {
+						entity.LastUpdated = updated
+					}
 					entity.Available = entity.State != "unavailable"
 					r.states = append(r.states, entity)
 				}
 			}
 		}
+		r.pinReadbacks(c.pool)
 		if !c.complete(key, r.outcome) {
 			return response{outcome: outcome{Status: 409, Error: "control_outcome_unknown"}}
 		}
@@ -199,5 +221,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		data = e.WireState()
 		touched = []pool.Entity{e}
 	}
-	return response{outcome: outcome{Status: 200, Data: data}, states: touched}
+	r := response{outcome: outcome{Status: 200, Data: data}, states: touched}
+	r.pinReadbacks(c.pool)
+	return r
 }

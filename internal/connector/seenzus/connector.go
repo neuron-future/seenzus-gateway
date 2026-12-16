@@ -381,15 +381,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !b.Retiring || ctx.Err() != nil {
 			return cleanupPending()
 		}
-		opts := clientOptions(b)
-		fence := attachTransportFence(opts)
-		m := mqtt.NewClient(opts)
-		token := m.Connect()
-		if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
-			return cleanupPending()
-		}
-		pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence}
-		if !pub.retire(ctx) {
+		if !retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
 			return cleanupPending()
 		}
 	}
@@ -403,6 +395,29 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 	c.notify()
 	return nil
 }
+
+func retireWithOptions(ctx context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
+	fence := attachTransportFence(opts)
+	m := newClient(opts)
+	if !connectMQTT(m, fence) {
+		return false
+	}
+	pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence}
+	return pub.retire(ctx)
+}
+
+func connectMQTT(m mqtt.Client, fence *transportFence) bool {
+	token := m.Connect()
+	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
+		// Paho may still be negotiating a protocol fallback. Close this
+		// connection and reject any later dial before returning ownership.
+		fence.Fence()
+		m.Disconnect(0)
+		return false
+	}
+	return true
+}
+
 func wait(ctx context.Context, t mqtt.Token) bool {
 	return pendingPublish{t, time.Now().Add(publishTimeout)}.wait(ctx)
 }
@@ -460,8 +475,8 @@ func (p *sessionPublisher) abandon() {
 	})
 }
 
-// Paho cannot withdraw a blocked Publish. Only cancellation during that call
-// poisons the transport. A returned token belongs to the normal ACK phase.
+// Paho cannot withdraw a blocked Publish. Once it returns, the caller owns
+// the token and distinguishes a pending QoS 0 write from a QoS 1 PUBACK.
 func (p *sessionPublisher) admit(ctx context.Context, watch *stateWatch, send func() mqtt.Token) pendingPublish {
 	var revision <-chan struct{}
 	if watch != nil {
@@ -627,8 +642,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { cancel() })
 	m := newClient(opts)
 	// Always wait for the bounded handshake before abandoning a client, including on shutdown.
-	token := m.Connect()
-	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
+	if !connectMQTT(m, fence) {
 		return
 	}
 	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: fence.Fence}
@@ -754,7 +768,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 						}
 					}
 					for _, e := range r.states {
-						pub.sendState(ctx, e, "command", id).wait(ctx)
+						pub.sendStateInGeneration(ctx, e, "command", id, &r.stateGeneration).wait(ctx)
 					}
 				}
 			}

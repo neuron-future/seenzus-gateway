@@ -61,10 +61,11 @@ func (v poolView) states(entities []pool.Entity) stateSnapshot {
 }
 
 type committedState struct {
-	seq     uint64
-	entity  pool.Entity
-	source  string
-	tsMilli int64
+	generation uint64
+	seq        uint64
+	entity     pool.Entity
+	source     string
+	tsMilli    int64
 }
 
 type sessionPublisher struct {
@@ -162,15 +163,13 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 			if !p.lockState(ctx) {
 				return
 			}
-			if p.stateSeq.Load() == v.capturedSeq {
-				p.committed = nil
-			} else {
-				// A command may have confirmed a new value while a catalog
-				// or tombstone waited for PUBACK. Retire only the pre-capture records.
-				for id, prev := range p.committed {
-					if prev.seq <= v.capturedSeq {
-						delete(p.committed, id)
-					}
+			// A command from the replacement generation may already have
+			// committed before we captured its catalog. A tombstone must also
+			// preserve readbacks committed while waiting for its PUBACK.
+			for id, prev := range p.committed {
+				if (v.Ready && prev.generation < v.Generation) ||
+					(!v.Ready && prev.generation <= v.Generation && prev.seq <= v.capturedSeq) {
+					delete(p.committed, id)
 				}
 			}
 			<-p.stateGate
@@ -227,23 +226,38 @@ func (p *sessionPublisher) lockState(ctx context.Context) bool {
 }
 
 func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source, id string) pendingPublish {
-	if local := p.connector.local.Load(); id == "" && local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
-		source = "command"
+	return p.sendStateInGeneration(ctx, e, source, id, nil)
+}
+
+func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Entity, source, id string, expected *uint64) pendingPublish {
+	if p.connector != nil && id == "" {
+		if local := p.connector.local.Load(); local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
+			source = "command"
+		}
 	}
 	if !p.lockState(ctx) {
 		return pendingPublish{}
 	}
 	defer func() { <-p.stateGate }()
-	return p.commitLocked(ctx, e, source, id, nil)
+	var generation uint64
+	if p.connector != nil && p.connector.pool != nil {
+		v, _ := p.connector.pool.View()
+		if expected != nil && (!v.Ready || v.Generation != *expected) {
+			return pendingPublish{}
+		}
+		generation = v.Generation
+	}
+	return p.commitLocked(ctx, e, source, id, generation, nil)
 }
-func (p *sessionPublisher) commitLocked(ctx context.Context, e pool.Entity, source, id string, watch *stateWatch) pendingPublish {
+
+func (p *sessionPublisher) commitLocked(ctx context.Context, e pool.Entity, source, id string, generation uint64, watch *stateWatch) pendingPublish {
 	at := time.Now().UTC()
 	sent := p.sendLocked(ctx, e, source, id, at.Format(time.RFC3339Nano), 1, watch)
 	if sent.token != nil && sent.token.Error() == nil {
 		if p.committed == nil {
 			p.committed = make(map[string]committedState)
 		}
-		p.committed[e.ID] = committedState{seq: p.stateSeq.Add(1), entity: e, source: source, tsMilli: at.UnixMilli()}
+		p.committed[e.ID] = committedState{generation: generation, seq: p.stateSeq.Add(1), entity: e, source: source, tsMilli: at.UnixMilli()}
 	}
 	return sent
 }
@@ -262,6 +276,18 @@ func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source
 	})
 }
 
+func olderUpdated(candidate, committed string) bool {
+	if candidate == "" || committed == "" {
+		return false
+	}
+	c, err := time.Parse(time.RFC3339Nano, candidate)
+	if err != nil {
+		return false
+	}
+	prev, err := time.Parse(time.RFC3339Nano, committed)
+	return err == nil && c.Before(prev)
+}
+
 // A REST readback may precede its WebSocket event. The consumer compares
 // timestamps at millisecond precision, so equality cannot break that tie.
 func (p *sessionPublisher) superseded(s *stateSnapshot, d stateDiff, diff bool) bool {
@@ -269,7 +295,8 @@ func (p *sessionPublisher) superseded(s *stateSnapshot, d stateDiff, diff bool) 
 	if !ok || reflect.DeepEqual(prev.entity, d.entity) {
 		return false
 	}
-	if s.hasSeq && prev.seq > s.capturedSeq {
+	// The pool may have queued an older event before this view was captured.
+	if olderUpdated(d.entity.LastUpdated, prev.entity.LastUpdated) || (s.hasSeq && prev.seq > s.capturedSeq) {
 		return true
 	}
 	if diff {
@@ -389,7 +416,7 @@ func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot,
 		}
 		watch := &stateWatch{view: *s, entity: e}
 		if diff {
-			sent = p.commitLocked(ctx, e, source, id, watch)
+			sent = p.commitLocked(ctx, e, source, id, s.generation, watch)
 		} else {
 			sent = p.sendLocked(ctx, e, source, id, s.capturedAt, 0, watch)
 		}
@@ -411,15 +438,24 @@ func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot,
 	return pendingPublish{}, false
 }
 
-// QoS 0 snapshots are best effort. A failed write stops this stream, not a
-// healthy connection. Updated entities are covered by the QoS 1 diff.
+// QoS 0 snapshots are best effort. Updated entities are covered by the QoS 1 diff.
 func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source, id string) {
 	for i, e := range s.entities {
 		if i > 0 && i%snapshotBatchSize == 0 && !s.wait(ctx, p.connector.pool, nil, snapshotBatchPause) {
 			return
 		}
 		sent, ok := p.submitObserved(ctx, &s, stateDiff{entity: e}, source, id)
-		if !ok || (sent.token != nil && !s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline))) {
+		if !ok {
+			return
+		}
+		if sent.token != nil && !s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline)) {
+			// QoS 0 completes only after the socket write. An unfinished
+			// write could otherwise escape after invalidation or preemption.
+			select {
+			case <-sent.token.Done():
+			default:
+				p.abandon()
+			}
 			return
 		}
 	}
