@@ -1,0 +1,55 @@
+# 从源码构建与验证
+
+面向想自己构建或参与开发的人。只想安装使用，请看 [安装与更新](INSTALL.md)。
+
+## Build and start / 构建与启动
+
+Run from the repository root with Go 1.27 and Docker Compose. On Windows, build with `-o seenzus-gateway.exe` and invoke `.\seenzus-gateway.exe`. Choose an empty data directory for the first start.
+
+```sh
+docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.1 .
+go build -o seenzus-gateway ./cmd/seenzus-gateway
+export SEENZUS_GATEWAY_HOME="$PWD/output/gateway"
+./seenzus-gateway up
+./seenzus-gateway ui --open
+./seenzus-gateway service enable mosquitto
+./seenzus-gateway doctor --json
+./seenzus-gateway device list --fields id,name,online
+./seenzus-gateway down
+```
+
+首次启动自动创建管理员、签发引擎凭据并清理三个预装配置条目。默认回环端口为守护进程 9792、引擎 8123、本地 MQTT 1883。首次运行前可用 `SEENZUS_GATEWAY_LISTEN`、`SEENZUS_GATEWAY_PORT` 和 `SEENZUS_GATEWAY_MQTT_PORT` 分别指定。此后网关从数据目录读取端口和绑定。运行 `seenzus-gateway --help --json` 查看全部命令。[CLI 与 HTTP 接口](CONTROL_API.md)
+
+The default image includes English and Simplified Chinese. To add Japanese at build time, pass `--build-arg SEENZUS_GATEWAY_LANGUAGES=en,zh-Hans,ja` and use a different local tag. Translations come from the same Core wheel. Set `UV_INDEX_URL` at runtime to choose a PyPI mirror. For the build, pass `--build-arg UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple`. Each supported Core version uses its own constraints file and derives the frontend version and dependency directory from the Core release.
+
+## Verify / 本地复核
+
+端到端验收使用 Go 1.27、支持 Go race detector 的 C 编译器、Python 3.11+、paho-mqtt 2.x、Docker Compose 和前述本地引擎镜像。跨语言测试从 `SEENZUS_GATEWAY_BRIDGE_REFERENCE` 指定的只读上游插件目录加载协议。设置 `SEENZUS_GATEWAY_TEST_ENGINE=1` 可同时运行容器启停与凭据恢复回归。
+
+```sh
+go test -race ./...
+go vet ./...
+python -B scripts/verify_m1.py --binary ./seenzus-gateway
+```
+
+容器验收使用随机回环端口、经认证的本地 Mosquitto、模拟温湿度计和开关。脚本在 `output/m0-m1/m1-e2e.json` 记录内存、心跳、控制回读、备份恢复及清理结果。
+
+The host verifier needs Python with `websockets.sync.client` (tested with 17.0.1). Supply paths to independently obtained plugin directories. The test mounts them read-only, stops before third-party login or cloud pairing, and removes both disposable containers and their data. Evidence is written under the ignored `output/m0-m1/` directory.
+
+Run `python -B engine/verify_m0.py --help` for the two path options. Both directories and the reference image below are not part of this repository, so these two checks are optional.
+
+Run `python -B engine/verify_release.py` to compare the local amd64 image against an earlier reference image and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.1-arm64 -f engine/Dockerfile .`.
+
+## Attribution / 归属
+
+seenzus-gateway uses the Apache-2.0 licensed Home Assistant Core as its device engine. seenzus-gateway is independent of Home Assistant and the Open Home Foundation, and neither endorses this project. Community integrations remain subject to their upstream licenses. [License](../LICENSE) · [Notice](../NOTICE)
+
+## 许可与源码
+
+运行 `seenzus-gateway notices` 可离线查看完整许可。随包的 [NOTICE](../NOTICE) 和 [第三方声明](../THIRD_PARTY_NOTICES.txt) 说明了对应源码的获取方式和书面要约。
+
+### 引擎对应源码
+
+在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-ota/releases) 选择版本，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
+
+签发公钥的核对与轮换见 [发布审批与对应源码](ARCHITECTURE.md#发布审批与对应源码)。
