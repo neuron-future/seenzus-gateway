@@ -1,4 +1,4 @@
-import { tr } from "./i18n";
+import { faultMessage, tr } from "./i18n";
 import { useEffect, useState } from "preact/hooks";
 import {
   Archive,
@@ -14,6 +14,7 @@ import {
 } from "lucide-preact";
 import {
   api,
+  ApiError,
   command,
   date,
   message,
@@ -33,6 +34,7 @@ export type Confirmation = {
   description: () => string;
   label: () => string;
   run: () => Promise<void>;
+  localUnbind?: { pending: boolean; run: () => Promise<void> };
 };
 export function Confirm({
   item,
@@ -41,8 +43,23 @@ export function Confirm({
   item: Confirmation;
   close: () => void;
 }) {
-  const [busy, setBusy] = useState(false),
+  const [pending, setPending] = useState(item.localUnbind?.pending),
+    [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  async function submit(run: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await run();
+      close();
+    } catch (e) {
+      if (item.localUnbind && e instanceof ApiError && e.code === "cleanup_pending")
+        setPending(true);
+      else setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <Modal
       title={item.title()}
@@ -51,6 +68,12 @@ export function Confirm({
       }}
     >
       <p>{item.description()}</p>
+      {pending && item.localUnbind && (
+        <>
+          <Notice text={faultMessage("cleanup_pending")} />
+          <p>{tr("强制解绑只会清除本机绑定，远端可能仍保留设备目录和在线状态。", "Forcing local removal may leave the device catalog and online status on the broker.")}</p>
+        </>
+      )}
       <Notice text={error} />
       <div class="actions end">
         <button class="btn" disabled={busy} onClick={close}>
@@ -59,20 +82,15 @@ export function Confirm({
         <button
           class="danger"
           disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await item.run();
-              close();
-            } catch (e) {
-              setError(message(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onClick={() => submit(item.run)}
         >
           {busy ? tr("执行中…", "Working…") : item.label()}
         </button>
+        {pending && item.localUnbind && (
+          <button class="danger" disabled={busy} onClick={() => submit(item.localUnbind!.run)}>
+            {tr("强制仅解绑本地", "Force local unbind")}
+          </button>
+        )}
       </div>
     </Modal>
   );
@@ -241,6 +259,15 @@ export function AccessPanel({
     [formError, setFormError] = useState(""),
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
+  async function unbind(force = false) {
+    await command("connector", "unbind", {
+      kind: "seenzus",
+      yes: true,
+      ...(force ? { force: true } : {}),
+    });
+    setPairing(false);
+    refresh();
+  }
   const config = JSON.stringify(
     {
       mcpServers: {
@@ -325,13 +352,8 @@ export function AccessPanel({
                     title: () => tr("解绑 seenzus", "Unpair from seenzus"),
                     description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
                     label: () => tr("确认解绑", "Confirm unpairing"),
-                    run: async () => {
-                      await command("connector", "unbind", {
-                        kind: "seenzus",
-                        yes: true,
-                      });
-                      refresh();
-                    },
+                    run: () => unbind(),
+                    localUnbind: { pending: !!connector.pending_cleanup, run: () => unbind(true) },
                   })
                 }
               >

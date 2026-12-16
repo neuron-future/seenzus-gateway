@@ -234,6 +234,9 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		}
 	}
 	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && cmd.Action == "install") && cmd.Group != "backup" && cmd.Group != "update" {
+		if cmd.Group == "connector" && cmd.Action == "unbind" {
+			return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action, "local_only": control.Bool(args, "force")}, nil
+		}
 		return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action}, nil
 	}
 	switch cmd.Group {
@@ -304,6 +307,10 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "service":
 		return service.Run(ctx, s.client, cmd.Action, args)
 	case "connector":
+		if cmd.Action == "unbind" {
+			// Validate has checked the command envelope. Only pass connector options.
+			args = map[string]any{"force": control.Bool(args, "force")}
+		}
 		if cmd.Action == "bind" && control.Str(args, "kind") != "seenzus" {
 			return nil, config.NewError(2, "kind", "Select the seenzus connector.")
 		}

@@ -1,8 +1,11 @@
 package webui
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -37,6 +40,17 @@ func TestEmbeddedApplication(t *testing.T) {
 		r := request("GET", path)
 		if r.Code != 200 || r.Body.Len() == 0 || !strings.Contains(r.Header().Get("Cache-Control"), "immutable") || r.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatal("embedded asset", path)
+		}
+		disk, err := os.ReadFile(filepath.Join("..", "..", "web", "dist", path))
+		if err != nil || !bytes.Equal(disk, r.Body.Bytes()) {
+			t.Fatal("served asset differs from built dashboard", path)
+		}
+		if strings.HasSuffix(path, ".js") {
+			for _, label := range []string{"cleanup_pending", "强制仅解绑本地", "Force local unbind"} {
+				if !bytes.Contains(disk, []byte(label)) {
+					t.Fatal("missing embedded unbind UI", label)
+				}
+			}
 		}
 	}
 	for _, path := range []string{"/other", "/api/web/token", "/auth/", "/auth/id/extra", "/assets/unknown.js", "/assets/../index.html", "/index.html"} {

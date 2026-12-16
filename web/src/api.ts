@@ -1,4 +1,4 @@
-import { feedback, tr } from "./i18n";
+import { faultMessage, feedback, tr } from "./i18n";
 import { forgetSession, rememberSession, sessionProof } from "./session";
 export type Args = Record<string, unknown>;
 export type Scope = "admin" | "read_only";
@@ -198,7 +198,7 @@ export async function api<T>(
       feedback("网关响应无法读取。"),
     );
   }
-  if (!response.ok || !msg.ok) {
+  if (!response.ok || !msg?.ok) {
     if (
       response.status === 401 &&
       route !== "me" &&
@@ -206,11 +206,8 @@ export async function api<T>(
       forgetSession(proof)
     )
       window.dispatchEvent(new Event("seenzus-gateway:expired"));
-    throw new ApiError(
-      response.status,
-      String(msg.error?.code || "error"),
-      String(msg.error?.message || feedback("操作未完成，请重试。")),
-    );
+    const code = typeof msg?.error?.code === "string" ? msg.error.code : "error";
+    throw new ApiError(response.status, code, faultMessage(code));
   }
   if (login) {
     rememberSession(msg.data);

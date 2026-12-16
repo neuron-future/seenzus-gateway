@@ -63,7 +63,7 @@ var Commands = []Command{
 	{"integration", "search", false, []string{"query"}, "Search built-in and configured community integrations."}, {"integration", "install", true, []string{"domain"}, "Install a confirmed integration from its licensed upstream repository."}, {"integration", "connect", true, []string{"domain"}, "Start or continue a configuration flow."}, {"integration", "list", false, nil, "List integration instances."}, {"integration", "reauth", true, []string{"id"}, "Reauthorize an existing instance."}, {"integration", "remove", true, []string{"id"}, "Remove a confirmed integration instance."},
 	{"service", "list", false, nil, "Show companion services."}, {"service", "enable", true, []string{"id"}, "Start and connect a companion service."}, {"service", "disable", true, []string{"id"}, "Stop a companion service."}, {"service", "logs", false, []string{"id"}, "Show sanitized service diagnostics."},
 	{"device", "list", false, nil, "List third-party devices in the synchronized pool."}, {"device", "get", false, []string{"id"}, "Read a device and its entities."}, {"device", "history", false, []string{"id"}, "Read recorder history for a pool member."}, {"device", "call", true, []string{"id", "service"}, "Call an allowed entity service and verify the resulting state."},
-	{"connector", "bind", true, []string{"kind"}, "Bind seenzus with --mode relay --environment cn|global. Omit --callback-scope for Device Flow."}, {"connector", "status", false, nil, "Report connector transport and health."}, {"connector", "unbind", true, nil, "Unbind the active connector."},
+	{"connector", "bind", true, []string{"kind"}, "Bind seenzus with --mode relay --environment cn|global. Omit --callback-scope for Device Flow."}, {"connector", "status", false, nil, "Report connector transport and health."}, {"connector", "unbind", true, nil, "Unbind the active connector. Use --force --yes for local removal without broker cleanup, or preview with --dry-run."},
 	{"backup", "create", true, nil, "Create a consistent, authenticated gateway archive."}, {"backup", "list", false, nil, "List local backups."}, {"backup", "restore", true, []string{"id"}, "Restore a confirmed local archive."},
 	{"target", "add", true, []string{"name", "url"}, "Save a gateway address and protected bearer credential."}, {"target", "use", true, []string{"name"}, "Select the active CLI target."}, {"target", "list", false, nil, "List CLI targets."}, {"target", "remove", true, []string{"name"}, "Remove a saved target."},
 }
@@ -81,6 +81,16 @@ func Str(a map[string]any, k string) string { v, _ := a[k].(string); return v }
 
 // Validate checks required arguments at both public entry points.
 func (cmd Command) Validate(args map[string]any) error {
+	if cmd.Group == "connector" && cmd.Action == "unbind" {
+		for key, value := range args {
+			if key == "kind" && value == "seenzus" {
+				continue
+			}
+			if _, ok := value.(bool); !ok || (key != "force" && key != "yes" && key != "dry_run") {
+				return config.NewError(2, "invalid_request", "Invalid connector unbind arguments.")
+			}
+		}
+	}
 	if cmd.Group == "gateway" && len(args) != 0 {
 		valid := false
 		switch Str(args, "section") {

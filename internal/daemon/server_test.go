@@ -8,8 +8,74 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 )
+
+func TestForceUnbindAuthorization(t *testing.T) {
+	s, auth := entryFixture(t)
+	s.connector = seenzus.New(s.root, nil)
+	if _, err := s.connector.Do(t.Context(), "bind", map[string]any{
+		"manual": true, "broker": "mqtt://127.0.0.1:1", "bridge_id": "fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(bound bool) {
+		t.Helper()
+		state, err := s.connector.Do(t.Context(), "status", nil)
+		if err != nil || state.(map[string]any)["bound"] != bound || state.(map[string]any)["pending_cleanup"] != false {
+			t.Fatal("unexpected binding change")
+		}
+	}
+	for _, tc := range []struct {
+		credential, body string
+		readOnly         bool
+		want             int
+	}{
+		{"", `{"force":true}`, false, 401},
+		{auth.Read, `{"force":true}`, false, 403},
+		{auth.Admin, `{"force":true}`, true, 403},
+		{auth.Admin, `{"force":"true"}`, false, 400},
+		{auth.Admin, `{"force":null}`, false, 400},
+		{auth.Admin, `{"force":true,"other":true}`, false, 400},
+		{auth.Admin, `{"force":true,"kind":"other"}`, false, 400},
+		{auth.Admin, `{"force":true,"dry_run":true}`, false, 200},
+	} {
+		r := httptest.NewRequest("POST", "/v1/connector/unbind", strings.NewReader(tc.body))
+		if tc.credential != "" {
+			r.Header.Set("Authorization", "Bearer "+tc.credential)
+		}
+		if tc.readOnly {
+			r.Header.Set("X-seenzus-gateway-Read-Only", "1")
+		}
+		w := entryResponse(s, r)
+		if w.Code != tc.want || tc.want == 200 && !strings.Contains(w.Body.String(), `"local_only":true`) {
+			t.Fatalf("unexpected response %d, want %d", w.Code, tc.want)
+		}
+		check(true)
+	}
+	for _, tc := range []struct {
+		credential string
+		readOnly   bool
+		want       int
+	}{{"", false, 401}, {auth.Read, false, 403}, {auth.Admin, true, 403}, {auth.Admin, false, 200}} {
+		r := entryReq(localOrigin, "/api/web/command", map[string]any{
+			"group": "connector", "action": "unbind", "args": map[string]any{"kind": "seenzus", "yes": true, "force": true},
+		}, true)
+		if tc.credential != "" {
+			login := entryResponse(s, entryReq(localOrigin, "/api/web/login", map[string]string{"token": tc.credential}, true))
+			r.Header.Set("X-seenzus-gateway-Session-Proof", entryData(t, login)["proof"])
+			r.AddCookie(login.Result().Cookies()[0])
+		}
+		if tc.readOnly {
+			r.Header.Set("X-seenzus-gateway-Read-Only", "1")
+		}
+		if got := entryResponse(s, r).Code; got != tc.want {
+			t.Fatalf("web returned %d, want %d", got, tc.want)
+		}
+		check(tc.want != 200)
+	}
+}
 
 func TestHTTPAuthorizationAndInput(t *testing.T) {
 	root := t.TempDir()

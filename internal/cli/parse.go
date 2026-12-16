@@ -19,7 +19,7 @@ type invocation struct {
 	jsonOut, help, readOnly, allowDestructive, outOfBand bool
 }
 
-var boolFlags = map[string]bool{"engine": true, "download": true, "no-hosts": true, "purge-data": true, "json": true, "help": true, "open": true, "read-only": true, "dry-run": true, "yes": true, "stdin": true, "manual": true, "allow-destructive": true, "out-of-band": true}
+var boolFlags = map[string]bool{"engine": true, "download": true, "no-hosts": true, "purge-data": true, "json": true, "help": true, "open": true, "read-only": true, "dry-run": true, "yes": true, "force": true, "stdin": true, "manual": true, "allow-destructive": true, "out-of-band": true}
 var valueFlags = strings.Fields("target data-file id domain name url query fields limit integration service entity-id bridge-id broker topic-root repository ref version flow-id step request-id start end kind client transport session-id step-id revision language cloud-server mode environment callback-scope api-base machine-name operation approval-id timeout enabled auto-download auto-apply channel check-interval-minutes section")
 
 func usage(msg string) error { return config.NewError(2, "usage", msg) }
@@ -101,6 +101,13 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	}
 	if action == "rm" {
 		action = "remove"
+	}
+	unbind := group == "connector" && action == "unbind"
+	if opts["force"] != "" && !unbind {
+		return v, usage("--force applies only to connector unbind.")
+	}
+	if unbind && len(pos) == 1 && pos[0] == "seenzus" {
+		pos = nil
 	}
 	for _, cmd := range localCommands {
 		if cmd.Group == group && cmd.Action == action {
@@ -231,6 +238,9 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 		v.cmd = control.Command{Group: "auth", Action: "submit", Writes: true}
 	}
 	// Policy switches must be visible on the command line, never inherited from form data.
+	if _, ok := v.args["force"]; unbind && ok {
+		return v, usage("Use --force explicitly for local-only unbinding.")
+	}
 	for _, k := range []string{"yes", "dry_run", "read_only", "target", "allow_destructive", "out_of_band", "custom_environment"} {
 		delete(v.args, k)
 	}
@@ -243,7 +253,7 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 				return v, usage("Supply true or false.")
 			}
 			v.args[strings.ReplaceAll(k, "-", "_")] = val == "true"
-		case "engine", "download", "yes", "manual", "dry-run":
+		case "engine", "download", "yes", "manual", "dry-run", "force":
 			v.args[strings.ReplaceAll(k, "-", "_")] = true
 		case "check-interval-minutes", "limit", "revision", "timeout":
 			n, e := strconv.Atoi(val)
@@ -265,13 +275,13 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 		}
 		v.args[k] = val
 	}
-	if group == "update" || group == "gateway" {
+	if group == "update" || group == "gateway" || unbind {
 		return v, cmd.Validate(v.args)
 	}
 	return v, nil
 }
 func schema() any {
-	return map[string]any{"name": "seenzus-gateway", "version": 2, "build_version": config.BuildVersion, "commands": commandList(), "switches": []string{"--engine", "--download", "--json", "--help", "--open", "--read-only", "--dry-run", "--yes", "--stdin", "--manual", "--out-of-band", "--allow-destructive", "--purge-data", "--no-hosts"}, "options": append(valueFlags, "scope", "sandbox"),
+	return map[string]any{"name": "seenzus-gateway", "version": 2, "build_version": config.BuildVersion, "commands": commandList(), "switches": []string{"--engine", "--download", "--json", "--help", "--open", "--read-only", "--dry-run", "--yes", "--force", "--stdin", "--manual", "--out-of-band", "--allow-destructive", "--purge-data", "--no-hosts"}, "options": append(valueFlags, "scope", "sandbox"),
 		"inputSchema": map[string]any{"type": "object", "additionalProperties": true}, "responseSchema": map[string]any{"type": "object", "required": []string{"ok", "data"}, "properties": map[string]any{"ok": map[string]string{"type": "boolean"}, "data": map[string]any{}, "warnings": map[string]string{"type": "array"}, "next": map[string]string{"type": "string"}, "error": map[string]string{"type": "object"}}},
 		"exitCodes": map[int]string{0: "success", 1: "runtime error", 2: "invalid usage", 3: "authorization or confirmation required", 4: "unavailable or timed out"}}
 }

@@ -1,4 +1,4 @@
-import { tr } from "./i18n";
+import { faultMessage, tr } from "./i18n";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ArrowUpRight,
@@ -20,6 +20,7 @@ type Mode = "lan" | "relay";
 type Ticket = {
   mode: Mode;
   status: string;
+  error?: string;
   machine_name?: string;
   environment?: string;
   expires_at?: string;
@@ -150,7 +151,7 @@ export function PairPanel({
   onBound.current = bound;
   const observe = (v: Ticket) => {
     if (v.status === "error") {
-      setError(tr("配对未完成，请核对环境并重新生成邀请。", "Pairing failed. Check the environment and generate a new link."));
+      setError(faultMessage(v.error ?? "pairing_failed"));
     }
     if (v.bound || v.status === "bound") {
       if (!notified.current) {
@@ -223,8 +224,6 @@ export function PairPanel({
           } catch (err) {
             setError(message(err));
           }
-        } else if (e instanceof ApiError && e.code === "device_flow_unsupported") {
-          setError(tr("此服务尚不支持扫码配对，请升级服务后重试。", "Update the pairing service to use Device Flow."));
         } else setError(message(e));
       }
     } finally {

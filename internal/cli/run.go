@@ -119,8 +119,13 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 	}
 	dry := control.Bool(v.args, "dry_run")
 	destructive := v.cmd.Group == "update" && (v.cmd.Action == "apply" || v.cmd.Action == "rollback") || v.cmd.Action == "restore" || v.cmd.Action == "remove" && v.cmd.Group == "integration"
-	if destructive && !dry && !control.Bool(v.args, "yes") {
-		if !interactive || !confirm(in, progress, "Confirm "+v.cmd.Group+" "+v.cmd.Action+"?") {
+	forceUnbind := v.cmd.Group == "connector" && v.cmd.Action == "unbind" && control.Bool(v.args, "force")
+	if (destructive || forceUnbind) && !dry && !control.Bool(v.args, "yes") {
+		prompt := "Confirm " + v.cmd.Group + " " + v.cmd.Action + "?"
+		if forceUnbind {
+			prompt = "Unbind locally without broker cleanup? Retained records may remain."
+		}
+		if !interactive || !confirm(in, progress, prompt) {
 			return control.Failure(3, "confirmation_required", "Pass --yes to confirm this operation.")
 		}
 		v.args["yes"] = true

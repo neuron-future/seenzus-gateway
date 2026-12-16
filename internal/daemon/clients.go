@@ -332,7 +332,7 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			err = invalidArgs()
 		}
 	case "command":
-		if req.Group == "update" && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
+		if (req.Group == "update" || req.Group == "connector") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}
 		directBind := req.Group == "connector" && req.Action == "bind" && req.Args["operation"] != "wait" && (req.Args["mode"] == "lan" || req.Args["mode"] == "relay")

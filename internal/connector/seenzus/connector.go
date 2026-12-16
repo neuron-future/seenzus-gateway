@@ -14,6 +14,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
@@ -208,7 +209,7 @@ func (c *Connector) Run(ctx context.Context) {
 			if c.pending.Load() {
 				c.life.Lock()
 				if current, err := c.load(); err == nil && current.Retiring {
-					_ = c.finishRetirement(ctx, current)
+					_ = c.finishRetirement(ctx, current, false)
 				}
 				c.life.Unlock()
 			}
@@ -268,6 +269,10 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 		}
 		return result, nil
 	case "unbind":
+		force, ok := args["force"].(bool)
+		if len(args) != 0 && (len(args) != 1 || !ok) {
+			return nil, config.NewError(2, "invalid_request", "Unbind accepts only an optional boolean force.")
+		}
 		c.clearPair()
 		if b.Broker != "" && !b.Retiring {
 			b.Retiring = true
@@ -277,10 +282,14 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 		}
 		c.pending.Store(b.Retiring)
 		c.stop() // Drain every old publisher before issuing retained tombstones.
-		if err = c.finishRetirement(ctx, b); err != nil {
+		if err = c.finishRetirement(ctx, b, force); err != nil {
 			return nil, err
 		}
-		return c.status(Binding{}), nil
+		result := c.status(Binding{})
+		if force {
+			result["local_only"] = true
+		}
+		return result, nil
 	case "bind":
 		if _, ok := args["mode"]; ok {
 			return c.direct(ctx, b, args)
@@ -386,9 +395,9 @@ func cleanupPending() error {
 	return config.NewError(4, "cleanup_pending", "connector unbind is pending broker acknowledgement")
 }
 
-// Caller holds life. Keep the credential and the retirement marker until both
-// retained empty payloads receive PUBACK. Repeating a tombstone is idempotent.
-func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
+// Caller holds life. Retry both tombstones until acknowledged, unless the
+// broker explicitly rejects this retiring identity during CONNECT.
+func (c *Connector) finishRetirement(ctx context.Context, b Binding, localOnly bool) error {
 	if b.Broker != "" {
 		if err := rememberBroker(c.root, b); err != nil {
 			return unavailable()
@@ -396,7 +405,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !b.Retiring || ctx.Err() != nil {
 			return cleanupPending()
 		}
-		if !c.retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
+		if !localOnly && !c.retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
 			return cleanupPending()
 		}
 	}
@@ -421,25 +430,29 @@ func (c *Connector) retireWithOptions(ctx context.Context, b Binding, opts *mqtt
 		a.trigger("conn_lost", "connection", "session", err, nil)
 	})
 	m := newClient(opts)
-	if !connectMQTT(m, fence) {
-		return false
+	if err := connectMQTT(m, fence); err != nil {
+		// Paho returns these sentinels for the final CONNACK. Never infer
+		// revocation from transport failures or unacknowledged publishes.
+		return b.Retiring && (err == packets.ErrorRefusedBadUsernameOrPassword || err == packets.ErrorRefusedNotAuthorised)
 	}
 	pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence, attempt: a, transport: fence, ws: a.row.Transport == "ws" || a.row.Transport == "wss", sessionCtx: ctx}
 	return pub.retire(ctx)
 }
 
-func connectMQTT(m mqtt.Client, fence *transportFence) bool {
+func connectMQTT(m mqtt.Client, fence *transportFence) error {
 	token := m.Connect()
+	var err error
 	if !token.WaitTimeout(6 * time.Second) {
-		fence.attempt.trigger("connect_timeout", "connect", "session", context.DeadlineExceeded, nil)
-	} else if err := token.Error(); err != nil {
+		err = context.DeadlineExceeded
+		fence.attempt.trigger("connect_timeout", "connect", "session", err, nil)
+	} else if err = token.Error(); err != nil {
 		fence.attempt.trigger("connect_error", "connect", "session", err, nil)
 	} else {
-		return true
+		return nil
 	}
 	fence.Fence()
 	m.Disconnect(0)
-	return false
+	return err
 }
 
 func wait(ctx context.Context, t mqtt.Token) bool {
@@ -593,7 +606,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 		cancel()
 	})
 	m := newClient(opts)
-	if !connectMQTT(m, fence) {
+	if connectMQTT(m, fence) != nil {
 		return
 	}
 	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel, sessionCtx: ctx, fenceTransport: fence.Fence, transport: fence, attempt: a, ws: a.row.Transport == "ws" || a.row.Transport == "wss"}

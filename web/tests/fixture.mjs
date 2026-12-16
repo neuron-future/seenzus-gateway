@@ -82,6 +82,8 @@ let autoLogin = false,
   bootstrapCount = 0,
   ticketCount = 0,
   paired = false,
+  cleanupPending = false,
+  unbindCalls = 0,
   machineName = "Studio",
   current = null,
   generation = 0,
@@ -254,7 +256,8 @@ const handleRequest = async (req, res) => {
           pool: { ready: true },
           connector: {
             bound: paired,
-            connected: paired,
+            pending_cleanup: cleanupPending,
+            connected: paired && !cleanupPending,
             machine_name: machineName,
             environment: paired ? "自定义" : undefined,
             world_name: paired ? "演示世界" : undefined,
@@ -268,6 +271,21 @@ const handleRequest = async (req, res) => {
           services,
           audit: [{ time: now, group: "device", action: "call", ok: true }],
         });
+      if (group === "connector" && action === "unbind") {
+        assert.equal(scope, "admin");
+        unbindCalls++;
+        if (args.force) {
+          assert.deepEqual(args, { kind: "seenzus", yes: true, force: true });
+          assert.ok(cleanupPending);
+          paired = cleanupPending = false;
+          return ok(res, { bound: false, local_only: true });
+        }
+        assert.deepEqual(args, { kind: "seenzus", yes: true });
+        const code = ["unknown_fixture", "already_bound", "cleanup_pending"][unbindCalls - 1];
+        cleanupPending = code === "cleanup_pending";
+        res.statusCode = 503;
+        return res.end(JSON.stringify({ ok: false, error: { code, message: "PRIVATE_FIXTURE_DETAIL" } }));
+      }
       if (group === "update") {
         assert.equal(scope, "admin");
         if (action === "status") {
@@ -1018,6 +1036,38 @@ try {
         await page.goto(origin + "/#pair");
         await page.reload();
       }
+      await click("解除绑定");
+      const localOnly = page.getByRole("button", { name: "强制仅解绑本地" });
+      for (const expected of ["操作未完成，请重试。", "请先解除当前绑定，再重新配对。"]) {
+        await click("确认解绑");
+        await page.getByText(expected, { exact: true }).waitFor();
+        assert.equal(await localOnly.count(), 0);
+        assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
+      }
+      await click("确认解绑");
+      await localOnly.waitFor();
+      await page.getByText(/远端暂未确认清理/).waitFor();
+      assert.equal(unbindCalls, 3);
+      // Switch via a second tab while the confirmation dialog is still open.
+      const languageTab = await ctx.newPage();
+      try {
+        await languageTab.goto(origin);
+        await languageTab.getByRole("button", { name: "切换到英文" }).click();
+        await page.getByText(/Remote cleanup is unconfirmed/).waitFor();
+        await page.getByRole("button", { name: "Force local unbind" }).waitFor();
+        await languageTab.getByRole("button", { name: "Switch to Chinese" }).click();
+        await localOnly.waitFor();
+      } finally { await languageTab.close(); }
+      await click("取消");
+      await reopen();
+      await click("解除绑定");
+      await localOnly.waitFor();
+      assert.equal(unbindCalls, 3);
+      await localOnly.click();
+      await page.getByRole("button", { name: "绑定 seenzus", exact: true }).waitFor();
+      assert.equal(unbindCalls, 4);
+      assert.ok(!paired && !cleanupPending);
+      checks.push("localized safe faults and explicit local-only unbind after cleanup_pending or pending_cleanup");
       paired = false;
       current = {
         mode: "relay",

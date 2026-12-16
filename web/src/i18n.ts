@@ -87,6 +87,47 @@ const notices = new Map([
   ["暂时无法检查更新，请稍后重试。", "Can't check for updates right now. Try again later."],
   ["当前没有有效邀请，可重新生成", "No active invitation. You can generate a new one."],
 ]);
+// Only local copy is shown for gateway faults. Register each pair with
+// feedback too so notices already on screen follow language changes.
+const faults = new Map<string, string>();
+function fault(codes: string, zh: string, en: string) {
+  for (const code of codes.split(" ")) faults.set(code, zh);
+  notices.set(zh, en);
+}
+fault("cleanup_pending", "远端暂未确认清理。服务可能离线，或数据源已在远端删除。网关会自动重试。", "Remote cleanup is unconfirmed. The service may be offline or the source may have been deleted. The gateway will retry.");
+fault("already_bound", "请先解除当前绑定，再重新配对。", "Unpair the current connector before pairing again.");
+fault("pending_commit", "正在等待 seenzus 确认绑定，请勿重复授权。", "Waiting for seenzus to confirm pairing. Do not authorize again.");
+fault("provisioning_busy", "正在配置无线网络，请稍后重试。", "Wi-Fi setup is in progress. Try again later.");
+fault("pairing_busy", "配对或网络配置正在进行，请等待完成。", "Pairing or network setup is in progress. Wait for it to finish.");
+fault("pairing_commit_rejected", "seenzus 未确认绑定，请重新配对。", "seenzus did not confirm the binding. Pair again.");
+fault("pairing_denied", "配对授权被拒绝，请重新生成邀请。", "Pairing was denied. Generate a new invitation.");
+fault("pairing_failed pairing_exchange_failed", "配对未完成，请核对环境并重新生成邀请。", "Pairing incomplete. Check the environment and generate a new invitation.");
+fault("pairing_changed", "配对邀请已更新，请刷新后重试。", "The pairing invitation changed. Refresh and try again.");
+fault("pairing_environment", "已有其他环境的配对邀请，请先取消该邀请。", "Cancel the existing invitation for the other environment first.");
+fault("pairing_issuer_invalid", "配对管理员授权已失效，请重新登录。", "The pairing administrator's authorization expired. Sign in again.");
+fault("device_flow_unsupported", "此服务尚不支持扫码配对，请升级服务后重试。", "Update the pairing service to use Device Flow.");
+fault("broker_tls_required tls_required", "请使用加密连接。", "Use an encrypted connection.");
+fault("lan_unavailable", "局域网不可用，请检查网络或使用中继配对。", "Check your local network or use relay pairing.");
+fault("connector_unavailable", "连接器暂不可用，请检查存储和网络后重试。", "The connector is unavailable. Check storage and network connectivity.");
+fault("invalid_binding kind", "连接器配置无效，请核对配对信息。", "Invalid connector settings. Check the pairing details.");
+fault("unavailable not_running runtime_not_ready engine_not_ready activation_unavailable", "服务尚未就绪，请稍后重试。", "The service isn't ready. Try again later.");
+fault("invalid_request invalid_argument invalid_json request missing_argument invalid_action invalid_agent invalid_catalog_request invalid_flow_arguments", "请求无效，请检查输入后重试。", "Invalid request. Check your input and try again.");
+fault("invalid_login", "登录失败，请检查网关访问令牌。", "Sign-in failed. Check the gateway access token.");
+fault("login_required session_unavailable", "会话已失效，请重新登录。", "Session expired. Sign in again.");
+fault("authorization_required invalid_authorization", "请先完成授权。", "Complete authorization first.");
+fault("read_only forbidden", "需要可写的管理员权限。", "Writable administrator access is required.");
+fault("local_only", "请在网关所在的电脑上操作。", "Perform this action on the gateway computer.");
+fault("confirmation_required", "请先确认此操作。", "Confirm this action first.");
+fault("stale_revision flow_step_changed approval_changed", "当前步骤已更新，请刷新后重试。", "This step has changed. Refresh and try again.");
+fault("authorization_busy authorization_conflict reauth_busy", "已有授权正在进行，请先完成或取消。", "Finish or cancel the active authorization first.");
+fault("agent_limit session_limit ticket_limit", "已达到数量上限，请先清理不再使用的授权。", "Limit reached. Remove unused authorizations first.");
+fault("not_found unknown_token", "找不到指定的项目，请刷新后重试。", "Item not found. Refresh and try again.");
+fault("readback_timeout", "设备状态尚未确认，请刷新后查看。", "Device state is unconfirmed. Refresh to check it.");
+fault("invalid_backup", "备份无效，请检查备份文件。", "Invalid backup. Check the backup file.");
+fault("restore_pending runtime_recovery_pending", "网关正在等待恢复，请先完成恢复。", "Gateway recovery is pending. Finish recovery first.");
+export function faultMessage(code: unknown) {
+  return feedback((typeof code === "string" && faults.get(code)) || "操作未完成，请重试。");
+}
 const originals = new Map(Array.from(notices, ([zh, en]) => [en, zh]));
 export function feedback(text: string) {
   return (language === "zh" ? originals : notices).get(text) ?? text;
