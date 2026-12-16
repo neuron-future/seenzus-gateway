@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 func TestGatewayWireNamespace(t *testing.T) {
@@ -31,27 +33,53 @@ func (f *fakeGateway) Auth(context.Context, context.Context, string, string, obj
 	return nil, nil
 }
 
+func checkPairingCapabilities(t *testing.T, c *Connector, b Binding, want bool) {
+	t.Helper()
+	caps := obj(c.presence(b, "online")["capabilities"])
+	for _, k := range []string{"integration_pairing", "integration_pairing_language"} {
+		if v, ok := caps[k]; ok != want || ok && v != true {
+			t.Fatalf("%s: present=%t value=%v, want presence=%t", k, ok, v, want)
+		}
+	}
+}
+
+type invalidStartGateway struct{ fakeGateway }
+
+func (*invalidStartGateway) Auth(context.Context, context.Context, string, string, object) (object, error) {
+	return nil, config.NewError(2, "invalid_authorization", "fixture")
+}
+
 func TestRemoteGatewayBoundary(t *testing.T) {
 	g := new(fakeGateway)
 	binding, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c := &Connector{bindingCtx: binding}
-	c.SetGateway(g)
 	b := Binding{Username: "fixture", Password: "fixture", WorldID: "world", SourceID: "source", BridgeID: "bridge", Environment: "cn", Source: "web_pair", Broker: "mqtts://broker.invalid"}
 	owner := strings.Repeat("a", 64)
 	r := command{Path: gatewayPrefix + "auth/start", Method: "POST", MsgID: "request", Body: object{"owner": owner, "domain": "xiaomi_home"}}
+	checkPairingCapabilities(t, c, b, false)
+	c.SetGateway(&invalidStartGateway{})
+	invalid := r
+	invalid.MsgID = "bad-language"
+	invalid.Body = object{"owner": owner, "domain": "xiaomi_home", "language": "zh"}
+	if c.dispatch(t.Context(), b, invalid).Status != 400 {
+		t.Fatal("invalid start did not return 400")
+	}
+	c.SetGateway(g)
+	c.pending.Store(true)
+	checkPairingCapabilities(t, c, b, false)
+	c.pending.Store(false)
 	for _, mutate := range []func(*Binding){
 		func(v *Binding) { v.Broker = "mqtt://broker.invalid" }, func(v *Binding) { v.Environment = "custom" }, func(v *Binding) { v.Source = "lan_claim" }, func(v *Binding) { v.Pending = &pendingCommit{} }, func(v *Binding) { v.Retiring = true }, func(v *Binding) { v.WorldID = "" }, func(v *Binding) { v.SourceID = "" },
 	} {
 		v := b
 		mutate(&v)
-		if obj(c.presence(v, "online")["capabilities"])["integration_pairing"] == true || c.dispatch(t.Context(), v, r).Status != 403 {
+		checkPairingCapabilities(t, c, v, false)
+		if c.dispatch(t.Context(), v, r).Status != 403 {
 			t.Fatal("untrusted binding allowed")
 		}
 	}
-	if obj(c.presence(b, "online")["capabilities"])["integration_pairing"] != true {
-		t.Fatal("capability missing")
-	}
+	checkPairingCapabilities(t, c, b, true)
 	for _, bad := range []command{
 		{Method: "POST", Path: gatewayPrefix + "auth/remove", Body: r.Body},
 		{Method: "GET", Path: r.Path, Body: r.Body},
@@ -147,10 +175,10 @@ func TestTrustedCustomGateway(t *testing.T) {
 		t.Setenv(variable, tc.list)
 		b.Environment = tc.label
 		client.binding = b
-		advertised := obj(c.presence(b, "online")["capabilities"])["integration_pairing"] == true
+		checkPairingCapabilities(t, c, b, tc.allow)
 		status := c.dispatch(t.Context(), b, read).Status
-		if advertised != tc.allow || (tc.allow && status != 200) || (!tc.allow && status != 403) {
-			t.Fatal(tc, advertised, status)
+		if (tc.allow && status != 200) || (!tc.allow && status != 403) {
+			t.Fatal(tc, status)
 		}
 		if !tc.allow && c.dispatch(t.Context(), b, grant).Status != 403 {
 			t.Fatal("untrusted LAN grant", tc)

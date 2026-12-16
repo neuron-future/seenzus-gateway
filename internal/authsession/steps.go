@@ -18,13 +18,14 @@ import (
 )
 
 type License struct {
-	SHA        string `json:"license_sha256,omitempty"`
-	Repository string `json:"repository"`
-	Commit     string `json:"commit"`
-	License    string `json:"license"`
-	URL        string `json:"license_url"`
-	Text       string `json:"license_text"`
-	Notice     string `json:"noncommercial_notice,omitempty"`
+	SHA           string `json:"license_sha256,omitempty"`
+	Repository    string `json:"repository"`
+	Commit        string `json:"commit"`
+	License       string `json:"license"`
+	URL           string `json:"license_url"`
+	Text          string `json:"license_text"`
+	Notice        string `json:"noncommercial_notice,omitempty"`
+	Noncommercial bool   `json:"-"`
 }
 type object = map[string]any
 
@@ -259,7 +260,12 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		}
 		return m.flow(ctx, s, nil)
 	}
-	license := &License{Repository: stringAt(plan, "repository"), Commit: stringAt(plan, "commit"), License: stringAt(plan, "license"), URL: stringAt(plan, "license_url"), Text: stringAt(plan, "license_text"), Notice: stringAt(plan, "notice")}
+	license := &License{
+		Repository: stringAt(plan, "repository"), Commit: stringAt(plan, "commit"),
+		License: stringAt(plan, "license"), URL: stringAt(plan, "license_url"),
+		Text: stringAt(plan, "license_text"), Notice: stringAt(plan, "notice"),
+		Noncommercial: plan["noncommercial"] == true,
+	}
 	s.licenseHash = stringAt(plan, "license_sha256")
 	if !safeHTTP(license.URL) || license.Text == "" || license.Commit == "" || s.licenseHash == "" {
 		s.fail("install_failed")

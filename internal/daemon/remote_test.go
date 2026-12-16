@@ -13,6 +13,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 // Exercise the same worker -> connector lifetime chain as startWorkers
@@ -122,6 +123,26 @@ func TestRemoteStopWorkers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionLanguageOnReset(t *testing.T) {
+	s, _ := entryFixture(t)
+	for _, language := range []string{"", "zh-Hans", "en"} {
+		if err := config.Update(s.root, func(settings *config.Settings) { settings.Language = language }); err != nil {
+			t.Fatal(err)
+		}
+		want, err := config.EngineLanguage(s.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.reset(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.sessions.DefaultLanguage; got == "" || got != want {
+			t.Fatalf("configured %q, got %q, want engine language %q", language, got, want)
+		}
+	}
+	s.sessions.Close()
 }
 
 func TestRemoteGatewayDaemon(t *testing.T) {

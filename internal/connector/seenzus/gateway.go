@@ -2,11 +2,14 @@ package seenzus
 
 import (
 	"context"
+	"errors"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 // Gateway is wired before Run. No raw daemon command, file or provider URL
@@ -118,6 +121,10 @@ func (c *Connector) manage(ctx context.Context, b Binding, r command) response {
 			return denied(409, "Duplicate or busy")
 		}
 		data, err = c.gateway.Auth(ctx, c.bindingCtx, strings.TrimPrefix(action, "auth/"), owner, r.Body)
+		var fault *config.Fault
+		if action == "auth/start" && errors.As(err, &fault) && fault.Code == "invalid_authorization" {
+			return bad
+		}
 	default:
 		return denied(404, "Endpoint unavailable")
 	}

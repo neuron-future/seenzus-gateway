@@ -64,6 +64,12 @@ func (s *Server) reset() error {
 	if err != nil {
 		return err
 	}
+	if settings.Language == "" {
+		settings.Language, err = config.EngineLanguage(s.root)
+		if err != nil {
+			return err
+		}
+	}
 	if settings.InstallID == "" {
 		if err = config.EnsureInstallID(s.root); err != nil {
 			return err

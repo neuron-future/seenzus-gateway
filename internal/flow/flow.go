@@ -577,12 +577,16 @@ func describe(ctx context.Context, c *engine.Client, m map[string]any, id string
 		}
 	}
 	if messages := obj(m["errors"]); len(messages) > 0 {
-		if prompt != nil {
-			prompt.HasErrors = true
-		}
 		safe := map[string]string{}
 		for k, val := range messages {
-			s, _ := val.(string)
+			s, isString := val.(string)
+			if val == nil || isString && strings.TrimSpace(s) == "" {
+				continue
+			}
+			// Even an error we cannot publish must stop automatic submission.
+			if prompt != nil {
+				prompt.HasErrors = true
+			}
 			if code(k) != "" && code(s) != "" {
 				safe[k] = s
 			}

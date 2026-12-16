@@ -13,6 +13,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
 )
@@ -57,7 +58,7 @@ func (m *Manager) remoteFor(binding context.Context, owner string) *session {
 	return nil
 }
 
-func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*session, error) {
+func (m *Manager) remoteStart(binding context.Context, owner, domain, lang string) (*session, error) {
 	id, err := config.Random()
 	if err != nil {
 		return nil, err
@@ -78,7 +79,9 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*s
 	}
 	limit := time.Now().Add(m.ttl)
 	life, cancel := context.WithDeadline(binding, limit)
-	lang := m.DefaultLanguage
+	if lang == "" {
+		lang = m.DefaultLanguage
+	}
 	if lang == "" {
 		lang = "en"
 	}
@@ -168,7 +171,15 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 	}
 	if action == "start" {
 		domain := stringAt(body, "domain")
-		if len(body) != 2 || !domainID.MatchString(domain) {
+		if body["owner"] != owner || !domainID.MatchString(domain) {
+			return nil, invalid()
+		}
+		lang := stringAt(body, "language")
+		if _, present := body["language"]; present {
+			if len(body) != 3 || (lang != "zh-Hans" && lang != "en") {
+				return nil, invalid()
+			}
+		} else if len(body) != 2 {
 			return nil, invalid()
 		}
 		if s != nil && s.remoteExpired() {
@@ -192,7 +203,7 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 			s.cancel()
 		}
 		var err error
-		s, err = m.remoteStart(binding, owner, domain)
+		s, err = m.remoteStart(binding, owner, domain, lang)
 		if err != nil {
 			return nil, err
 		}
@@ -311,8 +322,12 @@ func (s *session) remoteStep() object {
 		return object{"kind": "waiting"}
 	case "license", "xiaomi_login":
 		if v.License != nil && !s.remote.approved {
-			text := strings.TrimSpace(v.License.Notice + "\n" + v.License.Text)
-			if text != "" && len(utf16.Encode([]rune(text))) <= 16000 && !s.remote.echoesInput(text) {
+			notice := s.local(catalog.LicenseNotice, "安装前请先阅读下方原始上游许可条款。")
+			if v.License.Noncommercial {
+				notice = s.local(catalog.NoncommercialNotice, "此集成包含非商业或仅限个人使用限制，请先阅读下方原始许可条款。")
+			}
+			text := notice + "\n" + v.License.Text
+			if v.License.Text != "" && len(utf16.Encode([]rune(text))) <= 16000 && !s.remote.echoesInput(text) {
 				return object{"kind": "license", "text": text}
 			}
 		} else if v.Stage == "xiaomi_login" {

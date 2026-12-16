@@ -26,6 +26,9 @@ const maxLicense = 256 << 10
 const provenance = ".seenzus-gateway-install.json"
 const pending = ".seenzus-gateway-activation-pending"
 
+const LicenseNotice = "Review the terms in the original upstream license before installation."
+const NoncommercialNotice = "This integration has non-commercial or personal-use restrictions. Review the original license."
+
 var licenseNames = []string{"license", "license.md", "license.txt", "licence", "licence.md", "licence.txt", "copying", "copying.txt"}
 
 func validLicenseText(data []byte) bool {
@@ -82,9 +85,9 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 	digest := sha256.Sum256(layout.license)
 	plan.LicenseSHA256 = hex.EncodeToString(digest[:])
 	plan.Noncommercial = plan.Noncommercial || layout.noncommercial
-	plan.Notice = "Review the terms in the original upstream license before installation."
+	plan.Notice = LicenseNotice
 	if plan.Noncommercial {
-		plan.Notice = "This integration has non-commercial or personal-use restrictions. Review the original license."
+		plan.Notice = NoncommercialNotice
 	}
 	if plan.DryRun {
 		return plan, nil

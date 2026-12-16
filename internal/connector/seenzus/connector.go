@@ -90,7 +90,9 @@ func (c *Connector) presence(b Binding, status string) object {
 	out["bridgeVersion"] = config.BuildVersion
 	// Use the same host policy as management requests and LAN grants.
 	if c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
-		obj(out["capabilities"])["integration_pairing"] = true
+		capabilities := obj(out["capabilities"])
+		capabilities["integration_pairing"] = true
+		capabilities["integration_pairing_language"] = true
 	}
 	if status == "online" {
 		c.localPresence(b, out)
