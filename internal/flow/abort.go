@@ -38,12 +38,8 @@ func CleanupOrphans(ctx context.Context, c *engine.Client) error {
 func abandon(ctx context.Context, c *engine.Client, only string, t Target) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	for !c.FlowMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
+	if err := lockForCleanup(ctx, c); err != nil {
+		return err
 	}
 	defer c.FlowMu.Unlock()
 	var state sessions
@@ -56,6 +52,17 @@ func abandon(ctx context.Context, c *engine.Client, only string, t Target) error
 	return abandonLocked(ctx, c, state, func(k string, s session) bool {
 		return only == "" || (k == only && s.Domain == t.Domain && (t.FlowID == "" || s.FlowID == t.FlowID))
 	})
+}
+
+func lockForCleanup(ctx context.Context, c *engine.Client) error {
+	for !c.FlowMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
 // The caller holds FlowMu. Use the caller's state so publishing a new flow

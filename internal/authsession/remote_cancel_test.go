@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +20,141 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
 )
+
+func TestRemoteCancelDuringCreate(t *testing.T) {
+	for _, mode := range []string{"late", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			const path = "/api/config/config_entries/flow"
+			root := t.TempDir()
+			created, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			deleted := make(chan map[string]object, 1)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + path:
+					var body object
+					if json.NewDecoder(r.Body).Decode(&body) != nil {
+						t.Error("missing handler")
+						return
+					}
+					switch body["handler"] {
+					case "first":
+						close(created)
+						defer close(ended)
+						select {
+						case <-release:
+							json.NewEncoder(w).Encode(object{"type": "form", "flow_id": "delayed-41"})
+						case <-r.Context().Done():
+							if mode != "timeout" {
+								t.Error("discarded initial reply")
+							}
+						}
+					case "second":
+						json.NewEncoder(w).Encode(object{"type": "form", "flow_id": "live-42", "step_id": "login", "data_schema": []object{{"name": "password", "type": "string"}}})
+					default:
+						t.Error("unexpected handler")
+					}
+				case "DELETE " + path + "/delayed-41":
+					var state map[string]object
+					if err := config.ReadPrivate(root, "flows.json", &state); err != nil {
+						t.Error(err)
+					}
+					deleted <- state
+					w.WriteHeader(http.StatusNoContent)
+				case "DELETE " + path + "/live-42":
+					w.WriteHeader(http.StatusNoContent) // second session at manager shutdown
+				default:
+					t.Error("unexpected HA operation")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer api.Close()
+			defer resume()
+			port := api.Listener.Addr().(*net.TCPAddr).Port
+			if err := config.WritePrivate(root, "engine.json", object{"token": "fixture"}); err != nil {
+				t.Fatal(err)
+			}
+			client := engine.New(root, "", port, 0)
+			m := New(root, port, func(ctx context.Context, group, action string, args object) (any, error) {
+				switch group + "/" + action {
+				case "device/list":
+					return []object{}, nil
+				case "integration/search":
+					return []object{{"domain": args["query"], "source": "builtin"}}, nil
+				case "integration/connect":
+					return flow.Run(ctx, client, action, args)
+				}
+				return nil, invalid()
+			})
+			m.Engine = client
+			closeManager := sync.OnceFunc(m.Close)
+			defer closeManager()
+			start := func(domain string) *session {
+				t.Helper()
+				if _, err := m.RemoteAuth(t.Context(), t.Context(), "start", "fixture", object{"owner": "fixture", "domain": domain}); err != nil {
+					t.Fatal(err)
+				}
+				return m.remoteFor(t.Context(), "fixture")
+			}
+			old := start("first")
+			select {
+			case <-created:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no initial POST")
+			}
+			before := time.Now()
+			dismissRemote(t, m, old, true)
+			if time.Since(before) > time.Second {
+				t.Fatal("cancel waited for upstream")
+			}
+			if mode == "timeout" {
+				closeManager()
+				if time.Since(before) > time.Second {
+					t.Fatal("shutdown waited for initial POST")
+				}
+				select {
+				case <-ended:
+				case <-time.After(4 * time.Second):
+					t.Fatal("unbounded response reader")
+				}
+				if len(deleted) != 0 {
+					t.Fatal("DELETE without a returned ID")
+				}
+				return
+			}
+			// The replacement must progress through a real POST on the same
+			// client before the original server response is released.
+			next := start("second")
+			awaitRemote(t, m, "credentials")
+			select {
+			case <-m.Changes():
+			default:
+			}
+			resume()
+			oldKey, nextKey := "connect/first/"+old.id, "connect/second/"+next.id
+			select {
+			case state := <-deleted:
+				if state[oldKey]["flow_id"] != "delayed-41" || state[oldKey]["abandoned"] != true || state[oldKey]["abort_pending"] != true || state[nextKey]["flow_id"] != "live-42" {
+					t.Fatal("wrong ownership at DELETE")
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("late flow was not deleted")
+			}
+			client.FlowMu.Lock()
+			var state map[string]object
+			err := config.ReadPrivate(root, "flows.json", &state)
+			client.FlowMu.Unlock()
+			if err != nil || len(state) != 1 || state[nextKey]["flow_id"] != "live-42" || old.remote.snapshot.Load() != nil || m.remoteFor(t.Context(), "fixture") != next {
+				t.Fatal("late cleanup restored the old owner or damaged the replacement")
+			}
+			select {
+			case <-m.Changes():
+				t.Fatal("late response published a change")
+			default:
+			}
+		})
+	}
+}
 
 func dismissRemote(t *testing.T, m *Manager, s *session, active bool) {
 	t.Helper()

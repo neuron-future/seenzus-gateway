@@ -304,6 +304,11 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 		a["data"] = data
 	}
 	s.startedFlow = true
+	if s.remote != nil && action == "connect" && s.flowID == "" {
+		// If cancellation wins before the first reply, the flow reader owns
+		// the eventual ID. Do not also run an ID-less Abort under the gate.
+		ctx = flow.WithRemoteCreate(ctx, func() { s.startedFlow = false })
+	}
 	var prompt flow.Prompt
 	raw, err := m.call(flow.WithPrompt(ctx, &prompt), "integration", action, a)
 	if err != nil && flow.IsProgressCheck(ctx) {

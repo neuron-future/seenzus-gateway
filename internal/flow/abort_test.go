@@ -18,6 +18,57 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func TestLateCreateOwnership(t *testing.T) {
+	root := t.TempDir()
+	const live = "connect/new/newreq"
+	const old = "connect/old/oldreq"
+	state := sessions{live: {Domain: "new", FlowID: "live"}}
+	if err := config.WritePrivate(root, "flows.json", state); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/late" {
+			t.Error("unexpected cleanup target")
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer api.Close()
+	c := engine.New(root, "", api.Listener.Addr().(*net.TCPAddr).Port, 0)
+	retireLateCreate(c, old, "old", "live")
+	retireLateCreate(c, live, "new", "replacement")
+	if attempts.Load() != 0 {
+		t.Fatal("conflicting ownership allowed a DELETE")
+	}
+	retireLateCreate(c, old, "old", "late")
+	check := func(pending bool) {
+		t.Helper()
+		var got sessions
+		if err := config.ReadPrivate(root, "flows.json", &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[live].FlowID != "live" || got[live].Abandoned ||
+			got[old].FlowID != "late" || !got[old].Abandoned || got[old].AbortPending != pending {
+			t.Fatal("lost retry state or modified another request")
+		}
+	}
+	check(true)
+	if err := Abort(t.Context(), c, Target{Action: "connect", Domain: "old", RequestID: "oldreq"}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if attempts.Load() != 2 {
+		t.Fatal("missing retry")
+	}
+}
+
 func TestAbortPendingRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

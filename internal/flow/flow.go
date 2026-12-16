@@ -296,7 +296,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			}
 			saved.Before = domainEntries(live, domain)
 		}
-		return c.REST(ctx, "POST", path, map[string]any{"handler": domain, "show_advanced_options": false})
+		body := map[string]any{"handler": domain, "show_advanced_options": false}
+		if detach, ok := ctx.Value(remoteCreateKey{}).(func()); ok && !managed && requestKey != "" {
+			return remoteCreate(ctx, c, key, domain, body, retiring, detach)
+		}
+		return c.REST(ctx, "POST", path, body)
 	}
 	if !saved.Completed && saved.FlowID != "" {
 		flowID = saved.FlowID
@@ -398,6 +402,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		if err = config.WritePrivate(c.Root, "flows.json", state); err != nil {
 			return nil, err
 		}
+	}
+	// If receipt won a race with cancellation, the ordinary owner can now
+	// abort by request ID. Do not advance the flow or project a prompt.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if data, provided := args["data"]; provided {
 		fields, ok := data.(map[string]any)
