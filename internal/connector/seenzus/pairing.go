@@ -42,8 +42,16 @@ func apiBase(raw string) (string, error) {
 	if e != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || strings.ContainsAny(raw, "?#\\") {
 		return "", invalid()
 	}
-	ip := net.ParseIP(u.Hostname())
-	if u.Scheme != "https" && !(u.Scheme == "http" && (ip != nil && ip.IsLoopback() || u.Hostname() == "localhost")) {
+	// Require ASCII (including Punycode) so HTTP's IDNA lookup cannot turn a
+	// custom hostname into a production origin after policy checks.
+	host := u.Hostname()
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "", invalid()
+		}
+	}
+	ip := net.ParseIP(host)
+	if u.Scheme != "https" && !(u.Scheme == "http" && (ip != nil && ip.IsLoopback() || host == "localhost")) {
 		return "", invalid()
 	}
 	return strings.TrimSuffix(u.String(), "/"), nil
@@ -288,6 +296,11 @@ func (c *Connector) pair(ctx context.Context, args object) (Binding, error) {
 // Retry session creation once on an explicit origin mismatch, keeping the same
 // endpoint, state and local trust label. Native legacy requests have no label.
 func (p *directPair) requestSession(ctx context.Context, base string, body object) (object, bool, error) {
+	// Enforce the ASCII origin boundary before either attempt, even for callers
+	// that did not select the endpoint through preset.
+	if _, err := apiBase(base); err != nil {
+		return nil, false, err
+	}
 	wireEnv := p.environment
 	v2 := body["protocolVersion"] == 2
 	if v2 {
@@ -332,7 +345,7 @@ func (c *Connector) createPair(ctx context.Context, base, machineName string, p 
 	if !session.V2 && (retried || reply["protocolVersion"] != nil) {
 		return pairingSession{}, invalid()
 	}
-	if env, present := reply["environment"]; (session.V2 || present) && env != p.wireEnvironment {
+	if env := reply["environment"]; (session.V2 || env != nil) && env != p.wireEnvironment {
 		return pairingSession{}, invalid()
 	}
 	if raw := str(reply["expiresAt"]); raw != "" {

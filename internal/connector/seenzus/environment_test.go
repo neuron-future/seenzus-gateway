@@ -17,7 +17,7 @@ import (
 
 func TestNamedRelayCallback(t *testing.T) {
 	const origin, label = "https://relay.example.invalid", "staging-lab"
-	for _, version := range []string{"legacy", "legacy-echo", "v2"} {
+	for _, version := range []string{"legacy", "legacy-null", "legacy-echo", "v2"} {
 		t.Run(version, func(t *testing.T) {
 			c := testPairConnector(t)
 			old := http.DefaultTransport
@@ -37,7 +37,10 @@ func TestNamedRelayCallback(t *testing.T) {
 						t.Fatal("missing operator label or state")
 					}
 					reply := object{"sessionId": "fixture", "pairingPageUrl": origin + "/approve"}
-					if version != "legacy" {
+					switch version {
+					case "legacy-null":
+						reply["environment"] = nil
+					case "legacy-echo", "v2":
 						reply["environment"] = label
 					}
 					if version == "v2" {
@@ -68,7 +71,7 @@ func TestNamedRelayCallback(t *testing.T) {
 					t.Fatal("V2 callback accepted without an environment")
 				}
 			}
-			if version != "legacy" {
+			if version == "legacy-echo" || version == "v2" {
 				link += "&environment=" + label
 			}
 			if receive(c, link).Code != 200 || exchanges != 1 {
@@ -77,6 +80,61 @@ func TestNamedRelayCallback(t *testing.T) {
 			b, err := c.load()
 			if err != nil || b.Environment != label || b.Broker == "" || b.Pending != nil {
 				t.Fatal("operator label did not survive binding", err)
+			}
+		})
+	}
+}
+
+func TestRelayAPIHostname(t *testing.T) {
+	const label = "staging-lab"
+	for _, tc := range []struct {
+		host    string
+		allowed bool
+	}{
+		{"\uff53eenzus.ai", false},
+		{"\uff53eenzus.ai:443", false},
+		{"%EF%BD%93eenzus.ai", false},
+		{"app\u3002seenzus.cn", false},
+		{"bücher.example.invalid", false},
+		{"xn--bcher-kva.example.invalid", true},
+		{"relay.example.invalid", true},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			c := testPairConnector(t)
+			origin := "https://" + tc.host
+			base := origin + "/api/seenzus"
+			args := object{"mode": "relay", "environment": "custom", "custom_environment": label, "api_base": base}
+			old := http.DefaultTransport
+			defer func() { http.DefaultTransport = old }()
+			calls := 0
+			http.DefaultTransport = customRelayTransport(func(r *http.Request) object {
+				calls++
+				var body object
+				if !tc.allowed || r.URL.Hostname() != tc.host || json.NewDecoder(r.Body).Decode(&body) != nil || body["environment"] != label {
+					t.Error("unexpected session request")
+				}
+				reply := deviceReply(origin, "wps_fixture")
+				reply["environment"] = label
+				return reply
+			})
+			api, apiErr := apiBase(base)
+			env, endpoint, presetErr := preset(args)
+			out, bindErr := c.Do(t.Context(), "bind", args)
+			if tc.allowed {
+				if apiErr != nil || api != base || presetErr != nil || env != label || endpoint != base ||
+					bindErr != nil || obj(out)["environment"] != label || calls != 1 {
+					t.Fatal("valid ASCII relay rejected")
+				}
+				c.ClosePairing()
+				return
+			}
+			if apiErr == nil || presetErr == nil || bindErr == nil || out != nil || c.pairing != nil {
+				t.Fatal("non-ASCII relay admitted")
+			}
+			p := &directPair{environment: label}
+			_, retried, err := p.requestSession(t.Context(), base, object{"protocolVersion": 2})
+			if err == nil || retried || calls != 0 {
+				t.Fatal("non-ASCII hostname reached the transport or retry path")
 			}
 		})
 	}
@@ -239,7 +297,7 @@ func TestRelayEnvironmentFailure(t *testing.T) {
 			{"repeat mismatch", label, 400, failure(mismatch), 2, unavailableCode},
 			{"unsupported on retry", label, 404, failure(""), 2, unsupported},
 			{"legacy wrong echo", label, 200, object{"environment": "custom"}, 1, unsupported},
-			{"legacy null echo", label, 200, object{"environment": nil}, 1, unsupported},
+			{"null initial echo", label, 200, object{"protocolVersion": 2, "environment": nil}, 1, "invalid_binding"},
 			{"missing initial echo", label, 200, object{"protocolVersion": 2}, 1, "invalid_binding"},
 			{"generic missing echo", "custom", 200, object{"protocolVersion": 2}, 1, "invalid_binding"},
 			{"missing version", label, 200, object{"environment": "custom"}, 2, unsupported},
