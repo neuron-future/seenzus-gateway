@@ -549,19 +549,21 @@ const (
 )
 
 type mqttJob struct {
-	op, topic                           string
-	raw                                 []byte
-	qos                                 byte
-	retained                            bool
-	resultSeq, fullSeq                  uint64
-	queued, handoff, admitted, deadline time.Time
-	size                                int
-	watch                               *stateWatch
-	done                                chan bool
-	ack                                 func()
-	stamp                               time.Time
-	token                               mqtt.Token
-	hardReason                          string
+	op, topic                   string
+	raw                         []byte
+	qos                         byte
+	retained                    bool
+	resultSeq, fullSeq          uint64
+	queued, handoff, admitted   time.Time
+	queueDeadline, wireDeadline time.Time
+	wireTimeout                 time.Duration
+	size                        int
+	watch                       *stateWatch
+	done                        chan bool
+	ack                         func()
+	stamp                       time.Time
+	token                       mqtt.Token
+	hardReason                  string
 }
 
 func (j *mqttJob) wait(_ context.Context) bool {
@@ -721,19 +723,33 @@ func (q *sendQueue) complete(j *mqttJob) {
 
 func (p *sessionPublisher) job(ctx context.Context, op, topic string, retained bool, raw []byte) *mqttJob {
 	now := time.Now()
-	timeout := publishTimeout
-	if p.ws {
-		timeout = 12 * time.Second
-	}
-	deadline := now.Add(timeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
 	qos := byte(1)
 	if op == "full" || op == "startup" {
 		qos = 0
 	}
-	return &mqttJob{op: op, topic: topic, retained: retained, raw: raw, qos: qos, queued: now, deadline: deadline, size: mqttFrameBytes(topic, len(raw), qos), done: make(chan bool, 1)}
+	j := &mqttJob{op: op, topic: topic, retained: retained, raw: raw, qos: qos, queued: now, size: mqttFrameBytes(topic, len(raw), qos), done: make(chan bool, 1)}
+	// A zero wireTimeout keeps one absolute budget for snapshots and shutdown.
+	var queueTimeout time.Duration
+	switch {
+	case op == "offline":
+		queueTimeout = time.Second
+	case qos == 0:
+		queueTimeout = publishTimeout
+		if p.ws {
+			queueTimeout = 12 * time.Second
+		}
+	case !p.ws:
+		queueTimeout, j.wireTimeout = 15*time.Second, publishTimeout
+	case j.large():
+		queueTimeout, j.wireTimeout = 45*time.Second, 20*time.Second
+	default:
+		queueTimeout, j.wireTimeout = 20*time.Second, 12*time.Second
+	}
+	j.queueDeadline = now.Add(queueTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(j.queueDeadline) {
+		j.queueDeadline = d
+	}
+	return j
 }
 
 func (p *sessionPublisher) hardContext(ctx context.Context, j *mqttJob) context.Context {
@@ -814,7 +830,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 	q.waiting = append(q.waiting, j)
 	q.notify()
 	q.mu.Unlock()
-	timer := time.NewTimer(time.Until(j.deadline))
+	timer := time.NewTimer(time.Until(j.queueDeadline))
 	defer timer.Stop()
 	for {
 		state, _ := j.recheck(p, queued)
@@ -827,7 +843,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			}
 			return stopped
 		}
-		if !time.Now().Before(j.deadline) {
+		if !time.Now().Before(j.queueDeadline) {
 			q.remove(j)
 			q.mu.Unlock()
 			if j.op == "startup" {
@@ -845,7 +861,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			q.mu.Unlock()
 			return queued
 		}
-		delay := time.Until(j.deadline)
+		delay := time.Until(j.queueDeadline)
 		if next == j {
 			delay = min(delay, pause)
 		}
@@ -890,8 +906,9 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 			p.acks.Go(func() { p.confirm(ctx, j) })
 		}
 	}()
+	hard := p.hardContext(ctx, j)
 	if w := j.watch; w != nil && w.entity.ID != "" {
-		timer := time.NewTimer(time.Until(j.deadline))
+		timer := time.NewTimer(time.Until(j.queueDeadline))
 		defer timer.Stop()
 	gate:
 		for {
@@ -902,6 +919,8 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 			select {
 			case <-change:
 			case <-ctx.Done():
+				return stopped
+			case <-hard.Done():
 				return stopped
 			case <-timer.C:
 				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
@@ -919,7 +938,6 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 			return skipped
 		}
 	}
-	hard := p.hardContext(ctx, j)
 	for {
 		if state, _ := j.recheck(p, queued); state != queued {
 			return state
@@ -927,7 +945,7 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 		if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
 			return stopped
 		}
-		if !time.Now().Before(j.deadline) {
+		if !time.Now().Before(j.queueDeadline) {
 			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
 			return stopped
 		}
@@ -943,6 +961,7 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 		}
 		state := p.handoff(ctx, hard, j)
 		if state == queued {
+			j.handoff = time.Time{}
 			continue
 		}
 		if state != admitted {
@@ -965,6 +984,19 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	var phase atomic.Uint32
 	result := make(chan mqtt.Token, 1)
 	j.handoff = time.Now()
+	j.wireDeadline = j.queueDeadline
+	if j.wireTimeout != 0 {
+		// Paho admission and the PUBACK share this budget. Waiting for a
+		// previous large packet's PUBACK must not consume any of it.
+		j.wireDeadline = j.handoff.Add(j.wireTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(j.wireDeadline) {
+			j.wireDeadline = d
+		}
+	}
+	grantBy := j.queueDeadline
+	if j.wireDeadline.Before(grantBy) {
+		grantBy = j.wireDeadline
+	}
 	revision := j.revision()
 	p.handoffs.Go(func() {
 		// Linearize the last revocable point with the result sequence barrier.
@@ -976,7 +1008,7 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 			return
 		default:
 		}
-		granted := (j.op != "full" || j.fullSeq >= p.queue.barrier) && ctx.Err() == nil && hard.Err() == nil && !p.abandoned.Load() && time.Now().Before(j.deadline) && phase.CompareAndSwap(uint32(queued), uint32(handingOff))
+		granted := (j.op != "full" || j.fullSeq >= p.queue.barrier) && ctx.Err() == nil && hard.Err() == nil && !p.abandoned.Load() && time.Now().Before(grantBy) && phase.CompareAndSwap(uint32(queued), uint32(handingOff))
 		p.queue.mu.Unlock()
 		if !granted {
 			result <- nil
@@ -986,7 +1018,7 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 		phase.Store(uint32(admitted))
 		result <- token
 	})
-	timer := time.NewTimer(time.Until(j.deadline))
+	timer := time.NewTimer(time.Until(grantBy))
 	defer timer.Stop()
 	soft := ctx.Done()
 	for {
@@ -1002,6 +1034,14 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 				return queued
 			}
 		case <-timer.C:
+			// Only the atomic grant retires the queue deadline. A late
+			// grant still gets the remainder of the full wire budget.
+			if phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
+				return queued
+			}
+			if remaining := time.Until(j.wireDeadline); remaining > 0 {
+				timer.Reset(remaining)
+			}
 		case <-hard.Done():
 		case <-soft:
 			soft = nil
@@ -1010,9 +1050,9 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 			return stopped
 		}
 		if _, reason = j.recheck(p, handingOff); reason == "" {
-			if hard.Err() != nil {
+			if hard.Err() != nil || (j.qos == 1 && ctx.Err() != nil) {
 				reason = "shutdown"
-			} else if !time.Now().Before(j.deadline) {
+			} else if !time.Now().Before(j.wireDeadline) {
 				reason = "publish_deadline"
 			} else {
 				continue
@@ -1067,17 +1107,20 @@ func (p *sessionPublisher) confirm(ctx context.Context, j *mqttJob) {
 	ok := false
 	defer func() { p.queue.complete(j); j.done <- ok }()
 	hard := p.hardContext(ctx, j)
-	timer := time.NewTimer(time.Until(j.deadline))
+	timer := time.NewTimer(time.Until(j.wireDeadline))
 	defer timer.Stop()
 	phase := "qos1_unconfirmed"
+	caller := ctx.Done()
 	if j.qos == 0 {
 		phase = "qos0_write"
+		caller = nil // Superseding a full snapshot lets its admitted packet finish.
 	}
 	for {
 		reason := j.hardReason
 		if reason == "" {
 			select {
 			case <-hard.Done():
+			case <-caller:
 			case <-j.revision():
 			case <-j.token.Done():
 			case <-timer.C:
@@ -1085,9 +1128,9 @@ func (p *sessionPublisher) confirm(ctx context.Context, j *mqttJob) {
 			_, reason = j.recheck(p, admitted)
 		}
 		if reason == "" {
-			if hard.Err() != nil {
+			if hard.Err() != nil || (j.qos == 1 && ctx.Err() != nil) {
 				reason = "shutdown"
-			} else if !time.Now().Before(j.deadline) {
+			} else if !time.Now().Before(j.wireDeadline) {
 				reason = "publish_deadline"
 			}
 		}

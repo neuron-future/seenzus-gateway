@@ -97,15 +97,33 @@ func TestMQTTErrorClasses(t *testing.T) {
 	for _, scheme := range []string{"ws", "wss", "mqtt", "mqtts", "tcp", "tls"} {
 		b := Binding{Broker: scheme + "://localhost"}
 		opts := clientOptions(b)
-		write, total := 4*time.Second, 10*time.Second
+		write, queue, wire := 4*time.Second, 15*time.Second, 10*time.Second
 		ws := scheme == "ws" || scheme == "wss"
 		if ws {
-			write, total = 6*time.Second, 12*time.Second
+			write, queue, wire = 10*time.Second, 20*time.Second, 12*time.Second
 		}
-		j := (&sessionPublisher{ws: ws}).job(t.Context(), "result", "fixture", false, nil)
-		if opts.Logger == nil || opts.Logger.Enabled(t.Context(), slog.LevelError) || opts.WriteTimeout != write || opts.ConnectTimeout != 4*time.Second || opts.KeepAlive != 30 || j.deadline.Sub(j.queued) != total {
+		if opts.Logger == nil || opts.Logger.Enabled(t.Context(), slog.LevelError) || opts.WriteTimeout != write || opts.ConnectTimeout != 4*time.Second || opts.KeepAlive != 30 {
 			t.Error("wrong client policy", scheme)
 		}
+		pub := &sessionPublisher{ws: ws}
+		check := func(op string, payload []byte, q, w time.Duration) {
+			t.Helper()
+			j := pub.job(t.Context(), op, "fixture", false, payload)
+			if j.queueDeadline.Sub(j.queued) != q || j.wireTimeout != w {
+				t.Error("wrong publish budget", scheme, op, j.size)
+			}
+		}
+		check("offline", nil, time.Second, 0)
+		check("startup", nil, wire, 0)
+		check("full", make([]byte, 70<<10), wire, 0)
+		// At 64 KiB the fixed header takes four bytes, plus two bytes
+		// each for topic length and packet ID. Include all of them.
+		payload := make([]byte, (64<<10)-8-len("fixture")+1)
+		check("result", payload[:len(payload)-1], queue, wire)
+		if ws {
+			queue, wire = 45*time.Second, 20*time.Second
+		}
+		check("result", payload, queue, wire)
 	}
 }
 

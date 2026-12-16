@@ -554,7 +554,7 @@ func clientOptions(b Binding) *mqtt.ClientOptions {
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
 	timeout := 4 * time.Second
 	if u := endpoint(b.Broker); u.Scheme == "ws" || u.Scheme == "wss" {
-		timeout = 6 * time.Second
+		timeout = 10 * time.Second
 	}
 	return mqtt.NewClientOptions().SetLogger(slog.New(slog.DiscardHandler)).AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(timeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
 }

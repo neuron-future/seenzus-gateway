@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -213,6 +215,191 @@ func TestMQTTCongestedTransport(t *testing.T) {
 		broker.Close()
 		peer.Wait()
 	})
+}
+
+// Reproduce the WAN recovery burst with the real session, scheduler and Paho.
+// Only the WSS socket is replaced. Each large PUBACK costs nine virtual seconds.
+func TestMQTTWSSRecoveryBudgets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire, broker := net.Pipe()
+		defer broker.Close()
+		defer wire.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &syncFixturePool{changed: make(chan struct{})}
+		c := &Connector{pool: p}
+		b := Binding{Broker: "wss://localhost/mqtt", TopicRoot: "fixture", BridgeID: "pipe"}
+		topics := routes(b)
+		opts := clientOptions(b).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+		m := &meteredClient{t: t, pending: map[string][]mqtt.Token{}, peak: map[string]int{}}
+		done := make(chan bool, 1)
+		go func() {
+			done <- c.sessionWithOptions(ctx, b, opts, func(o *mqtt.ClientOptions) mqtt.Client {
+				m.Client = mqtt.NewClient(o)
+				return m
+			})
+		}()
+		serveStartup(t, broker)
+		synctest.Wait()
+		if !c.connected.Load() {
+			t.Fatal("session did not come online")
+		}
+		request := func(id, path string) {
+			msg := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+			msg.TopicName = topics.path("command/" + id)
+			msg.Payload, _ = json.Marshal(object{"method": "GET", "path": path, "msgId": id})
+			if err := msg.Write(broker); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		// Drain writes immediately. Only the large PUBACKs are slow.
+		frames := make(chan *packets.PublishPacket, 8)
+		var lastSnapshot atomic.Bool
+		go func() {
+			for {
+				packet, err := packets.ReadPacket(broker)
+				if err != nil {
+					return
+				}
+				msg, ok := packet.(*packets.PublishPacket)
+				if !ok {
+					return
+				}
+				if msg.Qos == 0 {
+					var payload struct{ CorrelationMsgID string }
+					if json.Unmarshal(msg.Payload, &payload) == nil && payload.CorrelationMsgID == "two" {
+						lastSnapshot.Store(true)
+					}
+					continue
+				}
+				frames <- msg
+			}
+		}()
+		read := func(topic string, large bool) *packets.PublishPacket {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case msg := <-frames:
+				n := mqttFrameBytes(msg.TopicName, len(msg.Payload), msg.Qos)
+				if msg.TopicName != topics.path(topic) || msg.Qos != 1 || (large && (n < 160000 || n > 164000)) || (!large && n > 64<<10) {
+					t.Fatal("unexpected recovery packet", msg.TopicName, n)
+				}
+				return msg
+			default:
+				t.Fatalf("missing %s, diagnostics %v", topic, c.history.status())
+				return nil
+			}
+		}
+		// Start the burst six seconds into the heartbeat period, so the
+		// third large frame is awaiting confirmation at the first tick.
+		time.Sleep(6 * time.Second)
+		v := fixtureSnapshot(1)
+		v.Devices[0].Model = strings.Repeat("n", 161500)
+		v.Devices[0].Entities[0].Attributes["padding"] = strings.Repeat("p", 161500)
+		p.replace(v)
+		first := read("catalog", true)
+		request("one", "/api/states")
+		request("two", "/api/states")
+		request("small", "/api/config")
+		ackPipe(t, broker, read("result/small", false))
+		time.Sleep(9 * time.Second)
+		ackPipe(t, broker, first)
+		second := read("result/one", true)
+		time.Sleep(9 * time.Second)
+		ackPipe(t, broker, second)
+		third := read("result/two", true)
+		time.Sleep(6 * time.Second)
+		ackPipe(t, broker, read("presence", false))
+		time.Sleep(3 * time.Second)
+		ackPipe(t, broker, third)
+		synctest.Wait()
+		if !lastSnapshot.Load() {
+			t.Fatal("last states result was not confirmed")
+		}
+		if !m.IsConnectionOpen() || !c.connected.Load() || c.errors.Load() != 0 || m.peak["large"] != 1 || len(m.large) != 3 {
+			t.Fatal("unhealthy or unbounded recovery")
+		}
+		cancel()
+		ackPipe(t, broker, read("presence", false))
+		if <-done || c.history.status()["reconnect_count"] != uint64(0) {
+			t.Fatal("unexpected abandon or retry")
+		}
+	})
+}
+
+func TestMQTTWSSLargeFrameDeadline(t *testing.T) {
+	for _, stage := range []string{"queue", "wire", "caller"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, fence, broker, b := fencedPipe(t, nil)
+				b.Broker = "wss://localhost/mqtt"
+				session, stop := context.WithCancel(t.Context())
+				defer stop()
+				ctx := session
+				if stage == "caller" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(session, 47*time.Second)
+					defer cancel()
+				}
+				pub := &sessionPublisher{client: client, ws: true, sessionCtx: session, sessionCancel: stop, attempt: newAttempt(b), fenceTransport: fence.Fence}
+				defer pub.closeClient(0)
+				// Model a continuously occupied large-frame window. Release it
+				// one second before expiry to test crossing the queue deadline.
+				pub.queue.large = true
+				job := pub.job(ctx, "catalog", routes(b).path("catalog"), true, make([]byte, 162000))
+				done := make(chan bool, 1)
+				go func() { done <- pub.send(ctx, job) == admitted && job.wait(ctx) }()
+				time.Sleep(44 * time.Second)
+				synctest.Wait()
+				pub.queue.mu.Lock()
+				waiting := len(pub.queue.waiting)
+				pub.queue.mu.Unlock()
+				if session.Err() != nil || client.started.Load() != 0 || waiting != 1 {
+					t.Fatal("did not wait for the large-frame slot")
+				}
+				if stage == "queue" {
+					time.Sleep(time.Second)
+					if <-done || len(pub.queue.waiting) != 0 || client.started.Load() != 0 || pub.abandoned.Load() || fence.conn.fenced.Load() || client.disconnects.Load() != 0 {
+						t.Fatal("ungranted timeout touched the transport")
+					}
+					row := pub.attempt.row
+					if row.Trigger != "publish:catalog:queue_timeout" || row.Queue != 45000 || row.Admit != 0 || row.Token != 0 {
+						t.Fatal("wrong queue timing", row)
+					}
+					return
+				}
+				pub.queue.mu.Lock()
+				pub.queue.large = false
+				pub.queue.notify()
+				pub.queue.mu.Unlock()
+				msg := readPipePublish(t, broker)
+				wait := 20 * time.Second
+				if stage == "caller" {
+					wait = 3 * time.Second
+				}
+				time.Sleep(wait - time.Millisecond)
+				synctest.Wait()
+				if session.Err() != nil || pub.abandoned.Load() || !client.IsConnectionOpen() {
+					t.Fatal("queue time consumed the confirmation budget")
+				}
+				time.Sleep(time.Millisecond)
+				if <-done || !pub.abandoned.Load() || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
+					t.Fatal("unconfirmed packet escaped the fence")
+				}
+				checkFencedPipe(t, fence, broker)
+				pub.acks.Wait()
+				pub.handoffs.Wait()
+				row := pub.attempt.row
+				if stage == "wire" && row.Trigger != "abandon:publish_deadline:write_pending" {
+					t.Fatal("wrong hard timeout", row)
+				}
+				if row.Phase != "qos1_unconfirmed" || row.Queue != 44000 || row.Admit != 0 || row.Token != wait.Milliseconds() || row.Bytes != mqttFrameBytes(msg.TopicName, len(msg.Payload), 1) {
+					t.Fatal("wrong queue or wire timing", row)
+				}
+			})
+		})
+	}
 }
 
 func TestMQTTReadbackGenerationWatch(t *testing.T) {
