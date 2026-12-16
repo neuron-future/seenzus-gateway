@@ -83,6 +83,8 @@ let autoLogin = false,
   ticketCount = 0,
   paired = false,
   cleanupPending = false,
+  bridgeID = "bridge-fixture",
+  rejectStaleUnbind = false,
   unbindCalls = 0,
   machineName = "Studio",
   current = null,
@@ -262,7 +264,7 @@ const handleRequest = async (req, res) => {
             environment: paired ? "自定义" : undefined,
             world_name: paired ? "演示世界" : undefined,
             source_name: paired ? "书房主机" : undefined,
-            bridge_id: paired ? "bridge-fixture" : undefined,
+            bridge_id: paired ? bridgeID : undefined,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -274,13 +276,16 @@ const handleRequest = async (req, res) => {
       if (group === "connector" && action === "unbind") {
         assert.equal(scope, "admin");
         unbindCalls++;
+        assert.deepEqual(args, { kind: "seenzus", yes: true, bridge_id: bridgeID, ...(args.force ? { force: true } : {}) });
+        if (rejectStaleUnbind) {
+          res.statusCode = 409;
+          return res.end(JSON.stringify({ ok: false, error: { code: "binding_changed", message: "PRIVATE_FIXTURE_DETAIL" } }));
+        }
         if (args.force) {
-          assert.deepEqual(args, { kind: "seenzus", yes: true, force: true });
           assert.ok(cleanupPending);
           paired = cleanupPending = false;
           return ok(res, { bound: false, local_only: true });
         }
-        assert.deepEqual(args, { kind: "seenzus", yes: true });
         const code = ["unknown_fixture", "already_bound", "cleanup_pending"][unbindCalls - 1];
         cleanupPending = code === "cleanup_pending";
         res.statusCode = 503;
@@ -1063,9 +1068,35 @@ try {
       await click("解除绑定");
       await localOnly.waitFor();
       assert.equal(unbindCalls, 3);
+      // A status refresh invalidates the open dialog, including its force action.
+      bridgeID = "bridge-replacement";
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
+      await localOnly.waitFor({ state: "detached" });
+      assert.equal(unbindCalls, 3);
+      await click("解除绑定");
+      await localOnly.waitFor();
+      paired = cleanupPending = false;
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("将本机设备接入 seenzus", { exact: true }).waitFor();
+      await localOnly.waitFor({ state: "detached" });
+      // A change that races submission can reach the server before the next poll.
+      paired = cleanupPending = rejectStaleUnbind = true;
+      await reopen();
+      await click("解除绑定");
+      await localOnly.click();
+      await page.getByText(/seenzus 绑定已变更/).waitFor();
+      assert.equal(await localOnly.count(), 0);
+      assert.ok(await page.getByRole("button", { name: "确认解绑" }).isDisabled());
+      assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
+      assert.ok(paired && cleanupPending);
+      await click("取消");
+      rejectStaleUnbind = false;
+      checks.push("unbind confirmation closes on bridge change or removal and locks on a stale submission");
+      await click("解除绑定");
       await localOnly.click();
       await page.getByRole("button", { name: "绑定 seenzus", exact: true }).waitFor();
-      assert.equal(unbindCalls, 4);
+      assert.equal(unbindCalls, 5);
       assert.ok(!paired && !cleanupPending);
       checks.push("localized safe faults and explicit local-only unbind after cleanup_pending or pending_cleanup");
       paired = false;

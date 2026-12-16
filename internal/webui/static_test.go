@@ -46,7 +46,7 @@ func TestEmbeddedApplication(t *testing.T) {
 			t.Fatal("served asset differs from built dashboard", path)
 		}
 		if strings.HasSuffix(path, ".js") {
-			for _, label := range []string{"cleanup_pending", "强制仅解绑本地", "Force local unbind"} {
+			for _, label := range []string{"cleanup_pending", "强制仅解绑本地", "Force local unbind", "binding_changed", "seenzus 绑定已变更", "The seenzus binding has changed"} {
 				if !bytes.Contains(disk, []byte(label)) {
 					t.Fatal("missing embedded unbind UI", label)
 				}

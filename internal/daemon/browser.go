@@ -218,6 +218,9 @@ func webResult(w http.ResponseWriter, data any, err error) {
 	if res.Error != nil && res.Error.Code == "invalid_login" {
 		status = 401
 	}
+	if res.Error != nil && res.Error.Code == "binding_changed" {
+		status = http.StatusConflict
+	}
 	respond(w, res, exit, status)
 }
 func forbidden() error {

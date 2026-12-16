@@ -51,6 +51,7 @@ type Binding struct {
 	Pending                                             *pendingCommit `json:",omitempty"`
 	Environment                                         string         `json:",omitempty"`
 	Retiring                                            bool
+	RetireLocalOnly                                     bool `json:"retire_local_only,omitempty"`
 	Broker, BridgeID, TopicRoot, Username, Password     string
 	Source, SessionID, SourceID, SourceName, SourceType string
 }

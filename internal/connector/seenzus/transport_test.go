@@ -425,8 +425,8 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 						c.sessionWithOptions(t.Context(), b, opts, newClient)
 					}
 				}()
-				// Withhold both CONNACKs. The fallback starts four seconds into
-				// the connector's shared six-second budget.
+				// Ordinary sessions retain Paho's implicit retry after four
+				// seconds. Retirement requires an explicit version refusal.
 				var peer net.Conn
 				for _, version := range []byte{4, 3} {
 					peer = <-peers
@@ -434,6 +434,12 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 					packet, err := packets.ReadPacket(peer)
 					if cp, ok := packet.(*packets.ConnectPacket); err != nil || !ok || cp.ProtocolVersion != version {
 						t.Fatalf("expected CONNECT protocol %d, got %T (%v)", version, packet, err)
+					}
+					if path == "retirement" && version == 4 {
+						time.Sleep(3 * time.Second)
+						if _, err := peer.Write([]byte{0x20, 2, 0, packets.ErrRefusedBadProtocolVersion}); err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
 				<-done
@@ -453,6 +459,45 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRetirementFencesLateFallbackDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "timeout", Retiring: true}
+		first, broker := net.Pipe()
+		defer broker.Close()
+		late, peer := net.Pipe()
+		defer peer.Close()
+		release := make(chan struct{})
+		dialing := make(chan struct{})
+		opts := clientOptions(b).SetCustomOpenConnectionFn(func(_ *url.URL, o mqtt.ClientOptions) (net.Conn, error) {
+			if o.ProtocolVersion == 4 {
+				return first, nil
+			}
+			close(dialing)
+			<-release
+			return late, nil
+		})
+		c := new(Connector)
+		start := time.Now()
+		done := make(chan bool, 1)
+		go func() { done <- c.retireWithOptions(t.Context(), b, opts, mqtt.NewClient) }()
+		if _, err := packets.ReadPacket(broker); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if _, err := broker.Write([]byte{0x20, 2, 0, packets.ErrRefusedBadProtocolVersion}); err != nil {
+			t.Fatal(err)
+		}
+		<-dialing
+		if <-done || time.Since(start) != 6*time.Second {
+			t.Fatal("late dial exceeded shared handshake budget")
+		}
+		close(release)
+		if n, err := peer.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+			t.Fatal("late fallback dial escaped the transport fence")
+		}
+	})
 }
 
 // Observe Paho's synchronous rejection separately from an admitted token's

@@ -105,6 +105,9 @@ export function Dashboard({
             if (c.signal.aborted) return;
             poolReady = !!value.pool?.ready;
             setStatus(value);
+            setConfirm((item) => item?.localUnbind &&
+              (!value.connector?.bound || value.connector.bridge_id !== item.localUnbind.bridgeID)
+              ? null : item);
           })
           .catch((e) => {
             if (!c.signal.aborted) statusError = message(e);
@@ -527,7 +530,7 @@ export function Dashboard({
           }}
         />
       )}{" "}
-      {confirm && <Confirm item={confirm} close={() => setConfirm(null)} />}
+      {confirm && <Confirm item={confirm} close={() => setConfirm((item) => item === confirm ? null : item)} />}
     </div>
   );
 }

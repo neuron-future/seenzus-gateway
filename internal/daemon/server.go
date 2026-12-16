@@ -309,7 +309,11 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "connector":
 		if cmd.Action == "unbind" {
 			// Validate has checked the command envelope. Only pass connector options.
-			args = map[string]any{"force": control.Bool(args, "force")}
+			options := map[string]any{"force": control.Bool(args, "force")}
+			if id, ok := args["bridge_id"]; ok {
+				options["bridge_id"] = id
+			}
+			args = options
 		}
 		if cmd.Action == "bind" && control.Str(args, "kind") != "seenzus" {
 			return nil, config.NewError(2, "kind", "Select the seenzus connector.")

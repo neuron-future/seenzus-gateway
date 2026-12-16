@@ -34,7 +34,7 @@ export type Confirmation = {
   description: () => string;
   label: () => string;
   run: () => Promise<void>;
-  localUnbind?: { pending: boolean; run: () => Promise<void> };
+  localUnbind?: { bridgeID: string; pending: boolean; run: () => Promise<void> };
 };
 export function Confirm({
   item,
@@ -44,6 +44,7 @@ export function Confirm({
   close: () => void;
 }) {
   const [pending, setPending] = useState(item.localUnbind?.pending),
+    [stale, setStale] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   async function submit(run: () => Promise<void>) {
@@ -55,7 +56,13 @@ export function Confirm({
     } catch (e) {
       if (item.localUnbind && e instanceof ApiError && e.code === "cleanup_pending")
         setPending(true);
-      else setError(message(e));
+      else {
+        if (item.localUnbind && e instanceof ApiError && e.code === "binding_changed") {
+          setPending(false);
+          setStale(true);
+        }
+        setError(message(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -81,7 +88,7 @@ export function Confirm({
         </button>
         <button
           class="danger"
-          disabled={busy}
+          disabled={busy || stale}
           onClick={() => submit(item.run)}
         >
           {busy ? tr("执行中…", "Working…") : item.label()}
@@ -259,10 +266,12 @@ export function AccessPanel({
     [formError, setFormError] = useState(""),
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
-  async function unbind(force = false) {
+  const bridgeID = connector.bridge_id;
+  async function unbind(bridge_id: string, force = false) {
     await command("connector", "unbind", {
       kind: "seenzus",
       yes: true,
+      bridge_id,
       ...(force ? { force: true } : {}),
     });
     setPairing(false);
@@ -347,13 +356,14 @@ export function AccessPanel({
             (connector.bound ? (
               <button
                 class="btn"
-                onClick={() =>
+                disabled={!bridgeID}
+                onClick={() => bridgeID &&
                   confirm({
                     title: () => tr("解绑 seenzus", "Unpair from seenzus"),
                     description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
                     label: () => tr("确认解绑", "Confirm unpairing"),
-                    run: () => unbind(),
-                    localUnbind: { pending: !!connector.pending_cleanup, run: () => unbind(true) },
+                    run: () => unbind(bridgeID),
+                    localUnbind: { bridgeID, pending: !!connector.pending_cleanup, run: () => unbind(bridgeID, true) },
                   })
                 }
               >

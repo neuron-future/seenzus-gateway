@@ -4,6 +4,8 @@ package control
 import (
 	"context"
 	"errors"
+	"regexp"
+
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -79,14 +81,29 @@ func Lookup(group, action string) (Command, bool) {
 func Bool(a map[string]any, k string) bool  { v, _ := a[k].(bool); return v }
 func Str(a map[string]any, k string) string { v, _ := a[k].(string); return v }
 
+// Unbind preconditions use the exact canonical ID returned by status.
+var bridgeID = regexp.MustCompile(`^[a-z0-9._]+(-[a-z0-9._]+)*$`)
+
+func ValidUnbindOption(key string, value any) bool {
+	switch key {
+	case "force":
+		_, ok := value.(bool)
+		return ok
+	case "bridge_id":
+		id, ok := value.(string)
+		return ok && len(id) <= 160 && bridgeID.MatchString(id)
+	}
+	return false
+}
+
 // Validate checks required arguments at both public entry points.
 func (cmd Command) Validate(args map[string]any) error {
 	if cmd.Group == "connector" && cmd.Action == "unbind" {
 		for key, value := range args {
-			if key == "kind" && value == "seenzus" {
+			if key == "kind" && value == "seenzus" || ValidUnbindOption(key, value) {
 				continue
 			}
-			if _, ok := value.(bool); !ok || (key != "force" && key != "yes" && key != "dry_run") {
+			if _, ok := value.(bool); !ok || (key != "yes" && key != "dry_run") {
 				return config.NewError(2, "invalid_request", "Invalid connector unbind arguments.")
 			}
 		}

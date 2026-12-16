@@ -95,6 +95,7 @@ function fault(codes: string, zh: string, en: string) {
   notices.set(zh, en);
 }
 fault("cleanup_pending", "远端暂未确认清理。服务可能离线，或数据源已在远端删除。网关会自动重试。", "Remote cleanup is unconfirmed. The service may be offline or the source may have been deleted. The gateway will retry.");
+fault("binding_changed", "seenzus 绑定已变更，请刷新并核对当前绑定后重试。", "The seenzus binding has changed. Refresh and check the current binding before retrying.");
 fault("already_bound", "请先解除当前绑定，再重新配对。", "Unpair the current connector before pairing again.");
 fault("pending_commit", "正在等待 seenzus 确认绑定，请勿重复授权。", "Waiting for seenzus to confirm pairing. Do not authorize again.");
 fault("provisioning_busy", "正在配置无线网络，请稍后重试。", "Wi-Fi setup is in progress. Try again later.");

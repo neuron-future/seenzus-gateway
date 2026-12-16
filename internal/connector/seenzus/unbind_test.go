@@ -14,8 +14,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
-// Use a fresh loopback listener so both Paho's initial CONNECT and its
-// automatic MQTT 3.1 fallback see the simulated broker.
+// Count every CONNECT attempt, including any protocol fallback.
 func unbindBroker(t *testing.T, serve func(net.Conn)) (Binding, *atomic.Int32) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -129,8 +128,8 @@ func TestUnbindCONNACK(t *testing.T) {
 			}
 			before := calls.Load()
 			out, err := c.Do(t.Context(), "unbind", object{"force": false})
-			if calls.Load() == before {
-				t.Fatal("normal unbind bypassed broker")
+			if calls.Load()-before != 1 {
+				t.Fatal("expected exactly one broker connection during retirement")
 			}
 			if tc.clear {
 				if err != nil || obj(out)["bound"] != false {
@@ -178,6 +177,149 @@ func TestUnbindCONNACK(t *testing.T) {
 	}
 }
 
+func TestRetirementVersionNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		v4, v3   byte
+		attempts int32
+		clear    bool
+	}{
+		{"unavailable-then-denied", 3, 5, 1, false},
+		{"identifier-then-denied", 2, 5, 1, false},
+		{"unsupported-then-bad-credentials", 1, 4, 2, true},
+		{"unsupported-then-denied", 1, 5, 2, true},
+		{"unsupported-then-unavailable", 1, 3, 2, false},
+		{"both-unsupported", 1, 1, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handshakes atomic.Int32
+			b, calls := unbindBroker(t, func(conn net.Conn) {
+				packet, err := packets.ReadPacket(conn)
+				cp, ok := packet.(*packets.ConnectPacket)
+				n := handshakes.Add(1)
+				if err != nil || !ok || n > tc.attempts || cp.ProtocolVersion != byte(5-n) {
+					t.Error("unexpected retirement CONNECT")
+					return
+				}
+				code := tc.v4
+				if cp.ProtocolVersion == 3 {
+					code = tc.v3
+				}
+				_, _ = conn.Write([]byte{0x20, 2, 0, code})
+			})
+			c := testPairConnector(t)
+			c.parent = nil
+			if _, err := c.storeBinding(Binding{}, b); err != nil {
+				t.Fatal(err)
+			}
+			_, err := c.Do(t.Context(), "unbind", object{"bridge_id": b.BridgeID})
+			if calls.Load() != tc.attempts || handshakes.Load() != tc.attempts {
+				t.Fatal("wrong number of protocol attempts")
+			}
+			if tc.clear {
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkUnbound(t, c)
+				return
+			}
+			var fault *config.Fault
+			b.Retiring = true
+			if got, loadErr := c.load(); loadErr != nil || got != b || !errors.As(err, &fault) || fault.Code != "cleanup_pending" || fault.Exit != 4 {
+				t.Fatal("transient refusal lost retryable retirement")
+			}
+		})
+	}
+}
+
+func TestInterruptedLocalRetirement(t *testing.T) {
+	for _, mode := range []string{"timer", "restart", "upgrade-restart", "ordinary-retry"} {
+		t.Run(mode, func(t *testing.T) {
+			b, calls := unbindBroker(t, func(net.Conn) { t.Error("local-only recovery contacted broker") })
+			c := testPairConnector(t)
+			c.parent = nil
+			if _, err := c.storeBinding(Binding{}, b); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			interrupt := func(force bool) {
+				t.Helper()
+				_, err := c.Do(ctx, "unbind", object{"force": force, "bridge_id": b.BridgeID})
+				var fault *config.Fault
+				if !errors.As(err, &fault) || fault.Code != "cleanup_pending" || !c.pending.Load() {
+					t.Fatal("expected interrupted retirement")
+				}
+				b.Retiring, b.RetireLocalOnly = true, force
+				if got, err := c.load(); err != nil || got != b {
+					t.Fatal("wrong durable retirement scope")
+				}
+			}
+			if mode == "upgrade-restart" {
+				interrupt(false)
+			}
+			interrupt(true)
+			if mode == "ordinary-retry" {
+				out, err := c.Do(t.Context(), "unbind", nil)
+				if err != nil || obj(out)["local_only"] != true {
+					t.Fatal("retry widened cleanup scope")
+				}
+			} else {
+				if mode != "timer" {
+					c = New(c.root, nil)
+				}
+				run, stop := context.WithTimeout(t.Context(), 8*time.Second)
+				done := make(chan struct{})
+				go func() { defer close(done); c.Run(run) }()
+				for run.Err() == nil {
+					if status, err := c.Do(run, "status", nil); err == nil && obj(status)["bound"] == false {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				stop()
+				<-done
+			}
+			checkUnbound(t, c)
+			if calls.Load() != 0 {
+				t.Fatal("unexpected broker connection")
+			}
+		})
+	}
+}
+
+func TestUnbindRequiresMatchingBridge(t *testing.T) {
+	b, calls := unbindBroker(t, func(net.Conn) { t.Error("stale request contacted broker") })
+	c := testPairConnector(t)
+	c.parent = nil
+	if _, err := c.storeBinding(Binding{}, b); err != nil {
+		t.Fatal(err)
+	}
+	old := b.BridgeID
+	if _, err := c.Do(t.Context(), "unbind", object{"bridge_id": old, "force": true}); err != nil {
+		t.Fatal(err)
+	}
+	checkStale := func(want Binding) {
+		t.Helper()
+		for _, force := range []bool{false, true} {
+			_, err := c.Do(t.Context(), "unbind", object{"bridge_id": old, "force": force})
+			var fault *config.Fault
+			if !errors.As(err, &fault) || fault.Code != "binding_changed" || fault.Exit != 3 {
+				t.Fatal("stale confirmation accepted")
+			}
+			if got, err := c.load(); err != nil || got != want || calls.Load() != 0 || c.pending.Load() {
+				t.Fatal("stale confirmation changed binding")
+			}
+		}
+	}
+	checkStale(Binding{})
+	b.BridgeID = "new-bridge"
+	if _, err := c.storeBinding(Binding{}, b); err != nil {
+		t.Fatal(err)
+	}
+	checkStale(b)
+}
+
 func TestForceUnbindOnline(t *testing.T) {
 	b, calls := unbindBroker(t, func(conn net.Conn) {
 		serveStartup(t, conn)
@@ -214,7 +356,7 @@ func TestForceUnbindOnline(t *testing.T) {
 	if err := config.WritePrivate(c.root, pairingFile, pairingSession{ID: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range []object{{"force": nil}, {"force": "true"}, {"force": 1}, {"force": true, "extra": true}, {"yes": true}} {
+	for _, args := range []object{{"force": nil}, {"force": "true"}, {"force": 1}, {"force": true, "extra": true}, {"yes": true}, {"bridge_id": nil}, {"bridge_id": 42}, {"bridge_id": ""}, {"bridge_id": "bad/id"}, {"bridge_id": " retire "}, {"bridge_id": strings.Repeat("a", 161)}} {
 		if _, err := c.Do(t.Context(), "unbind", args); err == nil || !c.connected.Load() || ctx.Err() != nil || c.pending.Load() {
 			t.Fatal("invalid args changed state")
 		}

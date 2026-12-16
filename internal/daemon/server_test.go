@@ -39,6 +39,11 @@ func TestForceUnbindAuthorization(t *testing.T) {
 		{auth.Admin, `{"force":null}`, false, 400},
 		{auth.Admin, `{"force":true,"other":true}`, false, 400},
 		{auth.Admin, `{"force":true,"kind":"other"}`, false, 400},
+		{auth.Admin, `{"bridge_id":null}`, false, 400},
+		{auth.Admin, `{"bridge_id":"bad/id","dry_run":true}`, false, 400},
+		{auth.Read, `{"bridge_id":"old","force":true}`, false, 403},
+		{auth.Admin, `{"bridge_id":"old"}`, false, 409},
+		{auth.Admin, `{"bridge_id":"old","force":true}`, false, 409},
 		{auth.Admin, `{"force":true,"dry_run":true}`, false, 200},
 	} {
 		r := httptest.NewRequest("POST", "/v1/connector/unbind", strings.NewReader(tc.body))
@@ -52,15 +57,18 @@ func TestForceUnbindAuthorization(t *testing.T) {
 		if w.Code != tc.want || tc.want == 200 && !strings.Contains(w.Body.String(), `"local_only":true`) {
 			t.Fatalf("unexpected response %d, want %d", w.Code, tc.want)
 		}
+		if tc.want == 409 && !strings.Contains(w.Body.String(), `"code":"binding_changed"`) {
+			t.Fatal("wrong binding conflict code")
+		}
 		check(true)
 	}
 	for _, tc := range []struct {
-		credential string
-		readOnly   bool
-		want       int
-	}{{"", false, 401}, {auth.Read, false, 403}, {auth.Admin, true, 403}, {auth.Admin, false, 200}} {
+		credential, bridge string
+		readOnly           bool
+		want               int
+	}{{"", "fixture", false, 401}, {auth.Read, "fixture", false, 403}, {auth.Admin, "fixture", true, 403}, {auth.Admin, "old", false, 409}, {auth.Admin, "fixture", false, 200}} {
 		r := entryReq(localOrigin, "/api/web/command", map[string]any{
-			"group": "connector", "action": "unbind", "args": map[string]any{"kind": "seenzus", "yes": true, "force": true},
+			"group": "connector", "action": "unbind", "args": map[string]any{"kind": "seenzus", "yes": true, "force": true, "bridge_id": tc.bridge},
 		}, true)
 		if tc.credential != "" {
 			login := entryResponse(s, entryReq(localOrigin, "/api/web/login", map[string]string{"token": tc.credential}, true))
