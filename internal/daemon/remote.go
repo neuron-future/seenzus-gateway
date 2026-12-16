@@ -20,7 +20,13 @@ type remoteGateway struct {
 
 func (g remoteGateway) Changes() <-chan struct{} { return g.manager.Changes() }
 func (g remoteGateway) Auth(ctx, binding context.Context, action, owner string, body map[string]any) (map[string]any, error) {
-	if action != "status" {
+	// Starting only queues work. Cancellation must reach an in-flight call
+	// even while it holds gate. Reset unpublishes the manager before Close.
+	if action == "start" || action == "cancel" {
+		if g.manager != g.server.waiter.Load() || g.server.readOnly {
+			return nil, invalidArgs()
+		}
+	} else if action != "status" {
 		if !g.server.gate.TryLock() {
 			return nil, invalidArgs()
 		}

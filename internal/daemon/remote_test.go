@@ -145,6 +145,84 @@ func TestSessionLanguageOnReset(t *testing.T) {
 	s.sessions.Close()
 }
 
+func TestRemoteCancelDuringInstall(t *testing.T) {
+	s := &Server{root: t.TempDir()}
+	started, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	s.sessions = authsession.New(s.root, 1, func(ctx context.Context, group, action string, args map[string]any) (any, error) {
+		switch group + "/" + action {
+		case "device/list":
+			return []map[string]any{}, nil
+		case "integration/search":
+			return []map[string]any{{"domain": args["query"], "source": "community"}}, nil
+		case "integration/install":
+			if args["dry_run"] == true {
+				return map[string]any{"license_url": "https://example.invalid/LICENSE", "license_text": "terms", "commit": "fixture", "license_sha256": "fixture"}, nil
+			}
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			<-release // Simulate a slow unwind while still holding the daemon gate.
+			return map[string]any{"installed": true}, nil
+		}
+		t.Error("continued into flow after cancellation")
+		return nil, invalidArgs()
+	}, &s.gate)
+	s.waiter.Store(s.sessions)
+	g := remoteGateway{s, s.sessions}
+	binding, revoke := context.WithCancel(t.Context())
+	defer s.sessions.Close()
+	defer close(release)
+	defer revoke()
+	call := func(action string, body map[string]any) map[string]any {
+		t.Helper()
+		body["owner"] = "owner"
+		v, err := g.Auth(t.Context(), binding, action, "owner", body)
+		if err != nil {
+			t.Fatal(action, err)
+		}
+		return v
+	}
+	call("start", map[string]any{"domain": "midea_auto_cloud"})
+	deadline := time.After(5 * time.Second)
+	for {
+		v := call("status", map[string]any{})
+		if v["step"].(map[string]any)["kind"] == "license" {
+			s.gate.Lock()
+			s.gate.Unlock()
+			call("submit", map[string]any{"sessionId": v["sessionId"], "revision": float64(v["revision"].(int)), "stepId": v["stepId"], "data": map[string]any{"accepted": true}})
+			break
+		}
+		select {
+		case <-g.Changes():
+		case <-deadline:
+			t.Fatal("license not ready")
+		}
+	}
+	select {
+	case <-started:
+	case <-deadline:
+		t.Fatal("missing install")
+	}
+	if call("cancel", map[string]any{})["cancelled"] != true {
+		t.Fatal("install not cancelled")
+	}
+	select {
+	case <-cancelled:
+	case <-deadline:
+		t.Fatal("install context stayed live")
+	}
+	if call("status", map[string]any{}) != nil {
+		t.Fatal("stale status")
+	}
+	if call("start", map[string]any{"domain": "other"})["domain"] != "other" {
+		t.Fatal("next integration blocked")
+	}
+	s.waiter.Store(nil)
+	if _, err := g.Auth(t.Context(), binding, "cancel", "owner", map[string]any{"owner": "owner"}); err == nil {
+		t.Fatal("stale manager accepted cancellation")
+	}
+}
+
 func TestRemoteGatewayDaemon(t *testing.T) {
 	s := &Server{root: t.TempDir()}
 	s.sessions = authsession.New(s.root, 1, s.coreCall, &s.gate)

@@ -1,6 +1,6 @@
 # 网关集成接入
 
-seenzus-gateway 在官方环境或本机明确授信的具名自定义环境完成云端配对且使用带认证的 MQTT TLS 或安全 WebSocket 时，才同时通告 `capabilities.integration_pairing` 和 `capabilities.integration_pairing_language`。绑定必须包含世界、来源和桥接 ID。管理接口不可用、绑定待提交或环境未授信（包括通用 `custom`）时，两项均省略。普通设备控制仍使用原有目录和白名单。局域网授权见 [V2 局域网直连](GATEWAY_LAN.md)。
+seenzus-gateway 在官方环境或本机明确授信的具名自定义环境完成云端配对且使用带认证的 MQTT TLS 或安全 WebSocket 时，才同时通告 `capabilities.integration_pairing`、`capabilities.integration_pairing_language` 和 `capabilities.integration_pairing_cancel`。绑定必须包含世界、来源和桥接 ID。管理接口不可用、绑定待提交或环境未授信（包括通用 `custom`）时，三项均省略。普通设备控制仍使用原有目录和白名单。局域网授权见 [V2 局域网直连](GATEWAY_LAN.md)。
 
 ## 传输边界
 
@@ -12,14 +12,17 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 | GET integrations/search | query | 最多 40 个 domain、name |
 | POST auth/start | domain、可选 language | 只启动本地目录内的集成 |
 | GET auth/status | 无 | 当前会话或 null |
+| POST auth/cancel | 可选 sessionId | 取消活动会话或移除残留卡片，返回 `{"cancelled":true}` 或 `{"cancelled":false}` |
 | POST auth/submit | sessionId、revision、stepId、data | 许可、区域、凭据或家庭选择 |
 | POST auth/callback | sessionId、revision、stepId、data | 仅接收小米 code 和 state |
 
 仅当网关通告 `capabilities.integration_pairing_language=true` 时，服务端才可在 `POST auth/start` 的 `owner`、`domain` 之外传入 `language`。仅接受字符串 `"zh-Hans"` 或 `"en"`，不裁剪空白。非法值或额外字段返回 400。省略时沿用网关默认语言。相同 owner 和 domain 重复启动会返回现有活动会话快照，语言保持不变。会话语言用于许可提示、地区列表和小米集成语言，原始许可正文和审批摘要保持不变。
 
-每个 owner 在该次绑定中最多有一个活动会话，有效期十分钟。每个提交必须匹配当前步骤，成功后版本递增。客户端在 waiting 时可订阅不保留的 `state/auth_session_changed` 空对象并重新查询。此事件不含输入、身份和授权地址。内存重放保护只保存短期消息 ID，重启后旧会话失效。协议未提供跨重启的 start 时效证明，服务端须禁用过期命令重发。已提交的安装可能需要重启引擎。服务端事后复核不能回滚已执行的操作。
+每个 owner 在该次绑定中最多有一个活动会话，有效期十分钟。此时启动另一集成返回 409，结果顶层的 `error` 固定为 `authorization_conflict`。每个提交必须匹配当前步骤，成功后版本递增。客户端在 waiting 时可订阅不保留的 `state/auth_session_changed` 空对象并重新查询。此事件不含输入、身份和授权地址。内存重放保护只保存短期消息 ID，重启后旧会话失效。协议未提供跨重启的 start 时效证明，服务端须禁用过期命令重发。已提交的安装可能需要重启引擎。服务端事后复核不能回滚已执行的操作。
 
-社区集成安装复用本机许可预览和固定提交、许可摘要的确认流程。小米在确认许可并选择区域后继续，回调由现有窗口校验并仅转发给本机引擎，无需在局域网开回调端口。完成后触发设备池刷新和目录同步。OAuth 链接以及账号输入仅供授权界面使用，不能写入聊天、审计详情或日志。
+仅当网关通告 `integration_pairing_cancel=true` 时调用 `POST auth/cancel`。建议回传当前卡片的 `sessionId`（1–128 个 ASCII 字母、数字、下划线或连字符），以免取消后续会话。省略时作用于当前绑定下该 owner 的会话。重复字段、额外字段和非法值返回 400，重复消息 ID 返回 409。匹配活动会话时返回 200 和 `cancelled=true`，匹配已过期、done 或 failed 的卡片时移除卡片并返回 200 和 `cancelled=false`。两种情况都通知变更，状态立即变为 null，允许启动其他集成。不存在会话或 ID 不匹配时返回 200 和 `cancelled=false`，不修改状态或通知。取消不会卸载已经发布的集成。
+
+社区集成安装复用本机许可预览和固定提交、许可摘要的确认流程。默认目录包含 [Midea Auto Cloud](https://github.com/sususweet/midea_auto_cloud)（`midea_auto_cloud`，Apache-2.0），可搜索“美的”或“midea”。首次安装需在 license 步骤提交 `{"accepted":true}`，激活后按引擎返回的表单继续。小米在确认许可并选择区域后继续，回调由现有窗口校验并仅转发给本机引擎，无需在局域网开回调端口。完成后触发设备池刷新和目录同步。OAuth 链接以及账号输入仅供授权界面使用，不能写入聊天、审计详情或日志。
 
 上游当前只提供 domain 级的 start，没有用于选择已有账号的 entry ID 或专门的 reauth 指令。重新授权已有账号仍需通过本地界面完成。这里不提供任意仓库安装、移除、服务管理或任意引擎请求。不在契约内的表单会终止远端流程。
 

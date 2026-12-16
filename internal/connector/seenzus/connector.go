@@ -96,6 +96,7 @@ func (c *Connector) presence(b Binding, status string) object {
 		capabilities := obj(out["capabilities"])
 		capabilities["integration_pairing"] = true
 		capabilities["integration_pairing_language"] = true
+		capabilities["integration_pairing_cancel"] = true
 	}
 	if status == "online" {
 		c.localPresence(b, out)

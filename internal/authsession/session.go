@@ -84,6 +84,7 @@ type View struct {
 }
 type Call func(context.Context, string, string, map[string]any) (any, error)
 type Manager struct {
+	remoteMu         sync.Mutex // serializes remote commands, never held by engine workers
 	remoteChanges    chan struct{}
 	OnRemoteComplete func()
 	Engine           *engine.Client

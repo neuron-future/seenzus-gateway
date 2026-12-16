@@ -54,6 +54,73 @@ func fixture(t *testing.T, extra string, mode os.FileMode) []byte {
 	return b.Bytes()
 }
 
+func TestMideaAutoCloudCatalog(t *testing.T) {
+	const domain = "midea_auto_cloud"
+	const repo = "https://github.com/sususweet/midea_auto_cloud"
+	c := New(t.TempDir())
+	for _, query := range []string{"midea", domain, "Midea Auto Cloud", "美的"} {
+		result, err := c.Do(t.Context(), "search", map[string]any{"query": query, "limit": 40})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := result.([]Integration)
+		i := slices.IndexFunc(rows, func(r Integration) bool { return r.Domain == domain })
+		if i < 0 || query == domain && i != 0 {
+			t.Fatal("missing or misranked integration", query)
+		}
+		row := rows[i]
+		if row.Name != "Midea Auto Cloud" || row.Source != "community" || row.Repository != repo || row.Version != "HEAD" || row.License != "Apache-2.0" || row.Noncommercial {
+			t.Fatal("incorrect community metadata")
+		}
+	}
+	// Exercise HEAD resolution, archive validation, consent and activation
+	// without fetching or executing upstream code.
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for name, value := range map[string]string{
+		"LICENSE": "Apache License, Version 2.0\n" + strings.Repeat("test terms\n", 1027),
+		"custom_components/midea_auto_cloud/manifest.json": `{"domain":"midea_auto_cloud","name":"Midea Auto Cloud","version":"1.0.0","config_flow":true,"requirements":["lupa>=2.0"]}`,
+		"custom_components/midea_auto_cloud/__init__.py":   "# fixture",
+	} {
+		f, err := z.Create(domain + "-" + fixtureSHA + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		var body io.Reader
+		switch r.URL.String() {
+		case repo + ".git/info/refs?service=git-upload-pack":
+			body = strings.NewReader(advertisement(fixtureSHA + " HEAD"))
+		case "https://codeload.github.com/sususweet/midea_auto_cloud/zip/" + fixtureSHA:
+			body = bytes.NewReader(buf.Bytes())
+		default:
+			return nil, errors.New("unexpected request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
+	})
+	activated := false
+	c.Activate = func() error { activated = true; return nil }
+	raw, err := c.Do(t.Context(), "install", map[string]any{"domain": domain, "dry_run": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := raw.(Plan)
+	if activated || p.Noncommercial || p.Notice != LicenseNotice || p.Commit != fixtureSHA || len(p.LicenseText) < 11000 {
+		t.Fatal("wrong preview")
+	}
+	raw, err = c.Do(t.Context(), "install", map[string]any{"domain": domain, "yes": true, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256})
+	if err != nil || !activated || !raw.(Plan).Installed {
+		t.Fatal("installation not activated", err)
+	}
+}
+
 func TestOfflineSearchAndConsent(t *testing.T) {
 	root := t.TempDir()
 	c := New(root)

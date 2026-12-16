@@ -244,6 +244,9 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		a["approved_license_sha256"] = s.licenseHash
 	}
 	raw, e := m.call(ctx, "integration", "install", a)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	var plan object
 	if e != nil || !decode(raw, &plan) {
 		s.fail("install_failed")

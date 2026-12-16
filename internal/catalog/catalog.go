@@ -81,7 +81,7 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
-				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) {
+				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) || (entry.Domain == "midea_auto_cloud" && query == "美的") {
 					entry.CompanionServices = service.ForIntegration(entry.Domain)
 					result = append(result, entry)
 				}
@@ -155,7 +155,8 @@ func validVersion(s string) bool {
 
 func (c *Catalog) community() (map[string]Integration, error) {
 	items := map[string]Integration{
-		"xiaomi_home": {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
+		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: "https://github.com/sususweet/midea_auto_cloud", Version: "HEAD", License: "Apache-2.0", Noncommercial: false},
+		"xiaomi_home":      {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
 	}
 	f, err := os.Open(filepath.Join(c.root, "catalog.json"))
 	if errors.Is(err, os.ErrNotExist) {

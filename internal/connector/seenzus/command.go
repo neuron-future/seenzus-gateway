@@ -32,7 +32,7 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		// Unmarshal merges duplicate names and replaces lone surrogate escapes.
 		// Check the original bytes before forwarding operator input.
 		switch path {
-		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback":
+		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel":
 			if !jsontext.Value(raw).IsValid() {
 				return command{}, false
 			}

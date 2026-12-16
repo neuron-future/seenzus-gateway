@@ -8,7 +8,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 )
@@ -40,7 +43,7 @@ func (f *fakeGateway) Auth(context.Context, context.Context, string, string, obj
 func checkPairingCapabilities(t *testing.T, c *Connector, b Binding, want bool) {
 	t.Helper()
 	caps := obj(c.presence(b, "online")["capabilities"])
-	for _, k := range []string{"integration_pairing", "integration_pairing_language"} {
+	for _, k := range []string{"integration_pairing", "integration_pairing_language", "integration_pairing_cancel"} {
 		if v, ok := caps[k]; ok != want || ok && v != true {
 			t.Fatalf("%s: present=%t value=%v, want presence=%t", k, ok, v, want)
 		}
@@ -113,8 +116,10 @@ type sessionGateway struct {
 func (g *sessionGateway) Changes() <-chan struct{} { return g.manager.Changes() }
 
 func (g *sessionGateway) Auth(ctx, binding context.Context, action, owner string, body object) (object, error) {
-	g.gate.Lock()
-	defer g.gate.Unlock()
+	if action == "submit" || action == "callback" {
+		g.gate.Lock()
+		defer g.gate.Unlock()
+	}
 	return g.manager.RemoteAuth(ctx, binding, action, owner, body)
 }
 
@@ -186,17 +191,143 @@ func TestRemoteStartWire(t *testing.T) {
 		}
 	}
 	for id, suffix := range map[string]string{"legacy": "", "localized": `,"language":"zh-Hans"`} {
-		send("conflict-"+id, "POST", "start", owner+`,"domain":"midea"`+suffix, 409)
+		conflict := send("conflict-"+id, "POST", "start", owner+`,"domain":"midea"`+suffix, 409)
+		if conflict["error"] != "authorization_conflict" || conflict["success"] != false || conflict["data"] != nil {
+			t.Fatal("missing conflict code or leaked conflict details")
+		}
 		if got := send("reuse-"+id, "POST", "start", start+suffix, 200); !reflect.DeepEqual(got["data"], current) {
 			t.Error("active snapshot changed", id)
 		}
 	}
+	for i, members := range []string{
+		"", `"owner":"bad"`, `"owner":null`, owner + `,"other":true`,
+		owner + `,"sessionId":"id","other":true`, owner + `,"sessionId":""`,
+		owner + `,"sessionId":" id"`, owner + `,"sessionId":"a b"`, owner + `,"sessionId":"a\nb"`,
+		owner + `,"sessionId":"` + strings.Repeat("a", 129) + `"`, owner + `,"sessionId":null`,
+		owner + `,"sessionId":123`, owner + `,"sessionId":[]`, owner + `,"sessionId":{}`,
+	} {
+		if obj(send(fmt.Sprint("bad-cancel-", i), "POST", "cancel", members, 400)["data"])["message"] != "Invalid gateway request" {
+			t.Error("wrong cancel validation response", i)
+		}
+	}
+	for i, members := range []string{owner + "," + owner, owner + `,"sessionId":null,"session\u0049d":"other"`} {
+		if send(fmt.Sprint("dup-cancel-", i), "POST", "cancel", members, 400)["error"] != "invalid_json" {
+			t.Error("duplicate reached cancel", i)
+		}
+	}
+	checkCancel := func(id, members string, want bool) {
+		t.Helper()
+		if !reflect.DeepEqual(send(id, "POST", "cancel", members, 200)["data"], object{"cancelled": want}) {
+			t.Fatal("wrong cancellation receipt", id)
+		}
+	}
+	checkCancel("stale", owner+`,"sessionId":"other"`, false)
+	checkCancel("different-owner", strings.ReplaceAll(owner, "a", "b"), false)
+	if !reflect.DeepEqual(send("still-active", "GET", "status", owner, 200)["data"], current) {
+		t.Fatal("cancelled another session")
+	}
+	checkCancel("cancel", owner+fmt.Sprintf(`,"sessionId":%q`, current["sessionId"]), true)
+	if obj(send("cancel", "POST", "cancel", owner, 409)["data"])["message"] != "Duplicate or busy" {
+		t.Fatal("cancel replay accepted")
+	}
+	raw, err := json.Marshal(send("empty", "GET", "status", owner, 200)["data"])
+	if err != nil || string(raw) != "null" {
+		t.Fatal("status was not null")
+	}
+	checkCancel("again", owner, false)
+	send("next", "POST", "start", owner+`,"domain":"midea_auto_cloud"`, 200)
 	b.Environment = "custom"
 	send("untrusted", "POST", "start", start, 403)
+	send("untrusted-cancel", "POST", "cancel", owner, 403)
+}
+
+func TestRemoteCancelNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		g := new(sessionGateway)
+		g.manager = authsession.New(t.TempDir(), 1, func(ctx context.Context, group, action string, args object) (any, error) {
+			if group == "integration" && action == "search" {
+				return []object{{"domain": args["query"], "source": "builtin"}}, nil
+			}
+			if action == "connect" {
+				switch args["domain"] {
+				case "background":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				case "done":
+					return object{"entry_id": "fixture", "state": "loaded"}, nil
+				default:
+					return object{"type": "abort"}, nil
+				}
+			}
+			return []object{}, nil
+		}, &g.gate)
+		defer g.manager.Close()
+		defer stop()
+		b := Binding{Broker: "mqtts://broker.invalid", TopicRoot: "fixture", BridgeID: "bridge", Source: "web_pair", Environment: "cn", WorldID: "world", SourceID: "source", Username: "fixture", Password: "fixture"}
+		c := &Connector{bindingCtx: ctx, pool: &syncFixturePool{changed: make(chan struct{})}}
+		c.SetGateway(g)
+		client := &syncClient{base: routes(b).base}
+		go c.sessionWithClient(ctx, b, func(*mqtt.ClientOptions) mqtt.Client { return client })
+		client.take()
+		send := func(id, action string, body object, wantChange bool) object {
+			t.Helper()
+			body["owner"] = strings.Repeat("b", 64)
+			method := "POST"
+			if action == "status" {
+				method = "GET"
+			}
+			raw, _ := json.Marshal(object{"method": method, "path": gatewayPrefix + "auth/" + action, "msgId": id, "body": body})
+			client.handler(client, &syncMessage{topic: client.base + "/command/" + id, data: raw})
+			var reply object
+			changed := false
+			for _, event := range client.take() {
+				switch event.topic {
+				case "result/" + id:
+					reply = event.data
+				case "state/auth_session_changed":
+					if event.retained || len(event.data) != 0 {
+						t.Fatal("unsafe change notification")
+					}
+					changed = true
+				}
+			}
+			if changed != wantChange || reply["success"] != true {
+				t.Fatal("unexpected notification or response", id, changed)
+			}
+			return obj(reply["data"])
+		}
+		send("start", "start", object{"domain": "xiaomi_home"}, true)
+		send("wrong", "cancel", object{"sessionId": "stale"}, false)
+		if send("match", "cancel", object{}, true)["cancelled"] != true {
+			t.Fatal("owner-only cancellation failed")
+		}
+		send("missing", "cancel", object{}, false)
+		for _, domain := range []string{"background", "done", "failed", "xiaomi_home"} {
+			card := send("start-"+domain, "start", object{"domain": domain}, true)
+			want := domain
+			if domain == "xiaomi_home" {
+				time.Sleep(10 * time.Minute)
+				client.take()
+				want = "failed"
+			} else if domain == "background" {
+				want = "waiting"
+			}
+			if obj(send("before-"+domain, "status", object{}, false)["step"])["kind"] != want {
+				t.Fatal("wrong pre-cancel step", domain)
+			}
+			if send("cancel-"+domain, "cancel", object{"sessionId": card["sessionId"]}, true)["cancelled"] != (domain == "background") {
+				t.Fatal("wrong cancellation receipt", domain)
+			}
+			if send("after-"+domain, "status", object{}, false) != nil {
+				t.Fatal("cancelled card restored", domain)
+			}
+		}
+	})
 }
 
 func TestRemoteAuthUnicode(t *testing.T) {
-	for _, path := range []string{"auth/start", "auth/submit", "auth/callback"} {
+	for _, path := range []string{"auth/start", "auth/submit", "auth/callback", "auth/cancel"} {
 		for input, want := range map[string]bool{
 			`\uD800`: false, `\uDFFF`: false, `\uD800x`: false,
 			`\ud83d\ude00`: true, `\\uD800`: true, `\ufffd`: true,

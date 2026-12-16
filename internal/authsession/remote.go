@@ -64,8 +64,8 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain, lang strin
 		return nil, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed || len(m.sessions) >= 128 || binding.Err() != nil {
+		m.mu.Unlock()
 		return nil, missing()
 	}
 	count := 0
@@ -75,6 +75,7 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain, lang strin
 		}
 	}
 	if count >= 16 {
+		m.mu.Unlock()
 		return nil, missing()
 	}
 	limit := time.Now().Add(m.ttl)
@@ -94,10 +95,12 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain, lang strin
 		return fn()
 	}
 	if life.Err() != nil {
+		m.mu.Unlock()
 		cancel()
 		return nil, missing()
 	}
 	m.sessions[id] = s
+	m.mu.Unlock()
 	access.RegisterBindingBarrier(life, s.remote.clearInputs)
 	context.AfterFunc(life, func() { m.expireRemote(s) })
 	return s, nil
@@ -110,7 +113,11 @@ func (m *Manager) expireRemote(s *session) {
 	// derive the receipt from the immutable deadline and last revision.
 	keep := s.ctx.Err() == context.DeadlineExceeded && s.remote.binding.Err() == nil
 	if keep {
-		m.remoteChanged()
+		m.mu.Lock()
+		if m.sessions[s.id] == s {
+			m.remoteChanged()
+		}
+		m.mu.Unlock()
 	}
 	m.backgroundGate.Lock()
 	defer m.backgroundGate.Unlock()
@@ -121,12 +128,14 @@ func (m *Manager) expireRemote(s *session) {
 	}
 	s.timerMu.Unlock()
 	m.expiredView(s)
-	if keep {
+	m.mu.Lock()
+	if keep && m.sessions[s.id] == s {
 		v := s.remoteSnapshot(remoteFailure("expired"), s.view.Revision)
 		s.remote.snapshot.Store(&v)
 	} else {
 		s.remote.snapshot.Store(nil)
 	}
+	m.mu.Unlock()
 	m.release(s)
 	m.mu.Lock()
 	if remaining := time.Until(s.limit.Add(time.Minute)); keep && remaining > 0 && !m.closed && m.sessions[s.id] == s {
@@ -143,13 +152,63 @@ func (m *Manager) expireRemote(s *session) {
 	m.mu.Unlock()
 }
 
-// The caller serializes mutations with the daemon gate. A stale submission
-// cannot enqueue a second job. All background work rechecks binding lifetime.
+// Detach before signalling cancellation. The lifetime callback owns flow
+// cleanup under backgroundGate, which may still be held by the cancelled job.
+func (m *Manager) cancelRemote(s *session, owner string, body object) (object, error) {
+	if owner == "" || body["owner"] != owner {
+		return nil, invalid()
+	}
+	id, specified := body["sessionId"]
+	if specified {
+		if len(body) != 2 || !validID.MatchString(stringAt(body, "sessionId")) {
+			return nil, invalid()
+		}
+	} else if len(body) != 1 {
+		return nil, invalid()
+	}
+	if s == nil || specified && id != s.id {
+		return object{"cancelled": false}, nil
+	}
+	m.mu.Lock()
+	if m.sessions[s.id] != s {
+		m.mu.Unlock()
+		return object{"cancelled": false}, nil
+	}
+	delete(m.sessions, s.id)
+	snap := s.remote.snapshot.Swap(nil)
+	active := s.ctx.Err() == nil && !s.remoteExpired()
+	if snap != nil {
+		kind := mapAt((*snap)["step"])["kind"]
+		active = active && kind != "done" && kind != "failed"
+	}
+	m.mu.Unlock()
+
+	s.cancel()
+	s.remote.clearInputs()
+	s.timerMu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.timerMu.Unlock()
+	m.remoteChanged()
+	return object{"cancelled": active}, nil
+}
+
+// Only short-lived commands serialize here. Status and cancellation never
+// have to wait on a background operation holding the session lock.
 func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string, body object) (object, error) {
+	if action != "status" {
+		m.remoteMu.Lock()
+		defer m.remoteMu.Unlock()
+	}
 	if ctx.Err() != nil || binding.Err() != nil {
 		return nil, missing()
 	}
 	s := m.remoteFor(binding, owner)
+	if action == "cancel" {
+		return m.cancelRemote(s, owner, body)
+	}
 	if action == "status" {
 		if len(body) != 1 {
 			return nil, invalid()
@@ -214,7 +273,9 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 	if s == nil || len(body) != 5 || (action != "submit" && action != "callback") {
 		return nil, invalid()
 	}
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return nil, invalid()
+	}
 	defer m.release(s)
 	v := s.remote.snapshot.Load()
 	if v == nil || s.ctx.Err() != nil || s.remoteExpired() || body["sessionId"] != s.id || body["revision"] != float64(s.view.Revision) || body["stepId"] != (*v)["stepId"] {
@@ -297,8 +358,14 @@ func (m *Manager) remotePublish(s *session, step object) object {
 		s.fail("unsupported_step")
 		v = s.remoteSnapshot(remoteFailure("unsupported_step"), s.view.Revision)
 	}
-	s.remote.snapshot.Store(&v)
-	m.remoteChanged()
+	// Serialize publication with detachment so a late worker cannot restore
+	// a dismissed card or signal a change for a replacement session.
+	m.mu.Lock()
+	if m.sessions[s.id] == s && s.ctx.Err() == nil {
+		s.remote.snapshot.Store(&v)
+		m.remoteChanged()
+	}
+	m.mu.Unlock()
 	return v
 }
 
