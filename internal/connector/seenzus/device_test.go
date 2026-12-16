@@ -223,12 +223,13 @@ func TestDeviceCreation(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(reply)
 			}))
 			defer server.Close()
-			_, poll, err := c.createDevicePair(t.Context(), server.URL+"/api/seenzus", hash, "custom")
+			p := &directPair{environment: "custom"}
+			_, poll, err := c.createDevicePair(t.Context(), server.URL+"/api/seenzus", hash, p)
 			if mode == "claim" {
 				if err != nil || poll.interval != 2*time.Second {
 					t.Fatal("claim or default interval")
 				}
-				if _, _, err := c.createDevicePair(t.Context(), server.URL, strings.ToUpper(hash), "custom"); err == nil {
+				if _, _, err := c.createDevicePair(t.Context(), server.URL, strings.ToUpper(hash), p); err == nil {
 					t.Fatal("invalid claim")
 				}
 			} else if err == nil {

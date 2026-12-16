@@ -34,6 +34,7 @@ type fixtureV2 struct {
 	install, topic              string
 	port                        int
 	sessions                    map[string]object
+	sessionLabels               []string
 }
 
 func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
@@ -55,6 +56,11 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 		reply := func(status int, data object) { w.WriteHeader(status); _ = json.NewEncoder(w).Encode(data) }
 		switch strings.TrimPrefix(r.URL.Path, prefixV2) {
 		case "session":
+			f.sessionLabels = append(f.sessionLabels, str(body["environment"]))
+			if f.result.Load() == "fallback" && len(f.sessionLabels) == 1 {
+				reply(400, object{"ok": false, "error": "pairing_origin_mismatch"})
+				return
+			}
 			if body["flow"] == "device" {
 				if _, present := body["redirectUri"]; present || body["protocolVersion"] != float64(2) || body["environment"] != "custom" || len(str(body["state"])) != 64 || str(body["haInstanceId"]) == "" || body["claimHash"] != nil || body["bridgeName"] != c.machineName() {
 					t.Error("device creation contract")
@@ -102,6 +108,8 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 			m := object{"host": "127.0.0.1", "scheme": "mqtt", "port": f.port, "username": "fixture-account", "password": "fixture-secret", "topicRoot": f.topic, "bridgeId": "bridge"}
 			data := object{"ok": true, "sessionId": id, "worldId": "world", "worldName": "演示世界", "sourceType": "home_assistant", "sourceName": "书房", "bridgeId": "bridge", "mqtt": m, "commit": object{"token": proofV2, "expiresAt": time.Now().Add(24 * time.Hour)}}
 			switch f.result.Load() {
+			case "fallback":
+				m["scheme"] = "mqtts"
 			case "unsafe":
 				m["host"] = "broker.invalid"
 			case "mismatch":

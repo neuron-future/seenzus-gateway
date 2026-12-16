@@ -140,8 +140,10 @@ func parseCallback(raw string) (url.Values, error) {
 	return q, nil
 }
 func (p *directPair) matches(q url.Values) bool {
+	// Only pre-V2 callbacks on an unmodified preset may omit the label.
+	legacy := !p.cloud.V2 && !q.Has("environment") && p.environment == environmentFor(p.cloud.API)
 	return !p.consumed && time.Now().Before(p.expires) && p.cloud.State != "" && subtle.ConstantTimeCompare([]byte(p.cloud.State), []byte(q.Get("state"))) == 1 &&
-		(!q.Has("session_id") || q.Get("session_id") == p.cloud.ID) && (!q.Has("environment") || q.Get("environment") == p.environment)
+		(!q.Has("session_id") || q.Get("session_id") == p.cloud.ID) && p.wireEnvironment != "" && (legacy || q.Get("environment") == p.wireEnvironment)
 }
 
 func safeReturn(base, raw string, secrets ...string) string {

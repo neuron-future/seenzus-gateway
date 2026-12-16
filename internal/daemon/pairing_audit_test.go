@@ -5,12 +5,24 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 )
+
+func TestRemotePairingLabelRejected(t *testing.T) {
+	s, auth := entryFixture(t)
+	args := map[string]any{"kind": "seenzus", "mode": "relay", "environment": "custom", "api_base": "https://relay.example.invalid/api", "custom_environment": "staging-lab"}
+	r := entryReq(localOrigin, "/v1/connector/bind", args, false)
+	r.RemoteAddr = "192.0.2.1:34567"
+	r.Header.Set("Authorization", "Bearer "+auth.Admin)
+	if w := entryResponse(s, r); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "local_only") {
+		t.Fatalf("remote label override returned HTTP %d", w.Code)
+	}
+}
 
 func TestPairingAuditSkipsOnlyReads(t *testing.T) {
 	s, auth := entryFixture(t)
