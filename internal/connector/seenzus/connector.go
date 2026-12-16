@@ -380,7 +380,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		}
 		defer m.Disconnect(100)
 		for _, name := range []string{"catalog", "presence"} {
-			if !wait(ctx, m.Publish(routes(b).path(name), 1, true, []byte{})) {
+			if !publishBytes(ctx, m, routes(b).path(name), true, []byte{}) {
 				return cleanupPending()
 			}
 		}
@@ -396,17 +396,57 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 	return nil
 }
 func wait(ctx context.Context, t mqtt.Token) bool {
-	timer := time.NewTimer(publishTimeout)
+	return pendingPublish{t, time.Now().Add(publishTimeout)}.wait(ctx)
+}
+
+type pendingPublish struct {
+	token    mqtt.Token
+	deadline time.Time
+}
+
+func (p pendingPublish) wait(ctx context.Context) bool {
+	if p.token == nil || ctx.Err() != nil || time.Until(p.deadline) <= 0 {
+		return false
+	}
+	timer := time.NewTimer(time.Until(p.deadline))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return false
-	case <-t.Done():
-		return t.Error() == nil
+	case <-p.token.Done():
+		return ctx.Err() == nil && p.token.Error() == nil
 	case <-timer.C:
 		return false
 	}
 }
+
+// Paho's synchronous admission ignores context cancellation. Its own 4s
+// WriteTimeout bounds abandoned calls. Admission and PUBACK share one budget.
+func admit(ctx context.Context, send func() mqtt.Token) pendingPublish {
+	deadline := time.Now().Add(publishTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	result := make(chan mqtt.Token, 1)
+	go func() { result <- send() }()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	case token := <-result:
+		return pendingPublish{token, deadline}
+	}
+	return pendingPublish{}
+}
+
+func publishBytes(ctx context.Context, m mqtt.Client, topic string, retained bool, raw []byte) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return admit(ctx, func() mqtt.Token { return m.Publish(topic, 1, retained, raw) }).wait(ctx)
+}
+
 func publish(ctx context.Context, m mqtt.Client, topic string, retained bool, v any) bool {
 	if ctx.Err() != nil {
 		return false
@@ -415,7 +455,7 @@ func publish(ctx context.Context, m mqtt.Client, topic string, retained bool, v 
 	if e != nil {
 		return false
 	}
-	return wait(ctx, m.Publish(topic, 1, retained, p))
+	return publishBytes(ctx, m, topic, retained, p)
 }
 func mqttURL(b Binding) string {
 	u := endpoint(b.Broker)
@@ -474,7 +514,7 @@ func (c *Connector) handleCommand(ctx context.Context, b Binding, item incoming)
 func clientOptions(b Binding) *mqtt.ClientOptions {
 	// Paho checks the Remaining Length before allocating its payload buffer. The
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
-	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(publishTimeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
+	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(4 * time.Second).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
 }
 
 func (c *Connector) session(parent context.Context, b Binding) {
@@ -513,7 +553,13 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 		// Publish hands the small QoS-1 reply to Paho's writer with a bounded
 		// write timeout. Waiting for PUBACK in this ordered callback would block
 		// the reader that must receive it. The original command was not executed.
-		token := m.Publish(t.path("result/"+r.id), 1, false, raw)
+		token := admit(ctx, func() mqtt.Token {
+			return m.Publish(t.path("result/"+r.id), 1, false, raw)
+		}).token
+		if token == nil {
+			cancel()
+			return
+		}
 		select {
 		case <-token.Done():
 			if token.Error() != nil {
@@ -550,7 +596,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	if !wait(ctx, m.Subscribe(t.path("command/+"), 1, handler)) {
 		return
 	}
-	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t}
+	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1)}
 	stream := snapshotStream{pending: make(chan snapshotJob, 1)}
 	workers.Go(func() {
 		for {
@@ -558,7 +604,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 			case <-ctx.Done():
 				return
 			case job := <-stream.pending:
-				pub.snapshot(job.ctx, job.entities, "full_snapshot", job.id)
+				pub.snapshot(job.ctx, job.snapshot, "full_snapshot", job.id)
 				job.cancel()
 				if !m.IsConnectionOpen() {
 					cancel()
@@ -588,17 +634,17 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 						return
 					}
 					item.ack()
-					if len(r.fullSnapshot) > 0 {
+					if r.fullSnapshotReady {
 						stream.replace(ctx, item.sequence, id, r.fullSnapshot)
 					}
 					if r.catalog != nil {
-						if _, _, ok := pub.retainCatalog(ctx, r.catalogSnapshot, r.revision, "command", id, true, r.catalog); !ok {
+						if _, ok := pub.retainCatalog(ctx, r.catalogSnapshot, "command", id, true, r.catalog); !ok {
 							cancel()
 							return
 						}
 					}
 					for _, e := range r.states {
-						publish(ctx, m, t.path("state/"+e.ID), false, state(b, e, "command", id))
+						pub.sendState(ctx, e, "command", id).wait(ctx)
 					}
 				}
 			}
@@ -631,8 +677,8 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	}
 	// Remove any catalog retained by an earlier connection before advertising
 	// the bridge online when the engine has not yet supplied a complete snapshot.
-	if initial, rev := c.pool.View(); !initial.Ready {
-		if _, _, ok := pub.retainCatalog(ctx, initial, rev, "startup_snapshot", "", false, nil); !ok {
+	if initial := captureView(c.pool); !initial.Ready {
+		if _, ok := pub.retainCatalog(ctx, initial, "startup_snapshot", "", false, nil); !ok {
 			return
 		}
 	}

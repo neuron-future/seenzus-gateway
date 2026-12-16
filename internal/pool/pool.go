@@ -70,6 +70,7 @@ type dataset struct {
 	version  string
 }
 type Snapshot struct {
+	Generation    uint64 `json:"-"` // Changes on invalidation, not ordinary state updates.
 	Ready         bool
 	Devices       []Device
 	EngineVersion string
@@ -527,7 +528,7 @@ func (p *Pool) RestartBarrier() func(context.Context) error {
 func (p *Pool) View() (Snapshot, <-chan struct{}) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	v := Snapshot{Ready: p.ready, EngineVersion: p.data.version, Devices: []Device{}}
+	v := Snapshot{Generation: p.generation, Ready: p.ready, EngineVersion: p.data.version, Devices: []Device{}}
 	if p.ready {
 		for _, d := range p.data.devices {
 			v.Devices = append(v.Devices, d)

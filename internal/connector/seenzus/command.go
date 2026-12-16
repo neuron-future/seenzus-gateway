@@ -84,11 +84,11 @@ func digest(v any) string {
 
 type response struct {
 	outcome
-	states          []pool.Entity
-	fullSnapshot    []pool.Entity
-	catalog         object
-	catalogSnapshot pool.Snapshot
-	revision        <-chan struct{}
+	states            []pool.Entity
+	fullSnapshotReady bool
+	fullSnapshot      stateSnapshot
+	catalog           object
+	catalogSnapshot   poolView
 }
 
 func denied(status int, reason string) response {
@@ -111,7 +111,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return response{outcome: outcome{Status: 202}}
 	}
 	path := strings.TrimSuffix(req.Path, "/")
-	s, revision := c.pool.View()
+	s := captureView(c.pool)
 	if req.Method == "POST" && path == "/api/template" {
 		return denied(403, "Template rendering disabled by bridge security policy")
 	}
@@ -176,8 +176,8 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 	case "/api/services":
 		data = pool.Services()
 	case "/api/seenzus/device-catalog", "/api/seenzus/devices":
-		cat := catalog(b, s, "command", req.MsgID)
-		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, catalogSnapshot: s, revision: revision}
+		cat := catalog(b, s.Snapshot, "command", req.MsgID)
+		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, catalogSnapshot: s}
 	case "/api/states":
 		rows := []object{}
 		for _, d := range s.Devices {
@@ -186,7 +186,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 				touched = append(touched, e)
 			}
 		}
-		return response{outcome: outcome{Status: 200, Data: rows}, fullSnapshot: touched}
+		return response{outcome: outcome{Status: 200, Data: rows}, fullSnapshotReady: true, fullSnapshot: s.states(touched)}
 	default:
 		if !strings.HasPrefix(path, "/api/states/") {
 			return denied(404, "Endpoint unavailable")

@@ -27,6 +27,10 @@ type localAttempt struct {
 // State events can arrive before the POST response. Only attribute the exact
 // observed update to this operation. A failed write cannot mask a manual change.
 func (s *localServer) commandState(entity, state, updated string) bool {
+	return s.commandStateContext(s.ctx, entity, state, updated)
+}
+
+func (s *localServer) commandStateContext(ctx context.Context, entity, state, updated string) bool {
 	if updated == "" {
 		return false
 	}
@@ -39,6 +43,9 @@ func (s *localServer) commandState(entity, state, updated string) bool {
 		s.mu.Unlock()
 		select {
 		case <-a.done:
+		case <-ctx.Done():
+			s.mu.Lock()
+			return false
 		case <-s.ctx.Done():
 			s.mu.Lock()
 			return false

@@ -19,18 +19,19 @@ import (
 // A controlled pool keeps four ordinary GETs pending until the test releases
 // them. The broker and both MQTT peers use the normal transport implementation.
 type pausedPool struct {
-	mu      sync.Mutex
-	ready   bool
-	changed chan struct{}
-	entered chan struct{}
-	release chan struct{}
-	entity  pool.Entity
+	generation uint64
+	mu         sync.Mutex
+	ready      bool
+	changed    chan struct{}
+	entered    chan struct{}
+	release    chan struct{}
+	entity     pool.Entity
 }
 
 func (p *pausedPool) View() (pool.Snapshot, <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := pool.Snapshot{Ready: p.ready, EngineVersion: "fixture"}
+	s := pool.Snapshot{Generation: p.generation, Ready: p.ready, EngineVersion: "fixture"}
 	if p.ready {
 		s.Devices = []pool.Device{{ID: "fixture", Name: "room", Entities: []pool.Entity{p.entity}}}
 	}
@@ -39,6 +40,9 @@ func (p *pausedPool) View() (pool.Snapshot, <-chan struct{}) {
 func (p *pausedPool) setReady(v bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.ready && !v {
+		p.generation++
+	}
 	p.ready = v
 	close(p.changed)
 	p.changed = make(chan struct{})

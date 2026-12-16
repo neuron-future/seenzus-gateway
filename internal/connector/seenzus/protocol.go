@@ -184,7 +184,10 @@ func optional(s string) any {
 	return s
 }
 func state(b Binding, e pool.Entity, source, msg string) object {
-	p := object{"bridgeId": b.BridgeID, "eventId": uuid(), "entityId": e.ID, "state": e.State, "attributes": e.Attributes, "available": e.Available, "ts": now(), "source": source}
+	return stateAt(b, e, source, msg, now())
+}
+func stateAt(b Binding, e pool.Entity, source, msg, ts string) object {
+	p := object{"bridgeId": b.BridgeID, "eventId": uuid(), "entityId": e.ID, "state": e.State, "attributes": e.Attributes, "available": e.Available, "ts": ts, "source": source}
 	if msg != "" {
 		p["correlationMsgId"] = msg
 	}
