@@ -454,3 +454,126 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 		})
 	}
 }
+
+// Observe Paho's synchronous rejection separately from an admitted token's
+// later socket write error. Only the former is safe to retry on this session.
+type startupAdmissionProbe struct {
+	mqtt.Client
+	rejected chan string
+}
+
+func (m *startupAdmissionProbe) Publish(topic string, qos byte, retained bool, v any) mqtt.Token {
+	tok := m.Client.Publish(topic, qos, retained, v)
+	if err := tok.Error(); err != nil {
+		class, _ := mqttError(err)
+		m.rejected <- class
+	}
+	return tok
+}
+
+func TestMQTTStartupPahoAdmissionRecovery(t *testing.T) {
+	for _, mode := range []string{"idle", "revision", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, f, broker, b := fencedPipe(t, nil)
+				m := &startupAdmissionProbe{Client: client, rejected: make(chan string, 1)}
+				p := &syncFixturePool{view: fixtureSnapshot(3), changed: make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCtx: ctx, sessionCancel: cancel, fenceTransport: f.Fence}
+				done := make(chan struct{})
+				go func() { defer close(done); pub.syncPool(ctx) }()
+				defer func() { cancel(); <-done; pub.closeClient(0) }()
+				cat := readPipePublish(t, broker)
+				check := func(suffix string, qos byte) *packets.PublishPacket {
+					t.Helper()
+					msg := readPipePublish(t, broker)
+					if msg.TopicName != pub.topics.path(suffix) || msg.Qos != qos {
+						t.Fatal("unexpected publication order or QoS")
+					}
+					return msg
+				}
+				if cat.TopicName != pub.topics.path("catalog") {
+					t.Fatal("missing catalog")
+				}
+				ackPipe(t, broker, cat)
+				synctest.Wait()
+				// Hold the next state before handoff, then complete just the prefix.
+				pub.stateGate <- struct{}{}
+				check("state/sensor.test000", 0)
+				synctest.Wait()
+				// Occupy the real writer and forwarder. Extend only the test pipe's
+				// current write deadline so that Paho's obound timer wins first.
+				fillPipe(client.Client)
+				synctest.Wait()
+				if err := f.conn.SetWriteDeadline(time.Now().Add(8 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				<-pub.stateGate
+				synctest.Wait()
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				select {
+				case class := <-m.rejected:
+					if class != "admission_timeout" {
+						t.Fatal("unexpected rejection class", class)
+					}
+				default:
+					t.Fatal("Paho did not reject admission")
+				}
+				for _, topic := range []string{"fixture/first", "fixture/second"} {
+					if msg := readPipePublish(t, broker); msg.TopicName != topic {
+						t.Fatal("unexpected packet while releasing backpressure")
+					}
+				}
+				synctest.Wait()
+				if ctx.Err() != nil || !client.IsConnectionOpen() || f.conn.fenced.Load() {
+					t.Fatal("admission rejection broke the connection")
+				}
+				start := time.Now()
+				var qos byte
+				switch mode {
+				case "idle":
+					time.Sleep(999 * time.Millisecond)
+					synctest.Wait()
+					if client.started.Load() != 3 {
+						t.Fatal("retried before one second")
+					}
+					time.Sleep(time.Millisecond)
+				case "revision":
+					next := fixtureSnapshot(3)
+					next.Devices[0].Entities[1].State = "22"
+					p.replace(next)
+					qos = 1
+				case "cancel":
+					cancel()
+					<-done
+					if time.Now() != start || client.started.Load() != 3 || f.conn.fenced.Load() {
+						t.Fatal("cancellation failed to interrupt clean retry")
+					}
+					return
+				}
+				for _, suffix := range []string{"state/sensor.test001", "state/sensor.test002"} {
+					msg := check(suffix, qos)
+					if qos == 1 {
+						if suffix == "state/sensor.test001" && !bytes.Contains(msg.Payload, []byte(`"state":"22"`)) {
+							t.Fatal("sent obsolete value")
+						}
+						ackPipe(t, broker, msg)
+					}
+				}
+				synctest.Wait()
+				elapsed := time.Since(start)
+				if (mode == "idle" && elapsed != time.Second) || (mode == "revision" && elapsed != 0) {
+					t.Fatal("incorrect recovery delay", elapsed)
+				}
+				// Re-observing the recovered view must not resend the prefix or tail.
+				live, _ := p.View()
+				p.replace(live)
+				synctest.Wait()
+				if ctx.Err() != nil || client.started.Load() != 5 || client.disconnects.Load() != 0 || f.conn.fenced.Load() {
+					t.Fatal("incomplete, duplicated, or disconnected recovery")
+				}
+			})
+		})
+	}
+}

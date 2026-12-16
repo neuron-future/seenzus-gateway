@@ -433,11 +433,11 @@ func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source
 			if !j.wait(ctx) {
 				return
 			}
-		case stopped:
-			if op != "startup" || j == nil || time.Now().Before(j.deadline) || ctx.Err() != nil || p.abandoned.Load() || !p.client.IsConnectionOpen() {
+		case retryStartup:
+			if ctx.Err() != nil || p.abandoned.Load() || !p.client.IsConnectionOpen() {
 				return
 			}
-			// A congested queue may recover without another pool event.
+			// This state never reached Paho's outbound queue.
 			// Retry the unsent tail at QoS 0 after a pause. If the view
 			// changes first, let syncPool reconcile against the partial baseline.
 			timer := time.NewTimer(time.Second)
@@ -544,6 +544,7 @@ const (
 	obsolete
 	skipped
 	invalidated
+	retryStartup
 	stopped
 )
 
@@ -829,6 +830,9 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 		if !time.Now().Before(j.deadline) {
 			q.remove(j)
 			q.mu.Unlock()
+			if j.op == "startup" {
+				return retryStartup
+			}
 			if j.qos != 0 {
 				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
 			}
@@ -1046,6 +1050,12 @@ func (p *sessionPublisher) admissionResult(j *mqttJob, token mqtt.Token) sendDec
 		}
 		if j.qos != 0 || !p.client.IsConnectionOpen() {
 			p.stopJob(j, "publish:"+j.op+":admit_error", "admit", err, false)
+		} else if j.op == "startup" && (j.hardReason == "" || j.hardReason == "publish_deadline") {
+			// Paho's obound timeout explicitly rejects the packet before
+			// enqueueing. Never retry an admitted write with unknown outcome.
+			if class, _ := mqttError(err); class == "admission_timeout" {
+				return retryStartup
+			}
 		}
 		return stopped
 	}
