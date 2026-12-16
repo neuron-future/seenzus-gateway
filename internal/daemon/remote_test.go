@@ -13,6 +13,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 )
 
 // Exercise the same worker -> connector lifetime chain as startWorkers
@@ -126,6 +127,7 @@ func TestRemoteStopWorkers(t *testing.T) {
 
 func TestRemoteGatewayDaemon(t *testing.T) {
 	s := &Server{root: t.TempDir()}
+	availabilitytest.Enable(t, s.root)
 	s.sessions = authsession.New(s.root, 1, s.coreCall, &s.gate)
 	g := remoteGateway{s, s.sessions}
 	defer g.manager.Close()

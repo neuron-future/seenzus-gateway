@@ -17,6 +17,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -31,6 +32,7 @@ func gatewayRemoteXiaomi(t *testing.T, mode string) {
 	const state = "synthetic-return-state"
 	const path = "/api/webhook/fixture"
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	var callbacks, refresh atomic.Int32
 	received, resume := make(chan struct{}, 1), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })

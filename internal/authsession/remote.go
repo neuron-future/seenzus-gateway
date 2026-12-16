@@ -13,6 +13,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
 )
@@ -198,6 +199,9 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 		}
 		s.mu.Lock()
 		defer m.release(s)
+		if err := availability.Check(m.root, domain); err != nil {
+			return m.refuseRemote(s, err), nil
+		}
 		return m.scheduleRemote(s, Input{Action: "start"}), nil
 	}
 	if s == nil || len(body) != 5 || (action != "submit" && action != "callback") {
@@ -240,6 +244,20 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 	}
 	s.view.Revision++
 	return m.scheduleRemote(s, in), nil
+}
+
+// The peer accepts a closed set of failure codes. Use the closest one and let
+// the detail name the actual reason.
+func (m *Manager) refuseRemote(s *session, reason error) object {
+	s.fail("unsupported_step")
+	s.view.Revision++
+	s.view.State = "failed"
+	step := remoteFailure("unsupported_step")
+	step["detail"] = reason.Error()
+	v := m.remotePublish(s, step)
+	m.cleanup(s)
+	m.publish(s)
+	return v
 }
 
 func (m *Manager) scheduleRemote(s *session, in Input) object {

@@ -21,6 +21,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/backup"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -227,6 +228,12 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 		}
 	}
+	if cmd.Group == "integration" && cmd.Action == "connect" {
+		// A preview must not promise a connection this release withholds.
+		if err := availability.Check(s.root, control.Str(args, "domain")); err != nil {
+			return nil, err
+		}
+	}
 	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && cmd.Action == "install") && cmd.Group != "backup" && cmd.Group != "update" {
 		return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action}, nil
 	}
@@ -359,7 +366,6 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		}
 		mgr := backup.New(s.root, s.templates, stop, start)
 		mgr.PrepareRestore = func(staging string) error {
-			// Never import a backup's update source, unattended policy or engine image.
 			current, err := config.Load(s.root)
 			if err != nil {
 				return err
@@ -370,7 +376,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 			if err = config.Update(staging, func(c *config.Settings) {
 				c.Listen = s.listen
-				c.Update, c.EngineImage = current.Update, current.EngineImage
+				keepOperatorChoices(c, current)
 				desiredRuntime(c, target)
 			}); err != nil {
 				return err
@@ -535,11 +541,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.audit.record("cli", cmd.Group, cmd.Action, e)
 	}
 	res, n := control.Result(data, e)
+	if note := s.searchNote(group, action, args, e); note != "" {
+		res.Warnings = []string{note}
+	}
 	status := map[int]int{0: 200, 1: 500, 2: 400, 3: 409, 4: 503}[n]
 	respond(w, res, n, status)
 	if group == "" && action == "down" && e == nil && !control.Bool(args, "dry_run") {
 		s.quit()
 	}
+}
+
+// keepOperatorChoices never imports a backup's update source, unattended
+// policy, engine image or choice of deferred integrations.
+func keepOperatorChoices(restored *config.Settings, current config.Settings) {
+	restored.Update, restored.EngineImage = current.Update, current.EngineImage
+	restored.OfferDeferred = current.OfferDeferred
+}
+
+// searchNote explains a result list that leaves out a withheld integration.
+func (s *Server) searchNote(group, action string, args map[string]any, err error) string {
+	if err != nil || group != "integration" || action != "search" {
+		return ""
+	}
+	if note := availability.Search(s.root, control.Str(args, "query")); note != nil {
+		return note.Error()
+	}
+	return ""
 }
 
 func (s *Server) configurePublicURL() error {

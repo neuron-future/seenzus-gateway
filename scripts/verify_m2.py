@@ -161,11 +161,19 @@ class Run(fixture.Run):
         check(out.get("isError", False) == error, "unexpected tool result for " + name + ": " + safe_code)
         return out["structuredContent"]
 
+    def offer_deferred(self):
+        # The adapter stays in the product behind a local operator setting.
+        path = self.home / "config.json"
+        settings = json.loads(path.read_text("utf-8"))
+        settings["offer_deferred_integrations"] = True
+        path.write_text(json.dumps(settings), encoding="utf-8")
+
     def prepare_oauth_fixture(self):
         # Initialize the empty seenzus-gateway home before populating its private engine mount.
         self.env["LC_ALL"] = "zh_CN.UTF-8"
         self.env["SEENZUS_GATEWAY_XIAOMI_CALLBACK_BIND"] = "loopback"
         self.cli("target", "list")
+        self.offer_deferred()
         source = fixture.ROOT / "scripts" / "fixtures" / "m2-oauth"
         engine = self.home / "engine"
         shutil.copytree(source, engine / "custom_components" / "xiaomi_home")

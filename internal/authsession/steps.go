@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -97,6 +98,12 @@ func (m *Manager) advance(ctx context.Context, s *session, in Input) error {
 			return m.install(ctx, s, false)
 		} else {
 			value, e := m.call(ctx, "integration", "search", object{"query": s.req.Domain, "limit": 1})
+			var fault *config.Fault
+			if errors.As(e, &fault) && fault.Code == availability.Code {
+				// Create already refused the withheld domains. This is another
+				// component of that vendor which the operator installed.
+				value, e = []object{}, nil
+			}
 			var items []object
 			if e != nil || !decode(value, &items) {
 				s.fail("engine_unavailable")

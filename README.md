@@ -4,9 +4,9 @@
 
 Private Development Repo — Not Yet Open-Sourced
 
-seenzus-gateway is a local device gateway for AI agents. It gives clients such as Codex, Claude Code, Cursor and seenzus a shared view of device identities and state. The client supplies the model and the gateway connects to devices.
+seenzus-gateway is a local device gateway for AI agents. It connects devices from different brands and gives clients such as Codex, Claude Code, Cursor and seenzus a shared view of device identities and state. The client supplies the model and the gateway connects to devices.
 
-seenzus-gateway 把不同协议的设备接入同一台本地网关。Go 守护进程维护设备池、七天历史记录与备份。通过 MCP 让 Agent 接入设备，或运行 `seenzus-gateway ui --open` 在浏览器查看本机网关、授权账号及配对 seenzus。[架构规格](docs/ARCHITECTURE.md)
+seenzus-gateway 把不同品牌、不同协议的设备接入同一台本地网关。Go 守护进程维护设备池、七天历史记录与备份。通过 MCP 让 Agent 接入设备，或运行 `seenzus-gateway ui --open` 在浏览器查看本机网关、授权账号及配对 seenzus。[架构规格](docs/ARCHITECTURE.md)
 
 ## Install / 从发布包安装
 
@@ -59,7 +59,7 @@ docker compose -f deploy/compose.full.yml exec seenzus-gateway seenzus-gateway s
 docker compose -f deploy/compose.full.yml down
 ```
 
-控制面用宿主网络，只监听回环 9792，关闭免登录。远程操作可用 `ssh -L 9792:127.0.0.1:9792 user@nas`，栈运行期间在 NAS 的项目目录执行 `docker compose -f deploy/compose.full.yml exec seenzus-gateway seenzus-gateway ui`，在本人浏览器中打开短时链接。不要分享链接或公网转发。容器没有 Docker socket，伴随服务使用下文 profiles，停机后备份整个数据目录。小米回调在原授权页粘贴。
+控制面用宿主网络，只监听回环 9792，关闭免登录。远程操作可用 `ssh -L 9792:127.0.0.1:9792 user@nas`，栈运行期间在 NAS 的项目目录执行 `docker compose -f deploy/compose.full.yml exec seenzus-gateway seenzus-gateway ui`，在本人浏览器中打开短时链接。不要分享链接或公网转发。容器没有 Docker socket，伴随服务使用下文 profiles，停机后备份整个数据目录。需要回调的登录在原授权页粘贴网址。
 
 ## Gateway updates / 网关更新
 
@@ -136,9 +136,7 @@ python -B scripts/verify_m1.py --binary ./seenzus-gateway
 
 The host verifier needs Python with `websockets.sync.client` (tested with 17.0.1). Supply paths to independently obtained plugin directories. The test mounts them read-only, stops before third-party login or cloud pairing, and removes both disposable containers and their data. Evidence is written under the ignored `output/m0-m1/` directory.
 
-```sh
-python -B engine/verify_m0.py --xiaomi-home /path/to/xiaomi_home --seenzus-bridge /path/to/seenzus_bridge
-```
+Run `python -B engine/verify_m0.py --help` for the two path options.
 
 Run `python -B engine/verify_release.py` to compare the local amd64 image against the v3 reference and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.1-arm64 -f engine/Dockerfile .`.
 

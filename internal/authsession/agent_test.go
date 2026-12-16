@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
@@ -152,6 +153,7 @@ func TestAgentFieldsOwnerRevisionAndBrowserBoundary(t *testing.T) {
 
 func TestFoldXiaomiLicenseAndRealHomesShape(t *testing.T) {
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	license := "Synthetic licensing terms."
 	hash := sha256.Sum256([]byte(license))
 	commit := strings.Repeat("a", 40)

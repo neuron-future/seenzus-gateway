@@ -15,6 +15,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -176,6 +177,11 @@ func (m *Manager) Create(ctx context.Context, owner, baseURL string, r Request) 
 			return Public{}, invalid()
 		}
 		r.Language = lang
+	}
+	if r.Kind == "integration" {
+		if err := availability.Check(m.root, r.Domain); err != nil {
+			return Public{}, err
+		}
 	}
 	if r.CloudServer != "" && (r.Domain != "xiaomi_home" || !regionOK(r.CloudServer)) {
 		return Public{}, invalid()

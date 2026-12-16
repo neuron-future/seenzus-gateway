@@ -38,6 +38,9 @@ type Settings struct {
 	BrokerPort  int            `json:"broker_port"`
 	Connectors  []string       `json:"connectors"`
 	Desired     bool           `json:"desired_running"`
+	// Only a local edit of config.json sets this. No API, agent, remote
+	// command or restored backup can.
+	OfferDeferred bool `json:"offer_deferred_integrations,omitempty"`
 	// A restored gateway can have companions running with the engine stopped.
 	ResumeServices []string `json:"resume_services,omitempty"`
 }

@@ -2117,7 +2117,7 @@ try {
       await page.getByRole("button", { name: "复制口令" }).first().click();
       assert.equal(
         await page.evaluate(() => navigator.clipboard.readText()),
-        "帮我接入米家设备",
+        "帮我接入家里的智能设备",
       );
       await click("复制配置命令");
       assert.equal(

@@ -85,7 +85,7 @@ export function AgentGuide({
   access: () => void;
 }) {
   const phrases = [
-    tr("帮我接入米家设备", "Connect my Xiaomi Home devices"),
+    tr("帮我接入家里的智能设备", "Connect my smart home devices"),
     tr("帮我开启本地 Mosquitto 并接入 MQTT", "Start Mosquitto locally and connect MQTT"),
     tr("列出当前可接入的第三方集成", "List available third-party integrations"),
   ];

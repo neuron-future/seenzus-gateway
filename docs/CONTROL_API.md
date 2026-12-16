@@ -130,11 +130,15 @@ Use `reject` to discard the proposal. The approval ID identifies that specific c
 
 Relay pairing uses Device Flow. Open the QR link on a phone or in a browser. seenzus-gateway polls the same service, validates the single-use authorization and prepares a private candidate. Sync starts only after the server confirms the commit. During an outage, `pending_commit` remains true until confirmation, rejection or expiry. Direct relay commits survive restarts. A claimed browser authorization (`--out-of-band`) requires its original session to stay active. If authorization expires or the result is lost, generate a fresh invitation. Only select `--callback-scope local` or `--callback-scope lan` when explicitly using the legacy callback flow.
 
-### Xiaomi authorization
+### Deferred integrations
 
-The Xiaomi login card lets the user select a region and review the pinned installation license on first install. Once accepted, seenzus-gateway supplies the validated language, redirect and network defaults. After login, the initiating Agent receives household choices with their device counts. The browser can close as soon as the handoff appears.
+A release can hold back integrations. Search leaves them out. A query that names one returns the error code `integration_unavailable`, or `warnings` (MCP `note`) next to the remaining matches. Connecting or installing one returns the same code with HTTP 400 and CLI exit code 2. Existing entries still list, control, reauthorize and remove as before. To offer them on one gateway, its operator stops it, sets `"offer_deferred_integrations": true` in `config.json` and starts it again. No API, browser, MCP or remote call can change this setting, and restoring a backup keeps the current value. See `internal/availability` for the list.
 
-The callback receiver is temporary. It checks the exact hostname, port, path, state and single-use request before forwarding to the local engine. Use `SEENZUS_GATEWAY_XIAOMI_CALLBACK_BIND=loopback` for an existing loopback mapping or an isolated local test. That setting binds 127.0.0.1:8123 and does not advertise a name. In automatic mode, a verified local name and a free listener are needed. A proxy's synthetic 198.18.0.0/15 address alone cannot establish ownership. When automatic delivery is unavailable, paste the new page's address into the original gateway page. Keep that address out of chat and logs.
+### Login with a callback
+
+The login card lets the user select a region and review the pinned installation license on first install. Once accepted, seenzus-gateway supplies the validated language, redirect and network defaults. After login, the initiating Agent receives household choices with their device counts. The browser can close as soon as the handoff appears.
+
+The callback receiver is temporary. It checks the exact hostname, port, path, state and single-use request before forwarding to the local engine. The callback bind variable defined in `internal/adapter` accepts `loopback` for an existing loopback mapping or an isolated local test. That setting binds 127.0.0.1:8123 and does not advertise a name. In automatic mode, a verified local name and a free listener are needed. A proxy's synthetic 198.18.0.0/15 address alone cannot establish ownership. When automatic delivery is unavailable, paste the new page's address into the original gateway page. Keep that address out of chat and logs.
 
 On a standard Windows installation, automatic delivery requires the callback name to resolve to this machine through a verified local assignment. A locally assigned hostname can use Bonjour on Windows or macOS, or Avahi on Linux. On a Windows PC without an existing assignment, use the paste field on the original login page.
 

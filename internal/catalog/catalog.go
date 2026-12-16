@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/service"
 )
@@ -79,12 +80,18 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 	case "search":
 		result := []Integration{}
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
+		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
-				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) {
+				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) && !hidden[entry.Domain] {
 					entry.CompanionServices = service.ForIntegration(entry.Domain)
 					result = append(result, entry)
 				}
+			}
+		}
+		if len(result) == 0 {
+			if err := availability.Search(c.root, query); err != nil {
+				return nil, err
 			}
 		}
 		sort.Slice(result, func(i, j int) bool {
@@ -211,6 +218,9 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	domain := arg(args, "domain", "id")
 	if !domainPattern.MatchString(domain) || domain == "seenzus_bridge" {
 		return nil, invalid("choose an installable integration domain")
+	}
+	if err := availability.Check(c.root, domain); err != nil {
+		return nil, err
 	}
 	if _, ok := builtins()[domain]; ok {
 		return nil, invalid("this integration is already built into the engine")

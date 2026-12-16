@@ -12,7 +12,13 @@ Go 守护进程通过本地 REST 和 WebSocket 访问 `seenzus-gateway-engine`�
 
 配置流驱动器将表单、局域网发现、外部授权转换成幂等会话。创建条目后等待 `loaded`，断线、`setup_error`、重新授权等状态进入 `doctor`、Web 与 MCP。远程请求用 MCP OAuth 或可吊销的 Bearer 授权。第三方账号绑定是另一段会话：URL elicitation 提供一次性 `/auth/<session_id>` 链接，旧客户端显示链接或二维码。浏览器完成授权；凭据仅保存在网关受限目录，工具结果只回报状态。
 
-小米官方插件的回调适配放在控制面。Linux 网关先检查 mDNS 名称和端口冲突，再限时启用回调别名及指定 webhook 转发；受限网络使用专属授权引导。未来可增加独立 WebView 助手。商业接入优先选开放协议或已取得商业授权的接口。
+第三方登录的回调适配放在控制面。Linux 网关先检查 mDNS 名称和端口冲突，再限时启用回调别名及指定 webhook 转发；受限网络使用专属授权引导。未来可增加独立 WebView 助手。商业接入优先选开放协议或已取得商业授权的接口。
+
+### 暂缓提供的集成
+
+许可条件尚未确认的集成首发不提供，名单见 `internal/availability`。目录、搜索、CLI、Web、MCP 和远程接入都不列出它们，新的接入和安装返回 `integration_unavailable`。适配代码保留。已有的接入照常查看、控制、重新授权和移除，网页不显示对应品牌图标。
+
+网关操作者可在本机停机后把数据目录 `config.json` 的 `offer_deferred_integrations` 设为 `true`，再启动网关。默认不写入，等同关闭。CLI、Web、MCP 和远程接口都不能修改，恢复备份时沿用当前值。
 
 ## 3. 伴随服务
 
@@ -51,7 +57,7 @@ Linux 使用 systemd 与原生容器引擎。NAS 使用 Compose profiles，硬�
 
 ## 7. 主机安装与 NAS
 
-机器级部署先用独立的 `seenzus-gateway-init` 容器初始化管理员。该容器只有自己的回环，服务账户通过受保护的引擎数据卷接收一次性凭据。守护进程将凭据持久化到私有存储后删除交接文件。常驻引擎在每次启动前检查管理员及用户步骤的持久状态，缺失时拒绝启动。原生系统服务此后才使用宿主回环。NAS 不映射引擎端口，HTTP、WebSocket 和小米回调统一经独立卷内的 Unix 套接字，连接失败时不会退回宿主 TCP。
+机器级部署先用独立的 `seenzus-gateway-init` 容器初始化管理员。该容器只有自己的回环，服务账户通过受保护的引擎数据卷接收一次性凭据。守护进程将凭据持久化到私有存储后删除交接文件。常驻引擎在每次启动前检查管理员及用户步骤的持久状态，缺失时拒绝启动。原生系统服务此后才使用宿主回环。NAS 不映射引擎端口，HTTP、WebSocket 和登录回调统一经独立卷内的 Unix 套接字，连接失败时不会退回宿主 TCP。
 
 `seenzus-gateway install --dry-run` 展示本机变更，确认后换用 `--yes`。Windows Desktop 用登录任务，系统 Docker 可显式选服务。Windows 仅为固定回环映射请求 UAC，可用 `--no-hosts` 跳过。新装引擎使用 18123，给授权监听预留 8123。Linux 用 systemd 用户或系统单元，macOS 用当前用户 LaunchAgent。安装凭据记录目标和文件摘要。`seenzus-gateway uninstall --yes` 注销自启并保留数据，另选 `--purge-data` 时核对数据归属。
 

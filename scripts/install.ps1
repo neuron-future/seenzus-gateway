@@ -155,7 +155,7 @@ try {
         if ($LASTEXITCODE) { throw '引擎镜像校验失败。' }
     }
     if (!$NoHosts) {
-        Write-Host '将检查小米登录所需的本机回环映射。需要修改 hosts 时，Windows 可能会请求一次管理员确认。'
+        Write-Host '将检查部分授权登录所需的本机回环映射。需要修改 hosts 时，Windows 可能会请求一次管理员确认。'
     }
     $oldRef = $env:SEENZUS_GATEWAY_SERVICE_ENGINE
     try {
