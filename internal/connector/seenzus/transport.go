@@ -3,14 +3,21 @@ package seenzus
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/url"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
 	"golang.org/x/net/proxy"
 )
 
@@ -18,6 +25,7 @@ import (
 // synchronously when a Publish is abandoned during queue admission.
 type fencedConn struct {
 	net.Conn
+	owner     *transportFence
 	fenced    atomic.Bool
 	closeOnce sync.Once
 }
@@ -26,7 +34,26 @@ func (c *fencedConn) Write(data []byte) (int, error) {
 	if c.fenced.Load() {
 		return 0, net.ErrClosed
 	}
-	return c.Conn.Write(data)
+	n, err := c.Conn.Write(data)
+	if c.owner != nil {
+		if err != nil {
+			c.owner.attempt.observe("write", err)
+		}
+		// Paho writes a complete MQTT packet per Write. Offline presence is
+		// the only application frame left once the regular senders have joined.
+		if err == nil && n > 0 && n == len(data) && data[0] == 0x33 && c.owner.offline.Load() {
+			c.owner.offlineWritten.Store(true)
+		}
+	}
+	return n, err
+}
+
+func (c *fencedConn) Read(data []byte) (int, error) {
+	n, err := c.Conn.Read(data)
+	if err != nil && c.owner != nil {
+		c.owner.attempt.observe("read", err)
+	}
+	return n, err
 }
 
 func (c *fencedConn) fence() {
@@ -47,12 +74,15 @@ func (c *fencedConn) fence() {
 }
 
 type transportFence struct {
-	mu     sync.Mutex
-	conn   *fencedConn
-	fenced bool
+	attempt                 *mqttAttempt
+	offline, offlineWritten atomic.Bool
+	mu                      sync.Mutex
+	conn                    *fencedConn
+	fenced                  bool
 }
 
 func (f *transportFence) Fence() {
+	f.attempt.closingNow()
 	f.mu.Lock()
 	f.fenced = true
 	c := f.conn
@@ -79,9 +109,10 @@ func attachTransportFence(opts *mqtt.ClientOptions) *transportFence {
 		}
 		conn, err := open(uri, options)
 		if err != nil {
+			f.attempt.observe("dial", err)
 			return nil, err
 		}
-		c := &fencedConn{Conn: conn}
+		c := &fencedConn{Conn: conn, owner: f}
 		f.mu.Lock()
 		if f.fenced {
 			f.mu.Unlock()
@@ -149,4 +180,258 @@ func openMQTTConn(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
 		return nil, err
 	}
 	return secure, nil
+}
+
+// Only closed sets of local operation names and error classes reach status.
+// Never retain an error, URL, packet, callback or client in the history.
+type mqttHistory struct {
+	mu                   sync.Mutex
+	records              [32]*mqttAttempt
+	sequence, reconnects uint64
+}
+
+var attemptNumber atomic.Uint64
+
+type mqttAttempt struct {
+	mu                 sync.Mutex
+	started, heartbeat time.Time
+	settled, closing   bool
+	row                mqttExit
+}
+
+type mqttExit struct {
+	Sequence     uint64 `json:"sequence"`
+	Attempt      uint64 `json:"attempt"`
+	At           string `json:"at_utc"`
+	Elapsed      int64  `json:"elapsed_ms"`
+	Online       bool   `json:"was_online"`
+	Kind         string `json:"exit_kind"`
+	Trigger      string `json:"trigger"`
+	Phase        string `json:"phase"`
+	Operation    string `json:"operation"`
+	Transport    string `json:"transport"`
+	IO           string `json:"io_op"`
+	Class        string `json:"error_class"`
+	TriggerClass string `json:"trigger_error_class"`
+	LostClass    string `json:"connection_lost_class"`
+	CloseCode    int    `json:"ws_close_code,omitempty"`
+	Queue        int64  `json:"queue_ms"`
+	Admit        int64  `json:"admit_ms"`
+	Token        int64  `json:"token_wait_ms"`
+	Bytes        int    `json:"frame_bytes"`
+	Age          int64  `json:"heartbeat_age_ms"`
+}
+
+func newAttempt(b Binding) *mqttAttempt {
+	transport := "tcp"
+	u, _ := url.Parse(b.Broker)
+	if u != nil {
+		switch u.Scheme {
+		case "ws", "wss":
+			transport = u.Scheme
+		case "mqtts", "ssl", "tls", "mqtt+ssl", "tcps":
+			transport = "tls"
+		}
+	}
+	return &mqttAttempt{started: time.Now(), row: mqttExit{Attempt: attemptNumber.Add(1), Transport: transport, IO: "none", Class: "none", TriggerClass: "none", LostClass: "none"}}
+}
+
+func boundedMS(d time.Duration) int64 { return min(max(d.Milliseconds(), 0), 1<<31-1) }
+
+func (a *mqttAttempt) online() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.row.Online = true
+	a.heartbeat = time.Now()
+}
+
+// Enforce the status boundary independently of the calling sites. A new
+// operation cannot accidentally introduce a topic or error as a label.
+func diagnosticSite(reason, phase, op string) (string, string, string) {
+	switch op {
+	case "session", "result", "refusal", "catalog", "catalog_clear", "presence_clear", "startup", "full", "diff", "readback", "online", "heartbeat", "offline", "auth_change", "lan_receipt":
+	default:
+		op = "unknown"
+	}
+	switch phase {
+	case "connect", "subscribe", "connection", "queue", "admit", "qos0_write", "qos1_unconfirmed", "sync", "exit":
+	default:
+		phase = "unknown"
+	}
+	switch reason {
+	case "connect_timeout", "connect_error", "subscribe_timeout", "subscribe_error", "conn_lost", "pool_sync_exit", "abandon:offline:deadline":
+		return reason, phase, op
+	}
+	if suffix, ok := strings.CutPrefix(reason, "publish:"+op+":"); ok {
+		switch suffix {
+		case "queue_full", "queue_timeout", "encode", "admit_error", "token_error", "unconfirmed":
+			return reason, phase, op
+		}
+	}
+	if rest, ok := strings.CutPrefix(reason, "abandon:"); ok {
+		cause, where, _ := strings.Cut(rest, ":")
+		switch cause {
+		case "pool_generation", "pool_unready", "pool_membership", "shutdown", "publish_deadline":
+			if where == "write_pending" || where == "admit" {
+				return reason, phase, op
+			}
+		}
+	}
+	return "unknown", phase, op
+}
+
+func (a *mqttAttempt) trigger(reason, phase, op string, err error, j *mqttJob) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.row.Trigger != "" || a.settled {
+		return
+	}
+	a.row.Trigger, a.row.Phase, a.row.Operation = diagnosticSite(reason, phase, op)
+	a.row.TriggerClass, _ = mqttError(err)
+	if j != nil {
+		now := time.Now()
+		start, accepted := j.handoff, j.admitted
+		if start.IsZero() {
+			start = now
+		}
+		if accepted.IsZero() {
+			accepted = now
+		}
+		a.row.Queue = boundedMS(start.Sub(j.queued))
+		a.row.Admit = boundedMS(accepted.Sub(start))
+		a.row.Token = boundedMS(now.Sub(accepted))
+		a.row.Bytes = min(max(j.size, 0), 268435460)
+	}
+}
+
+func (a *mqttAttempt) closingNow() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.closing = true
+	a.mu.Unlock()
+}
+
+func (a *mqttAttempt) observe(op string, err error) {
+	if a == nil || err == nil {
+		return
+	}
+	switch op {
+	case "read", "write", "dial", "conn_lost":
+	default:
+		return
+	}
+	class, code := mqttError(err)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing && (class == "closed" || class == "eof") {
+		return
+	}
+	if op == "conn_lost" && a.row.LostClass == "none" {
+		a.row.LostClass = class
+	}
+	if a.row.Class == "none" || (a.row.IO == "conn_lost" && op != "conn_lost") {
+		a.row.IO, a.row.Class, a.row.CloseCode = op, class, code
+	}
+}
+
+func mqttError(err error) (string, int) {
+	if err == nil {
+		return "none", 0
+	}
+	var ws *websocket.CloseError
+	var dns *net.DNSError
+	var tlsErr *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var host x509.HostnameError
+	var timeout net.Error
+	switch {
+	case errors.As(err, &ws):
+		switch ws.Code {
+		case 1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015:
+			return "ws_close", ws.Code
+		}
+		return "ws_close", 0
+	case errors.As(err, &dns):
+		return "dns", 0
+	case errors.As(err, &tlsErr) || errors.As(err, &unknownCA) || errors.As(err, &invalid) || errors.As(err, &host):
+		return "tls_verify", 0
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof", 0
+	case errors.Is(err, io.EOF):
+		return "eof", 0
+	case errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe):
+		return "closed", 0
+	case errors.Is(err, syscall.ECONNRESET) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10054)):
+		return "reset", 0
+	case errors.Is(err, syscall.EPIPE) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(109)):
+		return "broken_pipe", 0
+	case errors.Is(err, mqtt.ErrNotConnected):
+		return "not_connected", 0
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout", 0
+	}
+	for code := byte(1); code <= 5; code++ {
+		if errors.Is(err, packets.ConnErrors[code]) {
+			return "connack_refused", 0
+		}
+	}
+	switch err.Error() {
+	case "publish was broken by timeout":
+		return "admission_timeout", 0
+	case "pingresp not received, disconnecting":
+		return "keepalive", 0
+	}
+	return "unknown", 0
+}
+
+func (h *mqttHistory) finish(a *mqttAttempt, kind string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settled {
+		return
+	}
+	a.settled = true
+	switch kind {
+	case "retry", "retire", "shutdown":
+	default:
+		kind = "unknown"
+	}
+	if kind == "retry" {
+		h.reconnects++
+	}
+	if a.row.Trigger == "" {
+		a.row.Trigger, a.row.Operation, a.row.Phase = kind, "session", "exit"
+	}
+	now := time.Now()
+	a.row.Kind = kind
+	a.row.At = now.UTC().Format(time.RFC3339Nano)
+	a.row.Elapsed = boundedMS(now.Sub(a.started))
+	if !a.heartbeat.IsZero() {
+		a.row.Age = boundedMS(now.Sub(a.heartbeat))
+	}
+	h.records[h.sequence%32] = a
+	h.sequence++
+	a.row.Sequence = h.sequence
+}
+
+func (h *mqttHistory) status() object {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := min(h.sequence, 32)
+	rows := make([]mqttExit, 0, n)
+	for i := h.sequence - n; i < h.sequence; i++ {
+		a := h.records[i%32]
+		a.mu.Lock()
+		rows = append(rows, a.row)
+		a.mu.Unlock()
+	}
+	return object{"sequence": h.sequence, "dropped": h.sequence - n, "reconnect_count": h.reconnects, "records": rows}
 }

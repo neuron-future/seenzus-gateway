@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -16,9 +15,10 @@ import (
 
 const (
 	publishTimeout     = 10 * time.Second
-	snapshotBatchSize  = 50
-	snapshotBatchPause = 50 * time.Millisecond
-	statePublishWindow = 16
+	snapshotBatchSize  = 12
+	snapshotBatchBytes = 16 << 10
+	snapshotBatchPause = 75 * time.Millisecond
+	statePublishWindow = 4
 )
 
 type poolView struct {
@@ -45,6 +45,7 @@ func (p *sessionPublisher) captureView() poolView {
 }
 
 type stateSnapshot struct {
+	sequence        uint64
 	entities        []pool.Entity
 	generation      uint64
 	revision        <-chan struct{}
@@ -53,6 +54,7 @@ type stateSnapshot struct {
 	capturedSeq     uint64
 	hasSeq          bool
 	live            map[string]pool.Entity
+	baseline        map[string]pool.Entity // only the sync producer may amend its next diff baseline
 	invalid         bool
 }
 
@@ -69,6 +71,12 @@ type committedState struct {
 }
 
 type sessionPublisher struct {
+	queue          sendQueue
+	acks           sync.WaitGroup
+	ws             bool
+	sessionCtx     context.Context
+	transport      *transportFence
+	attempt        *mqttAttempt
 	sessionCancel  context.CancelFunc
 	fenceTransport func()
 	abandonOnce    sync.Once
@@ -96,6 +104,7 @@ type sessionPublisher struct {
 func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, source, msgID string, force bool, payload object) (poolView, bool) {
 	p.catalogMu.Lock()
 	defer p.catalogMu.Unlock()
+retry:
 	if ctx.Err() != nil {
 		return snap, false
 	}
@@ -114,7 +123,8 @@ func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, sou
 	topic := p.topics.path("catalog")
 	if !snap.Ready {
 		if force || !p.catalogCleared {
-			if !p.publishBytes(ctx, topic, true, []byte{}) {
+			j := p.job(ctx, "catalog_clear", topic, true, []byte{})
+			if p.send(ctx, j) != admitted || !j.wait(ctx) {
 				return snap, false
 			}
 			p.lastCatalogDigest = ""
@@ -130,7 +140,18 @@ func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, sou
 	if payload == nil {
 		payload = catalog(p.binding, snap.Snapshot, source, msgID)
 	}
-	if !p.publish(ctx, topic, true, payload) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		p.attempt.trigger("publish:catalog:encode", "queue", "catalog", err, nil)
+		return snap, false
+	}
+	j := p.job(ctx, "catalog", topic, true, raw)
+	j.watch = &stateWatch{view: snap.states(nil)}
+	state := p.send(ctx, j)
+	if state == invalidated {
+		goto retry
+	}
+	if state != admitted || !j.wait(ctx) {
 		return snap, false
 	}
 	p.lastCatalogDigest = digest
@@ -195,11 +216,13 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 			startup := previous == nil
 			previous = current
 			if startup {
-				p.snapshot(ctx, v.states(initial), "startup_snapshot", "")
+				s := v.states(initial)
+				s.baseline = current
+				p.snapshot(ctx, s, "startup_snapshot", "")
 				if ctx.Err() != nil || !p.client.IsConnectionOpen() {
 					return
 				}
-			} else if !p.publishDiffs(ctx, v, diffs) {
+			} else if !p.publishDiffs(ctx, v, diffs, current) {
 				return
 			}
 		}
@@ -225,55 +248,48 @@ func (p *sessionPublisher) lockState(ctx context.Context) bool {
 	}
 }
 
-func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source, id string) pendingPublish {
+func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source, id string) *mqttJob {
 	return p.sendStateInGeneration(ctx, e, source, id, nil)
 }
 
-func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Entity, source, id string, expected *uint64) pendingPublish {
+func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Entity, source, id string, expected *uint64) *mqttJob {
 	if p.connector != nil && id == "" {
 		if local := p.connector.local.Load(); local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
 			source = "command"
 		}
 	}
-	if !p.lockState(ctx) {
-		return pendingPublish{}
-	}
-	defer func() { <-p.stateGate }()
-	var generation uint64
+	var view stateSnapshot
 	if p.connector != nil && p.connector.pool != nil {
-		v, _ := p.connector.pool.View()
+		v, changed := p.connector.pool.View()
 		if expected != nil && (!v.Ready || v.Generation != *expected) {
-			return pendingPublish{}
+			return nil
 		}
-		generation = v.Generation
+		view.generation, view.revision = v.Generation, changed
 	}
-	return p.commitLocked(ctx, e, source, id, generation, nil)
+	j := p.stateJob(ctx, "readback", view, stateDiff{entity: e}, source, id)
+	if j == nil || p.send(ctx, j) != admitted {
+		return nil
+	}
+	return j
 }
 
-func (p *sessionPublisher) commitLocked(ctx context.Context, e pool.Entity, source, id string, generation uint64, watch *stateWatch) pendingPublish {
-	at := time.Now().UTC()
-	sent := p.sendLocked(ctx, e, source, id, at.Format(time.RFC3339Nano), 1, watch)
-	if sent.token != nil && sent.token.Error() == nil {
-		if p.committed == nil {
-			p.committed = make(map[string]committedState)
-		}
-		p.committed[e.ID] = committedState{generation: generation, seq: p.stateSeq.Add(1), entity: e, source: source, tsMilli: at.UnixMilli()}
+func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnapshot, d stateDiff, source, id string) *mqttJob {
+	ts := s.capturedAt
+	if op == "diff" || op == "readback" {
+		// Reserve the largest possible timestamp width when selecting
+		// the large-frame window. Stamp the real send time at handoff.
+		ts = "2006-01-02T15:04:05.000000000Z"
 	}
-	return sent
-}
-
-func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source, id, ts string, qos byte, watch *stateWatch) pendingPublish {
-	if ctx.Err() != nil || !p.client.IsConnectionOpen() {
-		return pendingPublish{}
-	}
-	raw, err := json.Marshal(stateAt(p.binding, e, source, id, ts))
+	raw, err := json.Marshal(stateAt(p.binding, d.entity, source, id, ts))
 	if err != nil {
-		return pendingPublish{}
+		return nil
 	}
-	topic := p.topics.path("state/" + e.ID)
-	return p.admit(ctx, watch, func() mqtt.Token {
-		return p.client.Publish(topic, qos, false, raw)
-	})
+	j := p.job(ctx, op, p.topics.path("state/"+d.entity.ID), false, raw)
+	j.watch = &stateWatch{view: s, entity: d.entity, source: source, id: id, stateChanged: d.stateChanged}
+	if op == "full" {
+		j.fullSeq = s.sequence
+	}
+	return j
 }
 
 func olderUpdated(candidate, committed string) bool {
@@ -324,31 +340,6 @@ func (s *stateSnapshot) refresh(p devicePool) bool {
 	return true
 }
 
-// A nil token denotes a batch pause. Both pauses and in-flight QoS 0
-// writes must wake on invalidation without resetting their original timer.
-func (s *stateSnapshot) wait(ctx context.Context, p devicePool, token mqtt.Token, remaining time.Duration) bool {
-	var done <-chan struct{}
-	if token != nil {
-		done = token.Done()
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-s.revision:
-			if !s.refresh(p) {
-				return false
-			}
-		case <-done:
-			return token.Error() == nil && ctx.Err() == nil
-		case <-timer.C:
-			return token == nil
-		}
-	}
-}
-
 func (s *stateSnapshot) unchanged(e pool.Entity) bool {
 	if s.live == nil {
 		return true
@@ -358,12 +349,10 @@ func (s *stateSnapshot) unchanged(e pool.Entity) bool {
 }
 
 type stateWatch struct {
-	view   stateSnapshot
-	entity pool.Entity
-}
-
-func (w *stateWatch) refresh(p devicePool) bool {
-	return w.view.refresh(p) && w.view.unchanged(w.entity)
+	view         stateSnapshot
+	entity       pool.Entity
+	source, id   string
+	stateChanged bool
 }
 
 type stateDiff struct {
@@ -371,24 +360,20 @@ type stateDiff struct {
 	stateChanged bool
 }
 
-// LAN matching and gate acquisition can both block. A revision interrupts
-// either wait. Never hold the state gate while waiting for local attribution.
-// A nil token with ok=true skips an obsolete entity; ok=false stops this view.
-func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot, d stateDiff, source, id string) (sent pendingPublish, ok bool) {
+func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot, d stateDiff, op, source, id string) (*mqttJob, sendDecision) {
 	e := d.entity
-	diff := source == "ha_state_changed"
 	for ctx.Err() == nil {
 		select {
 		case <-s.revision:
 			if !s.refresh(p.connector.pool) {
-				return pendingPublish{}, false
+				return nil, invalidated
 			}
 		default:
 		}
 		if !s.unchanged(e) {
-			return pendingPublish{}, true
+			return nil, obsolete
 		}
-		if local := p.connector.local.Load(); (source == "startup_snapshot" || source == "ha_state_changed") && local != nil {
+		if local := p.connector.local.Load(); op != "full" && local != nil {
 			matched, woke := local.commandStateAbort(ctx, s.revision, e.ID, e.State, e.LastUpdated)
 			if woke {
 				continue
@@ -397,94 +382,65 @@ func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot,
 				source = "command"
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return pendingPublish{}, false
-		case <-s.revision:
-			continue
-		case p.stateGate <- struct{}{}:
+		j := p.stateJob(ctx, op, *s, d, source, id)
+		if j == nil {
+			return nil, stopped
 		}
-		select {
-		case <-s.revision:
-			<-p.stateGate
-			continue
-		default:
-		}
-		if p.superseded(s, d, diff) {
-			<-p.stateGate
-			return pendingPublish{}, true
-		}
-		watch := &stateWatch{view: *s, entity: e}
-		if diff {
-			sent = p.commitLocked(ctx, e, source, id, s.generation, watch)
-		} else {
-			sent = p.sendLocked(ctx, e, source, id, s.capturedAt, 0, watch)
-		}
-		<-p.stateGate
-		if sent.token != nil {
-			return sent, true
-		}
-		if p.abandoned.Load() {
-			return pendingPublish{}, false
-		}
-		// If the revision changed before entry into Publish, revalidate this entity.
-		select {
-		case <-s.revision:
-			continue
-		default:
-			return pendingPublish{}, false
-		}
+		return j, p.send(ctx, j)
 	}
-	return pendingPublish{}, false
+	return nil, stopped
 }
 
-// QoS 0 snapshots are best effort. Updated entities are covered by the QoS 1 diff.
 func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source, id string) {
-	for i, e := range s.entities {
-		if i > 0 && i%snapshotBatchSize == 0 && !s.wait(ctx, p.connector.pool, nil, snapshotBatchPause) {
-			return
-		}
-		sent, ok := p.submitObserved(ctx, &s, stateDiff{entity: e}, source, id)
-		if !ok {
-			return
-		}
-		if sent.token != nil && !s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline)) {
-			// QoS 0 completes only after the socket write. An unfinished
-			// write could otherwise escape after invalidation or preemption.
-			select {
-			case <-sent.token.Done():
-			default:
-				p.abandon()
+	op := "startup"
+	if source == "full_snapshot" {
+		op = "full"
+	}
+	for _, e := range s.entities {
+		j, state := p.submitObserved(ctx, &s, stateDiff{entity: e}, op, source, id)
+		switch state {
+		case obsolete:
+			// A queued value revoked by a revision was never sent. Even
+			// A -> B -> A during this sweep must get a subsequent diff.
+			delete(s.baseline, e.ID)
+		case skipped:
+			continue
+		case admitted:
+			if !j.wait(ctx) {
+				return
 			}
+		default:
 			return
 		}
 	}
 }
 
-// Keep at most one window of unacknowledged state changes in flight.
-func (p *sessionPublisher) publishDiffs(ctx context.Context, v poolView, diffs []stateDiff) bool {
+func (p *sessionPublisher) publishDiffs(ctx context.Context, v poolView, diffs []stateDiff, baseline map[string]pool.Entity) bool {
 	view := v.states(nil)
-	var tokens [statePublishWindow]pendingPublish
+	view.baseline = baseline
 	for wave := range slices.Chunk(diffs, statePublishWindow) {
+		var jobs [statePublishWindow]*mqttJob
 		n := 0
 		for _, d := range wave {
-			sent, ok := p.submitObserved(ctx, &view, d, "ha_state_changed", "")
-			if !ok {
-				// Only an invalidated view may restart without tearing down the session.
-				return view.invalid && ctx.Err() == nil && !p.abandoned.Load()
-			}
-			if sent.token != nil {
-				tokens[n] = sent
+			j, state := p.submitObserved(ctx, &view, d, "diff", "ha_state_changed", "")
+			switch state {
+			case obsolete:
+				delete(view.baseline, d.entity.ID)
+			case skipped:
+				continue
+			case invalidated:
+				return ctx.Err() == nil && !p.abandoned.Load()
+			case admitted:
+				jobs[n] = j
 				n++
-			}
-		}
-		for _, token := range tokens[:n] {
-			if !token.wait(ctx) {
+			default:
 				return false
 			}
 		}
-		if len(wave) == statePublishWindow {
-			runtime.Gosched()
+		for _, j := range jobs[:n] {
+			if !j.wait(ctx) {
+				return false
+			}
 		}
 	}
 	return true
@@ -513,6 +469,7 @@ func (s *snapshotStream) replace(ctx context.Context, sequence uint64, id string
 		return
 	}
 	s.latest = sequence
+	snapshot.sequence = sequence
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -527,4 +484,595 @@ func (s *snapshotStream) replace(ctx context.Context, sequence uint64, id string
 	jobCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.pending <- snapshotJob{jobCtx, cancel, id, snapshot}
+}
+
+// Sending is a session-wide turnstile. Producers wait outside Paho and
+// outside stateGate. Only the selected producer can cross into Publish;
+// bounded token monitors retain ownership after the turn is released.
+type sendDecision uint8
+
+const (
+	queued sendDecision = iota
+	handingOff
+	admitted
+	obsolete
+	skipped
+	invalidated
+	stopped
+)
+
+type mqttJob struct {
+	op, topic                           string
+	raw                                 []byte
+	qos                                 byte
+	retained                            bool
+	resultSeq, fullSeq                  uint64
+	queued, handoff, admitted, deadline time.Time
+	size                                int
+	watch                               *stateWatch
+	done                                chan bool
+	ack                                 func()
+	stamp                               time.Time
+	token                               mqtt.Token
+	hardReason                          string
+}
+
+func (j *mqttJob) wait(_ context.Context) bool {
+	return j != nil && <-j.done
+}
+
+func (j *mqttJob) large() bool { return j.qos == 1 && j.size > 64<<10 }
+func (j *mqttJob) urgent() bool {
+	switch j.op {
+	case "heartbeat", "online", "offline", "result", "refusal":
+		return true
+	}
+	return false
+}
+
+func mqttFrameBytes(topic string, payload int, qos byte) int {
+	remaining := 2 + len(topic) + payload
+	if qos > 0 {
+		remaining += 2
+	}
+	size := 2 + remaining
+	for remaining >= 128 {
+		size++
+		remaining /= 128
+	}
+	return size
+}
+
+type sendQueue struct {
+	mu                          sync.Mutex
+	waiting                     []*mqttJob
+	changed                     chan struct{}
+	busy, large, snapshot, full bool
+	barrier                     uint64
+	urgentRun, refusals, diffs  int
+	batchFrames, batchBytes     int
+	lastFrame                   time.Time
+}
+
+func (q *sendQueue) notify() {
+	if q.changed != nil {
+		close(q.changed)
+	}
+	q.changed = make(chan struct{})
+}
+
+func (q *sendQueue) remove(j *mqttJob) {
+	for i, v := range q.waiting {
+		if v == j {
+			q.waiting = slices.Delete(q.waiting, i, i+1)
+			break
+		}
+	}
+	q.notify()
+}
+
+// Skip blocked large frames so small results and heartbeats can pass.
+// Give an eligible catalog or diff a turn after eight urgent publications.
+func (q *sendQueue) next() (*mqttJob, time.Duration) {
+	if q.busy {
+		return nil, 0
+	}
+	var high, normal, low *mqttJob
+	urgentWaiting := false
+	for _, j := range q.waiting {
+		if j.urgent() {
+			urgentWaiting = true
+		}
+		if j.large() && q.large || j.op == "refusal" && q.refusals >= 8 || j.op == "diff" && q.diffs >= statePublishWindow {
+			continue
+		}
+		if j.resultSeq != 0 && q.full {
+			continue
+		}
+		switch {
+		case j.urgent():
+			if high == nil || j.op == "heartbeat" {
+				high = j
+			}
+		case j.qos == 0:
+			if low == nil && !q.snapshot {
+				low = j
+			}
+		default:
+			if normal == nil {
+				normal = j
+			}
+		}
+	}
+	if normal != nil && (high == nil || q.urgentRun >= 8) {
+		return normal, 0
+	}
+	if high != nil {
+		return high, 0
+	}
+	if low == nil || urgentWaiting {
+		return nil, 0
+	}
+	rest := time.Until(q.lastFrame.Add(snapshotBatchPause))
+	if rest <= 0 {
+		q.batchFrames, q.batchBytes = 0, 0
+	}
+	if q.batchFrames > 0 && (q.batchFrames >= snapshotBatchSize || q.batchBytes+low.size > snapshotBatchBytes) {
+		return low, rest
+	}
+	return low, 0
+}
+
+func (q *sendQueue) release(j *mqttJob, accepted bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.busy = false
+	if accepted {
+		if j.urgent() {
+			q.urgentRun = min(8, q.urgentRun+1)
+		} else {
+			q.urgentRun = 0
+		}
+		if j.large() {
+			q.large = true
+		}
+		switch j.op {
+		case "refusal":
+			q.refusals++
+		case "diff":
+			q.diffs++
+		}
+		if j.qos == 0 {
+			q.snapshot = true
+			q.full = j.op == "full"
+			q.batchBytes += j.size
+			q.batchFrames++
+			q.lastFrame = time.Now()
+		}
+	}
+	q.notify()
+}
+
+func (q *sendQueue) complete(j *mqttJob) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if j.large() {
+		q.large = false
+	}
+	if j.op == "refusal" {
+		q.refusals--
+	}
+	if j.op == "diff" {
+		q.diffs--
+	}
+	if j.qos == 0 {
+		q.snapshot, q.full = false, false
+		q.lastFrame = time.Now()
+	}
+	q.notify()
+}
+
+func (p *sessionPublisher) job(ctx context.Context, op, topic string, retained bool, raw []byte) *mqttJob {
+	now := time.Now()
+	timeout := publishTimeout
+	if p.ws {
+		timeout = 12 * time.Second
+	}
+	deadline := now.Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	qos := byte(1)
+	if op == "full" || op == "startup" {
+		qos = 0
+	}
+	return &mqttJob{op: op, topic: topic, retained: retained, raw: raw, qos: qos, queued: now, deadline: deadline, size: mqttFrameBytes(topic, len(raw), qos), done: make(chan bool, 1)}
+}
+
+func (p *sessionPublisher) hardContext(ctx context.Context, j *mqttJob) context.Context {
+	if j.op == "offline" {
+		return ctx
+	}
+	if p.sessionCtx != nil {
+		return p.sessionCtx
+	}
+	if j.op == "full" {
+		return context.WithoutCancel(ctx)
+	}
+	return ctx
+}
+
+func (j *mqttJob) revision() <-chan struct{} {
+	if j.watch != nil {
+		return j.watch.view.revision
+	}
+	return nil
+}
+
+// A revision before the handoff can revoke an obsolete candidate. After
+// handoff, only an invalid generation or membership can revoke this packet.
+func (j *mqttJob) recheck(p *sessionPublisher, stage sendDecision) (sendDecision, string) {
+	w := j.watch
+	for w != nil {
+		select {
+		case <-w.view.revision:
+			v, next := p.connector.pool.View()
+			w.view.revision = next
+			if !v.Ready {
+				return invalidated, "pool_unready"
+			}
+			if v.Generation != w.view.generation {
+				return invalidated, "pool_generation"
+			}
+			if w.entity.ID != "" {
+				found := false
+				for _, d := range v.Devices {
+					for _, e := range d.Entities {
+						if e.ID != w.entity.ID {
+							continue
+						}
+						found = true
+						if stage == queued && j.op != "readback" && !reflect.DeepEqual(e, w.entity) {
+							return obsolete, ""
+						}
+						break
+					}
+					if found {
+						break
+					}
+				}
+				if !found {
+					if stage == queued {
+						return obsolete, ""
+					}
+					return invalidated, "pool_membership"
+				}
+			}
+		default:
+			return stage, ""
+		}
+	}
+	return stage, ""
+}
+
+func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, unsafe bool) {
+	p.attempt.trigger(reason, phase, j.op, err, j)
+	if unsafe {
+		p.abandon()
+	} else if p.sessionCancel != nil {
+		p.sessionCancel()
+	}
+}
+
+func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
+	q := &p.queue
+	hard := p.hardContext(ctx, j)
+	q.mu.Lock()
+	if len(q.waiting) >= 32 {
+		q.mu.Unlock()
+		p.stopJob(j, "publish:"+j.op+":queue_full", "queue", nil, false)
+		return stopped
+	}
+	if j.resultSeq > q.barrier {
+		q.barrier = j.resultSeq
+	}
+	q.waiting = append(q.waiting, j)
+	q.notify()
+	q.mu.Unlock()
+	timer := time.NewTimer(time.Until(j.deadline))
+	defer timer.Stop()
+	for {
+		state, _ := j.recheck(p, queued)
+		q.mu.Lock()
+		if state != queued || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() || j.op == "full" && j.fullSeq < q.barrier {
+			q.remove(j)
+			q.mu.Unlock()
+			if state != queued {
+				return state
+			}
+			return stopped
+		}
+		if !time.Now().Before(j.deadline) {
+			q.remove(j)
+			q.mu.Unlock()
+			if j.qos != 0 {
+				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+			}
+			return stopped
+		}
+		next, pause := q.next()
+		if next == j && pause == 0 {
+			q.busy = true
+			q.remove(j)
+			q.mu.Unlock()
+			return queued
+		}
+		delay := time.Until(j.deadline)
+		if next == j {
+			delay = min(delay, pause)
+		}
+		change := q.changed
+		q.mu.Unlock()
+		timer.Reset(delay)
+		select {
+		case <-ctx.Done():
+		case <-hard.Done():
+		case <-j.revision():
+		case <-change:
+		case <-timer.C:
+		}
+	}
+}
+
+// Once a result enters the queue an older full stream can no longer
+// claim a handoff, including a candidate already waiting on stateGate.
+func (q *sendQueue) superseded(j *mqttJob) (bool, <-chan struct{}) {
+	if j.op != "full" {
+		return false, nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return j.fullSeq < q.barrier, q.changed
+}
+
+func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
+	if state := p.turn(ctx, j); state != queued {
+		return state
+	}
+	accepted := false
+	defer func() {
+		p.queue.release(j, accepted)
+		if accepted {
+			p.acks.Go(func() { p.confirm(ctx, j) })
+		}
+	}()
+	if w := j.watch; w != nil && w.entity.ID != "" {
+		timer := time.NewTimer(time.Until(j.deadline))
+		defer timer.Stop()
+	gate:
+		for {
+			stale, change := p.queue.superseded(j)
+			if stale {
+				return stopped
+			}
+			select {
+			case <-change:
+			case <-ctx.Done():
+				return stopped
+			case <-timer.C:
+				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+				return stopped
+			case <-j.revision():
+				if state, _ := j.recheck(p, queued); state != queued {
+					return state
+				}
+			case p.stateGate <- struct{}{}:
+				break gate
+			}
+		}
+		defer func() { <-p.stateGate }()
+		if j.op != "readback" && p.superseded(&w.view, stateDiff{w.entity, w.stateChanged}, j.op == "diff") {
+			return skipped
+		}
+	}
+	hard := p.hardContext(ctx, j)
+	for {
+		if state, _ := j.recheck(p, queued); state != queued {
+			return state
+		}
+		if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
+			return stopped
+		}
+		if !time.Now().Before(j.deadline) {
+			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+			return stopped
+		}
+		if w := j.watch; w != nil && w.entity.ID != "" && j.qos == 1 {
+			j.stamp = time.Now().UTC()
+			var err error
+			j.raw, err = json.Marshal(stateAt(p.binding, w.entity, w.source, w.id, j.stamp.Format(time.RFC3339Nano)))
+			if err != nil {
+				p.stopJob(j, "publish:"+j.op+":encode", "queue", err, false)
+				return stopped
+			}
+			j.size = mqttFrameBytes(j.topic, len(j.raw), 1)
+		}
+		state := p.handoff(ctx, hard, j)
+		if state == queued {
+			continue
+		}
+		if state != admitted {
+			return state
+		}
+		accepted = true
+		if w := j.watch; w != nil && w.entity.ID != "" && j.qos == 1 {
+			if p.committed == nil {
+				p.committed = make(map[string]committedState)
+			}
+			p.committed[w.entity.ID] = committedState{generation: w.view.generation, seq: p.stateSeq.Add(1), entity: w.entity, source: w.source, tsMilli: j.stamp.UnixMilli()}
+		}
+		return admitted
+	}
+}
+
+func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDecision {
+	// Atomic ownership distinguishes a canceled queue item from a Publish
+	// already inside Paho. The latter has its own bounded write timeout.
+	var phase atomic.Uint32
+	result := make(chan mqtt.Token, 1)
+	j.handoff = time.Now()
+	go func(revision <-chan struct{}) {
+		// Linearize the last revocable point with the result sequence barrier.
+		p.queue.mu.Lock()
+		select {
+		case <-revision:
+			p.queue.mu.Unlock()
+			result <- nil
+			return
+		default:
+		}
+		granted := (j.op != "full" || j.fullSeq >= p.queue.barrier) && ctx.Err() == nil && hard.Err() == nil && !p.abandoned.Load() && time.Now().Before(j.deadline) && phase.CompareAndSwap(uint32(queued), uint32(handingOff))
+		p.queue.mu.Unlock()
+		if !granted {
+			result <- nil
+			return
+		}
+		token := p.client.Publish(j.topic, j.qos, j.retained, j.raw)
+		phase.Store(uint32(admitted))
+		result <- token
+	}(j.revision())
+	timer := time.NewTimer(time.Until(j.deadline))
+	defer timer.Stop()
+	soft := ctx.Done()
+	for {
+		var reason string
+		select {
+		case tok := <-result:
+			if tok == nil && phase.Load() == uint32(queued) {
+				return queued
+			}
+			return p.admissionResult(j, tok)
+		case <-j.revision():
+			if phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
+				return queued
+			}
+		case <-timer.C:
+		case <-hard.Done():
+		case <-soft:
+			soft = nil
+		}
+		if ctx.Err() != nil && phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
+			return stopped
+		}
+		if _, reason = j.recheck(p, handingOff); reason == "" {
+			if hard.Err() != nil {
+				reason = "shutdown"
+			} else if !time.Now().Before(j.deadline) {
+				reason = "publish_deadline"
+			} else {
+				continue
+			}
+		}
+		switch sendDecision(phase.Swap(uint32(stopped))) {
+		case queued:
+			if reason == "pool_generation" || reason == "pool_unready" {
+				return invalidated
+			}
+			if hard.Err() == nil {
+				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+			}
+			return stopped
+		case admitted:
+			j.hardReason = reason
+			return p.admissionResult(j, <-result)
+		case handingOff:
+			if j.op == "offline" {
+				p.stopJob(j, "abandon:offline:deadline", "admit", context.DeadlineExceeded, true)
+			} else {
+				p.stopJob(j, "abandon:"+reason+":admit", "admit", nil, true)
+			}
+			return stopped
+		}
+	}
+}
+
+func (p *sessionPublisher) admissionResult(j *mqttJob, token mqtt.Token) sendDecision {
+	j.admitted = time.Now()
+	if token == nil || token.Error() != nil {
+		var err error
+		if token != nil {
+			err = token.Error()
+		}
+		if j.qos != 0 || !p.client.IsConnectionOpen() {
+			p.stopJob(j, "publish:"+j.op+":admit_error", "admit", err, false)
+		}
+		return stopped
+	}
+	j.token = token
+	return admitted
+}
+
+func (p *sessionPublisher) confirm(ctx context.Context, j *mqttJob) {
+	ok := false
+	defer func() { p.queue.complete(j); j.done <- ok }()
+	hard := p.hardContext(ctx, j)
+	timer := time.NewTimer(time.Until(j.deadline))
+	defer timer.Stop()
+	phase := "qos1_unconfirmed"
+	if j.qos == 0 {
+		phase = "qos0_write"
+	}
+	for {
+		reason := j.hardReason
+		if reason == "" {
+			select {
+			case <-hard.Done():
+			case <-j.revision():
+			case <-j.token.Done():
+			case <-timer.C:
+			}
+			_, reason = j.recheck(p, admitted)
+		}
+		if reason == "" {
+			if hard.Err() != nil {
+				reason = "shutdown"
+			} else if !time.Now().Before(j.deadline) {
+				reason = "publish_deadline"
+			}
+		}
+		select {
+		case <-j.token.Done():
+			if err := j.token.Error(); err != nil {
+				p.stopJob(j, "publish:"+j.op+":token_error", phase, err, false)
+				return
+			}
+			ok = true
+			return
+		default:
+		}
+		if reason == "" {
+			continue
+		}
+		if j.op == "offline" {
+			if p.transport != nil && p.transport.offlineWritten.Load() {
+				p.stopJob(j, "publish:offline:unconfirmed", phase, context.DeadlineExceeded, false)
+			} else {
+				p.stopJob(j, "abandon:offline:deadline", phase, context.DeadlineExceeded, true)
+			}
+			return
+		}
+		p.stopJob(j, "abandon:"+reason+":write_pending", phase, nil, true)
+		return
+	}
+}
+
+func (p *sessionPublisher) publish(ctx context.Context, op, topic string, retained bool, v any, sequence uint64) bool {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		p.attempt.trigger("publish:"+op+":encode", "queue", op, err, nil)
+		return false
+	}
+	j := p.job(ctx, op, topic, retained, raw)
+	j.resultSeq = sequence
+	return p.send(ctx, j) == admitted && j.wait(ctx)
 }

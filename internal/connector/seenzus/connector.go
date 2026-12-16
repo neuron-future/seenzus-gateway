@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -34,6 +35,7 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	history                mqttHistory
 	gateway                Gateway
 	bindingCtx             context.Context
 	fence                  gatewayFence
@@ -251,7 +253,9 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 	}
 	switch action {
 	case "status":
-		return c.status(b), nil
+		result := c.status(b)
+		result["mqtt_diagnostics"] = c.history.status()
+		return result, nil
 	case "unbind":
 		c.clearPair()
 		if b.Broker != "" && !b.Retiring {
@@ -381,7 +385,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !b.Retiring || ctx.Err() != nil {
 			return cleanupPending()
 		}
-		if !retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
+		if !c.retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
 			return cleanupPending()
 		}
 	}
@@ -396,48 +400,45 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 	return nil
 }
 
-func retireWithOptions(ctx context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
+func (c *Connector) retireWithOptions(ctx context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
+	a := newAttempt(b)
+	defer c.history.finish(a, "retire")
 	fence := attachTransportFence(opts)
+	fence.attempt = a
+	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+		a.observe("conn_lost", err)
+		a.trigger("conn_lost", "connection", "session", err, nil)
+	})
 	m := newClient(opts)
 	if !connectMQTT(m, fence) {
 		return false
 	}
-	pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence}
+	pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence, attempt: a, transport: fence, ws: a.row.Transport == "ws" || a.row.Transport == "wss", sessionCtx: ctx}
 	return pub.retire(ctx)
 }
 
 func connectMQTT(m mqtt.Client, fence *transportFence) bool {
 	token := m.Connect()
-	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
-		// Paho may still be negotiating a protocol fallback. Close this
-		// connection and reject any later dial before returning ownership.
-		fence.Fence()
-		m.Disconnect(0)
-		return false
+	if !token.WaitTimeout(6 * time.Second) {
+		fence.attempt.trigger("connect_timeout", "connect", "session", context.DeadlineExceeded, nil)
+	} else if err := token.Error(); err != nil {
+		fence.attempt.trigger("connect_error", "connect", "session", err, nil)
+	} else {
+		return true
 	}
-	return true
+	fence.Fence()
+	m.Disconnect(0)
+	return false
 }
 
 func wait(ctx context.Context, t mqtt.Token) bool {
-	return pendingPublish{t, time.Now().Add(publishTimeout)}.wait(ctx)
-}
-
-type pendingPublish struct {
-	token    mqtt.Token
-	deadline time.Time
-}
-
-func (p pendingPublish) wait(ctx context.Context) bool {
-	if p.token == nil || ctx.Err() != nil || time.Until(p.deadline) <= 0 {
-		return false
-	}
-	timer := time.NewTimer(time.Until(p.deadline))
+	timer := time.NewTimer(publishTimeout)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return false
-	case <-p.token.Done():
-		return ctx.Err() == nil && p.token.Error() == nil
+	case <-t.Done():
+		return t.Error() == nil && ctx.Err() == nil
 	case <-timer.C:
 		return false
 	}
@@ -445,8 +446,10 @@ func (p pendingPublish) wait(ctx context.Context) bool {
 
 func (p *sessionPublisher) retire(ctx context.Context) bool {
 	defer p.closeClient(100)
+	defer p.acks.Wait()
 	for _, name := range []string{"catalog", "presence"} {
-		if !p.publishBytes(ctx, p.topics.path(name), true, []byte{}) {
+		j := p.job(ctx, name+"_clear", p.topics.path(name), true, []byte{})
+		if p.send(ctx, j) != admitted || !j.wait(ctx) {
 			return false
 		}
 	}
@@ -458,6 +461,7 @@ func (p *sessionPublisher) closeClient(quiesce uint) {
 		if p.abandoned.Load() {
 			quiesce = 0
 		}
+		p.attempt.closingNow()
 		p.client.Disconnect(quiesce)
 	})
 }
@@ -475,91 +479,8 @@ func (p *sessionPublisher) abandon() {
 	})
 }
 
-// Paho cannot withdraw a blocked Publish. Once it returns, the caller owns
-// the token and distinguishes a pending QoS 0 write from a QoS 1 PUBACK.
-func (p *sessionPublisher) admit(ctx context.Context, watch *stateWatch, send func() mqtt.Token) pendingPublish {
-	var revision <-chan struct{}
-	if watch != nil {
-		revision = watch.view.revision
-	}
-	deadline := time.Now().Add(publishTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	if ctx.Err() != nil || p.abandoned.Load() || !time.Now().Before(deadline) {
-		return pendingPublish{}
-	}
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
-	const (
-		waiting = iota
-		publishing
-		returned
-		canceled
-	)
-	var phase atomic.Int32
-	result := make(chan mqtt.Token, 1)
-	go func(initial <-chan struct{}) {
-		select {
-		case <-initial:
-			result <- nil
-			return
-		default:
-		}
-		if ctx.Err() != nil || p.abandoned.Load() || !time.Now().Before(deadline) {
-			result <- nil
-			return
-		}
-		if !phase.CompareAndSwap(waiting, publishing) {
-			return
-		}
-		token := send()
-		phase.Store(returned)
-		result <- token
-	}(revision)
-	// Only this goroutine advances the private view. Leave the caller's
-	// revision intact so it will still process changes after admission.
-waitingForAdmission:
-	for {
-		select {
-		case <-ctx.Done():
-			break waitingForAdmission
-		case <-timer.C:
-			break waitingForAdmission
-		case token := <-result:
-			return pendingPublish{token, deadline}
-		case <-revision:
-			if !watch.refresh(p.connector.pool) {
-				break waitingForAdmission
-			}
-			revision = watch.view.revision
-		}
-	}
-	// If admission has not started, revoke permission to enter Paho. If
-	// Publish returned before cancellation, do not disconnect a healthy client.
-	switch phase.Swap(canceled) {
-	case publishing:
-		p.abandon()
-	case returned:
-		return pendingPublish{<-result, deadline}
-	}
-	return pendingPublish{}
-}
-
-func (p *sessionPublisher) publishBytes(ctx context.Context, topic string, retained bool, raw []byte) bool {
-	return p.admit(ctx, nil, func() mqtt.Token { return p.client.Publish(topic, 1, retained, raw) }).wait(ctx)
-}
-
-func (p *sessionPublisher) publish(ctx context.Context, topic string, retained bool, v any) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	raw, err := json.Marshal(v)
-	return err == nil && p.publishBytes(ctx, topic, retained, raw)
-}
-
 func publish(ctx context.Context, m mqtt.Client, topic string, retained bool, v any) bool {
-	return (&sessionPublisher{client: m}).publish(ctx, topic, retained, v)
+	return (&sessionPublisher{client: m}).publish(ctx, "result", topic, retained, v, 0)
 }
 
 func mqttURL(b Binding) string {
@@ -619,7 +540,11 @@ func (c *Connector) handleCommand(ctx context.Context, b Binding, item incoming)
 func clientOptions(b Binding) *mqtt.ClientOptions {
 	// Paho checks the Remaining Length before allocating its payload buffer. The
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
-	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(4 * time.Second).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
+	timeout := 4 * time.Second
+	if u := endpoint(b.Broker); u.Scheme == "ws" || u.Scheme == "wss" {
+		timeout = 6 * time.Second
+	}
+	return mqtt.NewClientOptions().SetLogger(slog.New(slog.DiscardHandler)).AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(timeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
 }
 
 func (c *Connector) session(parent context.Context, b Binding) bool {
@@ -631,66 +556,79 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 }
 
 func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) (abandoned bool) {
+	a := newAttempt(b)
+	defer func() {
+		kind := "retry"
+		if parent.Err() != nil {
+			kind = "shutdown"
+		}
+		c.history.finish(a, kind)
+	}()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	t := routes(b)
 	in := make(chan incoming, 16)
 	opts.SetAutoAckDisabled(true)
 	fence := attachTransportFence(opts)
+	fence.attempt = a
 	will, _ := json.Marshal(c.presence(b, "offline"))
 	opts.SetBinaryWill(t.path("presence"), will, 1, true)
-	opts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { cancel() })
+	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+		a.observe("conn_lost", err)
+		if parent.Err() == nil && ctx.Err() == nil {
+			a.trigger("conn_lost", "connection", "session", err, nil)
+		}
+		cancel()
+	})
 	m := newClient(opts)
-	// Always wait for the bounded handshake before abandoning a client, including on shutdown.
 	if !connectMQTT(m, fence) {
 		return
 	}
-	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: fence.Fence}
+	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel, sessionCtx: ctx, fenceTransport: fence.Fence, transport: fence, attempt: a, ws: a.row.Transport == "ws" || a.row.Transport == "wss"}
 	var workers sync.WaitGroup
-	var refusing sync.Mutex
 	defer func() {
 		cancel()
 		workers.Wait()
-		// An ordered callback runs outside workers. Finish any outstanding
-		// admission before deciding whether this client can publish offline.
-		refusing.Lock()
-		refusing.Unlock()
+		pub.acks.Wait()
 		if !pub.abandoned.Load() && m.IsConnectionOpen() {
 			off, done := context.WithTimeout(context.Background(), time.Second)
-			pub.publish(off, t.path("presence"), true, c.presence(b, "offline"))
+			fence.offline.Store(true)
+			pub.publish(off, "offline", t.path("presence"), true, c.presence(b, "offline"), 0)
 			done()
+			pub.acks.Wait()
 		}
 		pub.closeClient(100)
 		abandoned = pub.abandoned.Load()
 	}()
+	// An ordered Paho callback never calls Publish or waits for a PUBACK.
+	// Its dedicated producer is bounded independently of command workers.
+	refusals := make(chan *mqttJob, 16)
+	workers.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case j := <-refusals:
+				if pub.send(ctx, j) != admitted {
+					return
+				}
+				j.ack()
+			}
+		}
+	})
 	refuse := func(r refusal) {
-		refusing.Lock()
 		if ctx.Err() != nil {
-			refusing.Unlock()
 			return
 		}
 		c.errors.Add(1)
 		raw, _ := json.Marshal(result(b, r.id, outcome{Status: r.status, Error: r.reason}))
-		// Publish hands the small QoS-1 reply to Paho's writer with a bounded
-		// write timeout. Waiting for PUBACK in this ordered callback would block
-		// the reader that must receive it. The original command was not executed.
-		token := pub.admit(ctx, nil, func() mqtt.Token {
-			return m.Publish(t.path("result/"+r.id), 1, false, raw)
-		}).token
-		refusing.Unlock()
-		if token == nil {
-			cancel()
-			return
-		}
+		j := pub.job(ctx, "refusal", t.path("result/"+r.id), false, raw)
+		j.ack = r.ack
 		select {
-		case <-token.Done():
-			if token.Error() != nil {
-				cancel()
-				return
-			}
+		case refusals <- j:
 		default:
+			pub.stopJob(j, "publish:refusal:queue_full", "queue", nil, false)
 		}
-		r.ack()
 	}
 	var sequence atomic.Uint64
 	handler := func(_ mqtt.Client, msg mqtt.Message) {
@@ -715,7 +653,15 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			refuse(*r)
 		}
 	}
-	if !wait(ctx, m.Subscribe(t.path("command/+"), 1, handler)) {
+	sub := m.Subscribe(t.path("command/+"), 1, handler)
+	if !wait(ctx, sub) {
+		if ctx.Err() == nil {
+			if err := sub.Error(); err != nil {
+				a.trigger("subscribe_error", "subscribe", "session", err, nil)
+			} else {
+				a.trigger("subscribe_timeout", "subscribe", "session", context.DeadlineExceeded, nil)
+			}
+		}
 		return
 	}
 	stream := snapshotStream{pending: make(chan snapshotJob, 1)}
@@ -728,6 +674,9 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 				pub.snapshot(job.ctx, job.snapshot, "full_snapshot", job.id)
 				job.cancel()
 				if !m.IsConnectionOpen() {
+					if ctx.Err() == nil {
+						a.trigger("conn_lost", "connection", "full", mqtt.ErrNotConnected, nil)
+					}
 					cancel()
 					return
 				}
@@ -751,12 +700,12 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 					if r.Status >= 400 {
 						c.errors.Add(1)
 					}
-					if !pub.publish(ctx, t.path("result/"+id), false, result(b, id, r.outcome)) {
+					if !pub.sendResult(ctx, id, item.sequence, r) {
 						cancel()
 						return
 					}
 					item.ack()
-					if r.fullSnapshotReady {
+					if r.fullSnapshotReady && r.Status == 200 {
 						r.fullSnapshot.capturedSeq = seq
 						r.fullSnapshot.hasSeq = true
 						stream.replace(ctx, item.sequence, id, r.fullSnapshot)
@@ -784,7 +733,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 				case <-ctx.Done():
 					return
 				case <-changes:
-					if !pub.publish(ctx, t.path("state/auth_session_changed"), false, object{}) {
+					if !pub.publish(ctx, "auth_change", t.path("state/auth_session_changed"), false, object{}, 0) {
 						cancel()
 						return
 					}
@@ -792,9 +741,10 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			}
 		}()
 	}
-	online := func() bool {
-		ok := pub.publish(ctx, t.path("presence"), true, c.presence(b, "online"))
+	online := func(op string) bool {
+		ok := pub.publish(ctx, op, t.path("presence"), true, c.presence(b, "online"), 0)
 		if ok {
+			a.online()
 			c.lastHeartbeat.Store(time.Now().Unix())
 		}
 		return ok
@@ -806,7 +756,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			return
 		}
 	}
-	if !online() {
+	if !online("online") {
 		return
 	}
 	c.connected.Store(true)
@@ -818,7 +768,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			case <-ctx.Done():
 				return
 			case <-heartbeat.C:
-				if !online() {
+				if !online("heartbeat") {
 					cancel()
 					return
 				}
@@ -830,10 +780,21 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 		go func() {
 			defer workers.Done()
 			s.flush(ctx, func(v localReceipt) bool {
-				return pub.publish(ctx, t.path("state/lan_control"), false, v)
+				return pub.publish(ctx, "lan_receipt", t.path("state/lan_control"), false, v, 0)
 			})
 		}()
 	}
 	pub.syncPool(ctx)
+	if ctx.Err() == nil {
+		a.trigger("pool_sync_exit", "sync", "session", nil, nil)
+	}
 	return
+}
+
+func (p *sessionPublisher) sendResult(ctx context.Context, id string, sequence uint64, r response) bool {
+	var barrier uint64
+	if r.fullSnapshotReady && r.Status == 200 {
+		barrier = sequence
+	}
+	return p.publish(ctx, "result", p.topics.path("result/"+id), false, result(p.binding, id, r.outcome), barrier)
 }

@@ -1,6 +1,7 @@
 package seenzus
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/url"
@@ -72,7 +73,7 @@ func serveStartup(t *testing.T, broker net.Conn) {
 }
 
 func TestMQTTPahoShutdownBudget(t *testing.T) {
-	for _, phase := range []string{"admission", "offlineAdmission", "token"} {
+	for _, phase := range []string{"admission", "offlineAdmission", "token", "offlineWritten", "offlineUnwritten"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				wire, broker := net.Pipe()
@@ -98,12 +99,12 @@ func TestMQTTPahoShutdownBudget(t *testing.T) {
 				if !c.connected.Load() || client.admitted.Load() != 2 {
 					t.Fatal("session handshake incomplete")
 				}
-				if phase != "token" {
+				if phase == "admission" || phase == "offlineAdmission" {
 					// Block one packet on net.Pipe and another in Paho's relay to the writer.
 					client.Client.Publish("fixture/a", 0, false, []byte("a"))
 					client.Client.Publish("fixture/b", 0, false, []byte("b"))
 				}
-				if phase != "offlineAdmission" {
+				if phase == "admission" || phase == "token" {
 					p.replace(fixtureSnapshot(1))
 					synctest.Wait()
 					if client.started.Load() != 3 || (client.admitted.Load() == 3) != (phase == "token") {
@@ -120,11 +121,23 @@ func TestMQTTPahoShutdownBudget(t *testing.T) {
 				case "admission":
 					wait = 0 // The contaminated session cannot publish an offline packet.
 				case "token":
-					wantCalls = 4
+					wait = 0
+				case "offlineWritten":
+					if m := readPipePublish(t, broker); m.Qos != 1 {
+						t.Fatal("missing offline frame")
+					}
+					synctest.Wait()
 					quiesce = 100
 				}
-				if client.started.Load() != wantCalls || (client.admitted.Load() == 4) != (phase == "token") {
+				// A synchronous fence can also wake the blocked Publish before
+				// the observer runs. Its return does not mean a packet was written.
+				if client.started.Load() != wantCalls || (phase != "admission" && (client.admitted.Load() == 3) != (phase != "offlineAdmission")) {
 					t.Fatal("unexpected offline admission", client.started.Load(), client.admitted.Load())
+				}
+				if phase == "admission" || phase == "token" {
+					if _, err := packets.ReadPacket(broker); err == nil {
+						t.Fatal("packet after shutdown fence")
+					}
 				}
 				time.Sleep(wait)
 				synctest.Wait()
@@ -155,121 +168,117 @@ func TestMQTTPahoShutdownBudget(t *testing.T) {
 func TestMQTTPublishSharedDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		pending := (&sessionPublisher{}).admit(t.Context(), nil, func() mqtt.Token {
+		client := &syncClient{}
+		client.setHook(func(publication) mqtt.Token {
 			time.Sleep(3 * time.Second)
 			return &syncToken{done: make(chan struct{})}
 		})
-		if pending.wait(t.Context()) || time.Since(start) != 10*time.Second {
+		pub := sessionPublisher{client: client}
+		if pub.publish(t.Context(), "result", "result/test", false, object{}, 0) || time.Since(start) != 10*time.Second {
 			t.Fatal("PUBACK reset the admission deadline", time.Since(start))
 		}
 	})
 }
 
 func TestMQTTPahoAbandonedAdmission(t *testing.T) {
-	for _, op := range []string{"empty", "retirement"} {
-		t.Run(op, func(t *testing.T) {
+
+	t.Run("retirement", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, f, broker, b := fencedPipe(t, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pub := &sessionPublisher{client: client, topics: routes(b), fenceTransport: f.Fence, sessionCtx: ctx}
+			fillPipe(client.Client)
+			done := make(chan bool, 1)
+			go func() { done <- pub.retire(ctx) }()
+			synctest.Wait()
+			if client.started.Load() != 1 || client.admitted.Load() != 0 {
+				t.Fatal("retirement admission did not block")
+			}
+			start := time.Now()
+			cancel()
+			if <-done || time.Now() != start || !pub.abandoned.Load() || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
+				t.Fatal("retirement failed to fence")
+			}
+			checkFencedPipe(t, f, broker)
+			time.Sleep(4 * time.Second)
+			synctest.Wait()
+			if client.admitted.Load() != 1 || client.disconnects.Load() != 1 {
+				t.Fatal("retirement did not drain")
+			}
+		})
+	})
+	for _, phase := range []string{"queued", "gate", "handing_off", "admitted"} {
+		t.Run("empty/"+phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				wire, broker := net.Pipe()
-				defer wire.Close()
-				defer broker.Close()
-				b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "abandon"}
-				opts := clientOptions(b).SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
-				fence := attachTransportFence(opts)
-				client := &observedClient{Client: mqtt.NewClient(opts), disconnected: make(chan time.Time, 2)}
-				go func() {
-					if _, err := packets.ReadPacket(broker); err != nil {
-						t.Error(err)
-						return
-					}
-					if err := packets.NewControlPacket(packets.Connack).Write(broker); err != nil {
-						t.Error(err)
-					}
-				}()
-				if tok := client.Connect(); !tok.WaitTimeout(time.Second) || tok.Error() != nil {
-					t.Fatal("handshake failed")
-				}
-				v := fixtureSnapshot(1)
-				p := &syncFixturePool{view: v, changed: make(chan struct{})}
-				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), fenceTransport: fence.Fence}
-				defer pub.closeClient(100)
-				stream := snapshotStream{pending: make(chan snapshotJob, 1)}
+				client, f, broker, b := fencedPipe(t, nil)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				var result mqtt.Token
-				var empty stateSnapshot
-				var ack *packets.PubackPacket
-				if op == "empty" {
-					stream.replace(ctx, 1, "old", pub.captureView().states(v.Devices[0].Entities))
-					p.replace(fixtureSnapshot(0))
-					empty = pub.captureView().states(nil)
-					result = client.Client.Publish(pub.topics.path("result/empty"), 1, false, []byte(`{"msgId":"empty","success":true,"status":200,"data":[]}`))
-					packet, err := packets.ReadPacket(broker)
-					if err != nil {
-						t.Fatal(err)
-					}
-					ack = packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
-					ack.MessageID = packet.(*packets.PublishPacket).MessageID
-					p.replace(fixtureSnapshot(1))
+				v := fixtureSnapshot(2)
+				pool := &syncFixturePool{view: v, changed: make(chan struct{})}
+				pub := &sessionPublisher{client: client, connector: &Connector{pool: pool}, binding: b, topics: routes(b), fenceTransport: f.Fence, sessionCtx: ctx, sessionCancel: cancel, stateGate: make(chan struct{}, 1)}
+				defer pub.closeClient(0)
+				stream := snapshotStream{pending: make(chan snapshotJob, 1)}
+				stream.replace(ctx, 2, "old", pub.captureView().states(v.Devices[0].Entities))
+				old := <-stream.pending
+				if phase == "gate" {
+					pub.stateGate <- struct{}{}
+					defer func() { <-pub.stateGate }()
 				}
-				// Fill the writer and its relay. Neither can progress until the broker reads.
-				for _, topic := range []string{"fixture/first", "fixture/second"} {
-					client.Client.Publish(topic, 0, false, []byte("fixture"))
+				if phase == "queued" {
+					pub.queue.batchFrames = snapshotBatchSize
+					pub.queue.lastFrame = time.Now()
 				}
-				done := make(chan struct{})
+				if phase == "handing_off" {
+					fillPipe(client.Client)
+				}
+				go pub.snapshot(old.ctx, old.snapshot, "full_snapshot", old.id)
+				synctest.Wait()
+				if (client.started.Load() == 0) != (phase == "queued" || phase == "gate") || (client.admitted.Load() == 1) != (phase == "admitted") {
+					t.Fatal("wrong phase")
+				}
+				empty := response{outcome: outcome{Status: 200, Data: []object{}}, fullSnapshotReady: true}
+				done := make(chan bool, 1)
 				go func() {
-					defer close(done)
-					if op == "empty" {
-						old := <-stream.pending
-						pub.snapshot(old.ctx, old.snapshot, "full_snapshot", old.id)
-					} else if pub.retire(ctx) {
-						t.Error("unconfirmed retirement succeeded")
+					ok := pub.sendResult(ctx, "empty", 3, empty)
+					if ok {
+						stream.replace(ctx, 3, "empty", empty.fullSnapshot)
 					}
+					done <- ok
 				}()
 				synctest.Wait()
-				if client.started.Load() != 1 || client.admitted.Load() != 0 {
-					t.Fatal("expected blocked Paho admission")
+				if phase == "handing_off" {
+					readPipePublish(t, broker)
+					readPipePublish(t, broker)
 				}
-				start := time.Now()
-				if op == "empty" {
-					if err := ack.Write(broker); err != nil {
-						t.Fatal(err)
+				if phase != "queued" && phase != "gate" {
+					msg := readPipePublish(t, broker)
+					if msg.Qos != 0 || !bytes.Contains(msg.Payload, []byte(`"correlationMsgId":"old"`)) {
+						t.Fatal("in-flight state not completed first")
 					}
-					if !result.WaitTimeout(time.Second) || result.Error() != nil {
-						t.Fatal("empty result not acknowledged")
-					}
-					stream.replace(ctx, 2, "empty", empty)
-				} else {
-					cancel()
 				}
+				msg := readPipePublish(t, broker)
+				if msg.TopicName != pub.topics.path("result/empty") || !bytes.Contains(msg.Payload, []byte(`"data":[]`)) {
+					t.Fatal("expected empty result next")
+				}
+				ackPipe(t, broker, msg)
+				if !<-done {
+					t.Fatal("result failed")
+				}
+				stream.replace(ctx, 1, "late", old.snapshot)
+				time.Sleep(2 * snapshotBatchPause)
 				synctest.Wait()
-				select {
-				case <-done:
-				default:
-					t.Fatal("worker stuck on Paho admission")
+				if len(stream.pending) != 0 || stream.latest != 3 || stream.cancel != nil {
+					t.Fatal("late ACK restored old stream")
 				}
-				if !pub.abandoned.Load() || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 || len(pub.stateGate) != 0 || !start.Equal(time.Now()) {
-					t.Fatal("expected immediate abort with gate released")
+				go func() { done <- pub.publish(ctx, "heartbeat", pub.topics.path("presence"), true, object{}, 0) }()
+				msg = readPipePublish(t, broker)
+				if msg.TopicName != pub.topics.path("presence") {
+					t.Fatal("old frame after result")
 				}
-				// Disconnect(0) is asynchronous. The peer must see the pipe close,
-				// not a late state or tombstone when backpressure is released.
-				_ = broker.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-				for {
-					packet, err := packets.ReadPacket(broker)
-					if err != nil {
-						if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-							t.Fatal("transport still open")
-						}
-						break
-					}
-					msg, ok := packet.(*packets.PublishPacket)
-					if !ok || (msg.TopicName != "fixture/first" && msg.TopicName != "fixture/second") {
-						t.Fatal("late packet reached broker after cancellation")
-					}
-				}
-				time.Sleep(4 * time.Second)
-				synctest.Wait()
-				if client.admitted.Load() != 1 || client.disconnects.Load() != 1 {
-					t.Fatal("admission leaked or duplicate disconnect")
+				ackPipe(t, broker, msg)
+				if !<-done || client.disconnects.Load() != 0 || f.conn.fenced.Load() {
+					t.Fatal("empty result broke healthy transport")
 				}
 			})
 		})

@@ -1,6 +1,7 @@
 package seenzus
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -120,7 +121,7 @@ func TestMQTTDisconnectPausedBeforeSocketClose(t *testing.T) {
 		p := &syncFixturePool{view: v, changed: make(chan struct{})}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: f.Fence}
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCtx: ctx, sessionCancel: cancel, fenceTransport: f.Fence}
 		job, cancelJob := context.WithCancel(ctx)
 		defer cancelJob()
 		fillPipe(client.Client)
@@ -134,7 +135,7 @@ func TestMQTTDisconnectPausedBeforeSocketClose(t *testing.T) {
 			t.Fatal("not blocked on admission")
 		}
 		start := time.Now()
-		cancelJob()
+		cancel()
 		<-done
 		// Assert the fence without waiting for the asynchronous Disconnect.
 		if len(pub.stateGate) != 0 || !f.conn.fenced.Load() || ctx.Err() == nil {
@@ -156,7 +157,7 @@ func TestMQTTStartupAdmissionRevision(t *testing.T) {
 				p := &syncFixturePool{view: fixtureSnapshot(2), changed: make(chan struct{})}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: f.Fence}
+				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCtx: ctx, sessionCancel: cancel, fenceTransport: f.Fence}
 				defer pub.closeClient(0)
 				done := make(chan struct{})
 				go func() { defer close(done); pub.syncPool(ctx) }()
@@ -184,7 +185,7 @@ func TestMQTTStartupAdmissionRevision(t *testing.T) {
 				start := time.Now()
 				p.replace(next)
 				synctest.Wait()
-				if kind == "unrelated" {
+				if kind == "unrelated" || kind == "changed" {
 					if pub.abandoned.Load() || ctx.Err() != nil {
 						t.Fatal("unrelated change poisoned session")
 					}
@@ -194,8 +195,15 @@ func TestMQTTStartupAdmissionRevision(t *testing.T) {
 					if state.Qos != 0 || state.TopicName != pub.topics.path("state/sensor.test000") {
 						t.Fatal("unchanged startup state missing")
 					}
+					want := "state/sensor.test001"
+					if kind == "changed" {
+						if last := readPipePublish(t, broker); last.Qos != 0 || last.TopicName != pub.topics.path(want) {
+							t.Fatal("unaffected startup entity missing")
+						}
+						want = "state/sensor.test000"
+					}
 					diff := readPipePublish(t, broker)
-					if diff.Qos != 1 || diff.TopicName != pub.topics.path("state/sensor.test001") {
+					if diff.Qos != 1 || diff.TopicName != pub.topics.path(want) || !bytes.Contains(diff.Payload, []byte(`"state":"22"`)) {
 						t.Fatal("new diff missing")
 					}
 					ackPipe(t, broker, diff)
@@ -331,7 +339,7 @@ func TestMQTTSnapshotPendingSocketWrite(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b),
-					stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: fence.Fence}
+					stateGate: make(chan struct{}, 1), sessionCtx: ctx, sessionCancel: cancel, fenceTransport: fence.Fence}
 				defer pub.closeClient(0)
 				job, stop := context.WithCancel(ctx)
 				defer stop()
@@ -362,6 +370,18 @@ func TestMQTTSnapshotPendingSocketWrite(t *testing.T) {
 					p.replace(v)
 				case "cancelFull":
 					stop()
+					synctest.Wait()
+					if client.disconnects.Load() != 0 || fence.conn.fenced.Load() {
+						t.Fatal("soft cancellation fenced a pending full state")
+					}
+					if msg := readPipePublish(t, broker); msg.Qos != 0 {
+						t.Fatal("missing last full state")
+					}
+					synctest.Wait()
+					if client.disconnects.Load() != 0 || ctx.Err() != nil || pub.queue.snapshot {
+						t.Fatal("pending full state not drained")
+					}
+					return
 				}
 				synctest.Wait()
 				if !fence.conn.fenced.Load() || ctx.Err() == nil || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
@@ -384,6 +404,7 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 					peers <- peer
 					return conn, nil
 				})
+				c := new(Connector)
 				var client *observedClient
 				newClient := func(o *mqtt.ClientOptions) mqtt.Client {
 					client = &observedClient{Client: mqtt.NewClient(o)}
@@ -394,11 +415,11 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 				go func() {
 					defer close(done)
 					if path == "retirement" {
-						if retireWithOptions(t.Context(), b, opts, newClient) {
+						if c.retireWithOptions(t.Context(), b, opts, newClient) {
 							t.Error("retirement succeeded without a handshake")
 						}
 					} else {
-						new(Connector).sessionWithOptions(t.Context(), b, opts, newClient)
+						c.sessionWithOptions(t.Context(), b, opts, newClient)
 					}
 				}()
 				// Withhold both CONNACKs. The fallback starts four seconds into
@@ -413,6 +434,9 @@ func TestMQTTConnectTimeoutFencesFallback(t *testing.T) {
 					}
 				}
 				<-done
+				if rows := c.history.status()["records"].([]mqttExit); len(rows) != 1 || rows[0].Trigger != "connect_timeout" || rows[0].Elapsed != 6000 || rows[0].Online {
+					t.Fatal("missing connect timeout diagnosis")
+				}
 				if time.Since(start) != 6*time.Second || client.disconnects.Load() != 1 || client.quiesce.Load() != 0 {
 					t.Fatal("handshake budget did not trigger immediate disconnect")
 				}

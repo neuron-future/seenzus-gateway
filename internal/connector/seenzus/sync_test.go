@@ -117,6 +117,9 @@ func (p *syncFixturePool) View() (pool.Snapshot, <-chan struct{}) {
 func (p *syncFixturePool) replace(s pool.Snapshot) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.replaceLocked(s)
+}
+func (p *syncFixturePool) replaceLocked(s pool.Snapshot) {
 	s.Generation = max(s.Generation, p.view.Generation)
 	if p.view.Ready && !s.Ready {
 		s.Generation++
@@ -285,19 +288,19 @@ func checkStates(t *testing.T, events []publication, n int, qos byte, source, id
 func TestMQTTCatalogFirstAndDiffs(t *testing.T) {
 	testSyncSession(t, fixtureSnapshot(538), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
 		first := m.take()
-		if len(first) != 52 || first[0].topic != "presence" || c.synced.Load() != 14 {
+		if len(first) != 14 || first[0].topic != "presence" || c.synced.Load() != 14 {
 			t.Fatal("expected presence, catalog, first batch", len(first))
 		}
 		checkCatalog(t, first[1], "startup_snapshot", "")
 		all := first[2:]
-		for i := 1; i <= 10; i++ {
-			time.Sleep(49 * time.Millisecond)
+		for i := 1; i <= 44; i++ {
+			time.Sleep(74 * time.Millisecond)
 			if len(m.take()) != 0 {
 				t.Fatal("batch pause too short")
 			}
 			time.Sleep(time.Millisecond)
 			batch := m.take()
-			if len(batch) != min(50, 538-i*50) {
+			if len(batch) != min(12, 538-i*12) {
 				t.Fatal("incorrect batch size", i, len(batch))
 			}
 			all = append(all, batch...)
@@ -314,10 +317,10 @@ func TestMQTTCatalogFirstAndDiffs(t *testing.T) {
 
 		// Hold the first wave just before a scheduled heartbeat. No later
 		// wave can start until the last token in this one has completed.
-		time.Sleep(29 * time.Second)
+		time.Sleep(26*time.Second + 200*time.Millisecond)
 		barrier := &syncToken{done: make(chan struct{})}
 		m.setHook(func(e publication) mqtt.Token {
-			if e.topic == "state/sensor.test015" {
+			if e.topic == "state/sensor.test003" {
 				return barrier
 			}
 			return nil
@@ -330,7 +333,7 @@ func TestMQTTCatalogFirstAndDiffs(t *testing.T) {
 		}
 		p.replace(v)
 		wave := m.take()
-		checkStates(t, wave, 16, 1, "ha_state_changed", "")
+		checkStates(t, wave, 4, 1, "ha_state_changed", "")
 		time.Sleep(500 * time.Millisecond)
 		beat := m.take()
 		if len(beat) != 1 || beat[0].topic != "presence" || beat[0].data["status"] != "online" || !beat[0].retained || beat[0].qos != 1 {
@@ -449,7 +452,7 @@ func TestMQTTCatalogCommandRevision(t *testing.T) {
 
 func TestMQTTFullSnapshotPreemption(t *testing.T) {
 	testSyncSession(t, fixtureSnapshot(538), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
-		time.Sleep(time.Second)
+		time.Sleep(4 * time.Second)
 		m.take()
 		// The first result is delayed past the next one. Its late ACK must
 		// not restart that older snapshot. Preempt between completed batches.
@@ -464,10 +467,16 @@ func TestMQTTFullSnapshotPreemption(t *testing.T) {
 			}
 			return nil
 		})
+		// Only one large result can be unconfirmed. Use a small result
+		// for the deliberately delayed ACK and restore the full inventory.
+		p.replace(fixtureSnapshot(1))
+		m.take()
 		delayed := m.get("late", "/api/states")
 		if delayed.acked.Load() || len(m.take()) != 1 {
 			t.Fatal("stream started before result ACK")
 		}
+		p.replace(fixtureSnapshot(538))
+		m.take()
 		old := m.get("old", "/api/states")
 		events := m.take()
 		if !old.acked.Load() || len(events) != 1+snapshotBatchSize || events[0].topic != "result/old" || events[0].qos != 1 || len(events[0].data["data"].([]any)) != 538 {
@@ -480,7 +489,12 @@ func TestMQTTFullSnapshotPreemption(t *testing.T) {
 		}
 		next := m.get("new", "/api/states")
 		events = m.take()
-		if !next.acked.Load() || len(events) != 51 || events[0].topic != "result/new" {
+		if len(events) != 1 {
+			t.Fatal("shared pacing bypassed")
+		}
+		time.Sleep(snapshotBatchPause)
+		events = append(events, m.take()...)
+		if !next.acked.Load() || len(events) != 13 || events[0].topic != "result/new" {
 			t.Fatal("old stream did not yield", len(events))
 		}
 		states := events[1:]
@@ -497,7 +511,7 @@ func TestMQTTFullSnapshotPreemption(t *testing.T) {
 			t.Fatal("missing entity result")
 		}
 		checkStates(t, reply[1:], 1, 1, "command", "single")
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(4 * time.Second)
 		checkStates(t, append(states, m.take()...), 538, 0, "full_snapshot", "new")
 		// Leave an uncompleted write in flight. Cleanup must cancel it and
 		// join the single stream worker without advancing the virtual clock.
@@ -575,7 +589,7 @@ func TestMQTTHeartbeatFailure(t *testing.T) {
 		}
 		time.Sleep(10 * time.Second)
 		events = m.take()
-		if !m.closed.Load() || len(events) != 1 || events[0].data["status"] != "offline" {
+		if !m.closed.Load() || len(events) != 0 {
 			t.Fatal("heartbeat timeout did not close session")
 		}
 	})
@@ -607,24 +621,24 @@ func TestMQTTLocalStateAttribution(t *testing.T) {
 func TestMQTTSnapshotFreshness(t *testing.T) {
 	for _, source := range []string{"startup_snapshot", "full_snapshot"} {
 		t.Run(source, func(t *testing.T) {
-			testSyncSession(t, fixtureSnapshot(55), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
+			testSyncSession(t, fixtureSnapshot(17), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
 				first := m.take()[2:]
 				id := ""
 				if source == "full_snapshot" {
-					time.Sleep(snapshotBatchPause)
+					time.Sleep(2 * snapshotBatchPause)
 					m.take()
 					id = "full"
 					m.get(id, "/api/states")
 					first = m.take()[1:]
 				}
-				checkStates(t, first, 50, 0, source, id)
+				checkStates(t, first, 12, 0, source, id)
 				captured := now()
 				// Same instant as the capture. Neither the timestamp nor the first
 				// revision check alone can distinguish these two versions.
-				v := fixtureSnapshot(55)
-				v.Devices[1].Entities[11].State = "22"
-				v.Devices[1].Entities[12].Attributes["brightness"] = 123
-				v.Devices[1].Entities = v.Devices[1].Entities[:15]
+				v := fixtureSnapshot(17)
+				v.Devices[0].Entities[12].State = "22"
+				v.Devices[0].Entities[13].Attributes["brightness"] = 123
+				v.Devices[0].Entities = v.Devices[0].Entities[:16]
 				p.replace(v)
 				early := m.take()
 				time.Sleep(snapshotBatchPause)
@@ -641,7 +655,7 @@ func TestMQTTSnapshotFreshness(t *testing.T) {
 						diffs = append(diffs, e)
 					case source:
 						unchanged = append(unchanged, e)
-						if e.data["ts"] != captured || (e.topic != "state/sensor.test052" && e.topic != "state/sensor.test053") {
+						if e.data["ts"] != captured || (e.topic != "state/sensor.test014" && e.topic != "state/sensor.test015") {
 							t.Fatal("stale entity or late timestamp", e.topic, e.data["ts"])
 						}
 					default:
@@ -665,8 +679,8 @@ func TestMQTTSnapshotFreshness(t *testing.T) {
 }
 
 func TestMQTTDelayedSnapshotCapture(t *testing.T) {
-	testSyncSession(t, fixtureSnapshot(52), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
-		time.Sleep(snapshotBatchPause)
+	testSyncSession(t, fixtureSnapshot(15), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
+		time.Sleep(2 * snapshotBatchPause)
 		m.take()
 		captured := now()
 		hold := &syncToken{done: make(chan struct{})}
@@ -679,7 +693,7 @@ func TestMQTTDelayedSnapshotCapture(t *testing.T) {
 		m.get("slow", "/api/states")
 		m.take()
 		time.Sleep(10 * time.Millisecond)
-		v := fixtureSnapshot(52)
+		v := fixtureSnapshot(15)
 		v.Devices[0].Entities[0].State = "22"
 		p.replace(v)
 		diff := m.take()
@@ -689,23 +703,24 @@ func TestMQTTDelayedSnapshotCapture(t *testing.T) {
 		}
 		close(hold.done)
 		first := m.take()
-		checkStates(t, first, 49, 0, "full_snapshot", "slow")
+		checkStates(t, first, 12, 0, "full_snapshot", "slow")
 		for _, e := range first {
 			if e.data["ts"] != captured || e.topic == diff[0].topic {
 				t.Fatal("late result revived old state")
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
-		v = fixtureSnapshot(52)
+		v = fixtureSnapshot(15)
 		v.Devices[0].Entities[0].State = "22"
-		v.Devices[1].Entities[11].State = "23"
+		v.Devices[0].Entities[13].State = "23"
 		p.replace(v)
 		checkStates(t, m.take(), 1, 1, "ha_state_changed", "")
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(65 * time.Millisecond)
 		last := m.take()
 		checkStates(t, last, 1, 0, "full_snapshot", "slow")
-		if last[0].topic != "state/sensor.test051" || last[0].data["ts"] != captured {
-			t.Fatal("old snapshot overtook a newer diff")
+
+		if last[0].topic != "state/sensor.test014" || last[0].data["ts"] != captured {
+			t.Fatal("stale state or wrong timestamp")
 		}
 		m.get("single", "/api/states/sensor.test000")
 		if got := m.take(); len(got) != 2 || got[1].data["ts"] != now() {
@@ -717,11 +732,11 @@ func TestMQTTDelayedSnapshotCapture(t *testing.T) {
 func TestMQTTStartupGeneration(t *testing.T) {
 	for _, observable := range []bool{true, false} {
 		t.Run(fmt.Sprintf("observable=%t", observable), func(t *testing.T) {
-			testSyncSession(t, fixtureSnapshot(51), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
-				checkStates(t, m.take()[2:], 50, 0, "startup_snapshot", "")
+			testSyncSession(t, fixtureSnapshot(13), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+				checkStates(t, m.take()[2:], 12, 0, "startup_snapshot", "")
 				time.Sleep(5 * time.Millisecond)
-				next := fixtureSnapshot(51)
-				next.Devices[1].Entities[11].State = "new"
+				next := fixtureSnapshot(13)
+				next.Devices[0].Entities[12].State = "new"
 				if observable {
 					p.replace(pool.Snapshot{})
 					got := m.take()
@@ -734,12 +749,17 @@ func TestMQTTStartupGeneration(t *testing.T) {
 				}
 				p.replace(next)
 				got := m.take()
-				if len(got) != 51 {
+				if len(got) != 1 {
+					t.Fatal("replacement catalog was not immediate")
+				}
+				time.Sleep(70 * time.Millisecond)
+				got = append(got, m.take()...)
+				if len(got) != 13 {
 					t.Fatalf("missing immediate restart, got %d publications", len(got))
 				}
 				checkCatalog(t, got[0], "startup_snapshot", "")
-				checkStates(t, got[1:], 50, 0, "startup_snapshot", "")
-				time.Sleep(45 * time.Millisecond)
+				checkStates(t, got[1:], 12, 0, "startup_snapshot", "")
+				time.Sleep(70 * time.Millisecond)
 				if len(m.take()) != 0 {
 					t.Fatal("old batch timer survived")
 				}
@@ -755,8 +775,8 @@ func TestMQTTStartupGeneration(t *testing.T) {
 }
 
 func TestMQTTEmptySnapshotPreemption(t *testing.T) {
-	testSyncSession(t, fixtureSnapshot(51), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
-		time.Sleep(snapshotBatchPause)
+	testSyncSession(t, fixtureSnapshot(13), func(t *testing.T, m *syncClient, p *syncFixturePool, _ *Connector) {
+		time.Sleep(2 * snapshotBatchPause)
 		m.take()
 		hold := &syncToken{done: make(chan struct{})}
 		m.setHook(func(e publication) mqtt.Token {
@@ -766,7 +786,7 @@ func TestMQTTEmptySnapshotPreemption(t *testing.T) {
 			return nil
 		})
 		m.get("old", "/api/states")
-		checkStates(t, m.take()[1:], 50, 0, "full_snapshot", "old")
+		checkStates(t, m.take()[1:], 12, 0, "full_snapshot", "old")
 		late := m.get("late", "/api/states")
 		m.take()
 		p.replace(fixtureSnapshot(0))
@@ -778,7 +798,7 @@ func TestMQTTEmptySnapshotPreemption(t *testing.T) {
 		}
 		// Restore identical entities so revision filtering alone cannot hide a
 		// missing cancellation or an out-of-order ACK.
-		p.replace(fixtureSnapshot(51))
+		p.replace(fixtureSnapshot(13))
 		m.take()
 		close(hold.done)
 		time.Sleep(snapshotBatchPause)
@@ -1075,11 +1095,25 @@ func TestMQTTReplacementPreservesPreCaptureReadback(t *testing.T) {
 	testReadbackAcrossInvalidation(t, false)
 }
 
+type pausedCapture struct {
+	*syncFixturePool
+	pause   atomic.Bool
+	release chan struct{}
+}
+
+func (p *pausedCapture) View() (pool.Snapshot, <-chan struct{}) {
+	v, rev := p.syncFixturePool.View()
+	if p.pause.CompareAndSwap(true, false) {
+		<-p.release
+	}
+	return v, rev
+}
+
 func testReadbackAcrossInvalidation(t *testing.T, tombstone bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		v := fixtureSnapshot(2)
-		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		p := &pausedCapture{syncFixturePool: &syncFixturePool{view: v, changed: make(chan struct{})}, release: make(chan struct{})}
 		m := &syncClient{base: "fixture"}
 		pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1104,24 +1138,28 @@ func testReadbackAcrossInvalidation(t *testing.T, tombstone bool) {
 		})
 		if tombstone {
 			p.replace(pool.Snapshot{})
+			got := m.take()
+			if len(got) != 1 || got[0].topic != "catalog" || got[0].data != nil {
+				t.Fatal("missing tombstone")
+			}
+			p.replace(v)
+			readback(1)
+			close(hold.done)
 		} else {
-			// Keep the old generation's structural PUBACK outstanding until
-			// the next generation has already confirmed a readback.
+			// Pause the old sync pass before it acquires the catalog lock.
+			// A *handed off* old catalog would require a hard fence on invalidation.
+			p.pause.Store(true)
 			changed := fixtureSnapshot(2)
 			changed.Devices[0].Name = "Renamed"
 			p.replace(changed)
+			synctest.Wait()
+			p.replace(pool.Snapshot{})
+			p.replace(v)
+			readback(1)
+			close(hold.done)
+			close(p.release)
 		}
 		got := m.take()
-		if len(got) != 1 || got[0].topic != "catalog" || (got[0].data == nil) != tombstone {
-			t.Fatal("expected delayed catalog acknowledgement")
-		}
-		if !tombstone {
-			p.replace(pool.Snapshot{})
-		}
-		p.replace(v)
-		readback(1)
-		close(hold.done)
-		got = m.take()
 		if len(got) != 2 {
 			t.Fatal("unexpected restart publications", len(got))
 		}
@@ -1242,8 +1280,12 @@ func TestMQTTDiffRevisionAfterCatalog(t *testing.T) {
 				case "offline":
 					next = pool.Snapshot{}
 				}
-				p.replace(next)
+				// Make the completed ACK and new view visible together. A
+				// still unconfirmed publication is tested separately.
+				p.mu.Lock()
+				p.replaceLocked(next)
 				close(hold.done)
+				p.mu.Unlock()
 				got = m.take()
 				if m.closed.Load() || !c.connected.Load() {
 					t.Fatal("clean revision disconnected session")
