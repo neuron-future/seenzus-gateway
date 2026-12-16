@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -22,34 +23,59 @@ const (
 
 type poolView struct {
 	pool.Snapshot
-	revision   <-chan struct{}
-	capturedAt string
+	revision        <-chan struct{}
+	capturedAt      string
+	capturedAtMilli int64
+	capturedSeq     uint64
 }
 
 func captureView(p devicePool) poolView {
-	at := now()
+	at := time.Now().UTC()
 	v, changed := p.View()
-	return poolView{v, changed, at}
+	return poolView{Snapshot: v, revision: changed, capturedAt: at.Format(time.RFC3339Nano), capturedAtMilli: at.UnixMilli()}
+}
+
+func (p *sessionPublisher) captureView() poolView {
+	seq := p.stateSeq.Load()
+	v := captureView(p.connector.pool)
+	v.capturedSeq = seq
+	return v
 }
 
 type stateSnapshot struct {
-	entities   []pool.Entity
-	generation uint64
-	revision   <-chan struct{}
-	capturedAt string
-	live       map[string]pool.Entity
+	entities        []pool.Entity
+	generation      uint64
+	revision        <-chan struct{}
+	capturedAt      string
+	capturedAtMilli int64
+	capturedSeq     uint64
+	live            map[string]pool.Entity
 }
 
 func (v poolView) states(entities []pool.Entity) stateSnapshot {
-	return stateSnapshot{entities: entities, generation: v.Generation, revision: v.revision, capturedAt: v.capturedAt}
+	return stateSnapshot{entities: entities, generation: v.Generation, revision: v.revision, capturedAt: v.capturedAt, capturedAtMilli: v.capturedAtMilli, capturedSeq: v.capturedSeq}
+}
+
+type committedState struct {
+	seq     uint64
+	entity  pool.Entity
+	source  string
+	tsMilli int64
 }
 
 type sessionPublisher struct {
+	sessionCancel  context.CancelFunc
+	disconnectOnce sync.Once
+	abandoned      atomic.Bool
+
 	connector *Connector
 	client    mqtt.Client
 	binding   Binding
 	topics    topics
 	stateGate chan struct{}
+	// Writers hold stateGate. Capture can sample the sequence without blocking on MQTT.
+	stateSeq  atomic.Uint64
+	committed map[string]committedState
 
 	catalogMu         sync.Mutex
 	lastCatalogDigest string
@@ -68,7 +94,7 @@ func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, sou
 	}
 	select {
 	case <-snap.revision:
-		next := captureView(p.connector.pool)
+		next := p.captureView()
 		if next.Ready && next.Generation != snap.Generation {
 			force = true
 			if source != "command" {
@@ -81,7 +107,7 @@ func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, sou
 	topic := p.topics.path("catalog")
 	if !snap.Ready {
 		if force || !p.catalogCleared {
-			if !publishBytes(ctx, p.client, topic, true, []byte{}) {
+			if !p.publishBytes(ctx, topic, true, []byte{}) {
 				return snap, false
 			}
 			p.lastCatalogDigest = ""
@@ -97,7 +123,7 @@ func (p *sessionPublisher) retainCatalog(ctx context.Context, snap poolView, sou
 	if payload == nil {
 		payload = catalog(p.binding, snap.Snapshot, source, msgID)
 	}
-	if !publish(ctx, p.client, topic, true, payload) {
+	if !p.publish(ctx, topic, true, payload) {
 		return snap, false
 	}
 	p.lastCatalogDigest = digest
@@ -113,7 +139,7 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 	var previous map[string]pool.Entity
 	var lastGeneration uint64
 	for ctx.Err() == nil {
-		v := captureView(p.connector.pool)
+		v := p.captureView()
 		restart := previous != nil && v.Ready && v.Generation != lastGeneration
 		source := "registry_update"
 		if previous == nil || restart || !v.Ready {
@@ -123,8 +149,25 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 		if !ok {
 			return
 		}
-		if !v.Ready || v.Generation != lastGeneration {
+		if !v.Ready || (previous != nil && v.Generation != lastGeneration) {
 			previous = nil
+			// The tombstone or replacement catalog is already confirmed. Do not
+			// delay invalidation behind another state publisher.
+			if !p.lockState(ctx) {
+				return
+			}
+			if !v.Ready || p.stateSeq.Load() == v.capturedSeq {
+				p.committed = nil
+			} else {
+				// A command may have confirmed a new value while the replacement
+				// catalog waited for PUBACK. Retire only the pre-capture records.
+				for id, prev := range p.committed {
+					if prev.seq <= v.capturedSeq {
+						delete(p.committed, id)
+					}
+				}
+			}
+			<-p.stateGate
 		}
 		lastGeneration = v.Generation
 		if v.Ready {
@@ -172,30 +215,44 @@ func (p *sessionPublisher) lockState(ctx context.Context) bool {
 }
 
 func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source, id string) pendingPublish {
+	if local := p.connector.local.Load(); id == "" && local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
+		source = "command"
+	}
 	if !p.lockState(ctx) {
 		return pendingPublish{}
 	}
-	return p.sendLocked(ctx, e, source, id, "", 1)
+	defer func() { <-p.stateGate }()
+	at := time.Now().UTC()
+	sent := p.sendLocked(ctx, e, source, id, at.Format(time.RFC3339Nano), 1, nil)
+	if sent.token != nil && sent.token.Error() == nil {
+		if p.committed == nil {
+			p.committed = make(map[string]committedState)
+		}
+		p.committed[e.ID] = committedState{seq: p.stateSeq.Add(1), entity: e, source: source, tsMilli: at.UnixMilli()}
+	}
+	return sent
 }
 
-func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source, id, ts string, qos byte) pendingPublish {
-	return admit(ctx, func() mqtt.Token {
-		defer func() { <-p.stateGate }()
-		if ctx.Err() != nil || !p.client.IsConnectionOpen() {
-			return nil
-		}
-		if local := p.connector.local.Load(); id == "" && local != nil && local.commandStateContext(ctx, e.ID, e.State, e.LastUpdated) {
-			source = "command"
-		}
-		if ts == "" {
-			ts = now()
-		}
-		raw, err := json.Marshal(stateAt(p.binding, e, source, id, ts))
-		if err != nil || ctx.Err() != nil {
-			return nil
-		}
-		return p.client.Publish(p.topics.path("state/"+e.ID), qos, false, raw)
+func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source, id, ts string, qos byte, revision <-chan struct{}) pendingPublish {
+	if ctx.Err() != nil || !p.client.IsConnectionOpen() {
+		return pendingPublish{}
+	}
+	raw, err := json.Marshal(stateAt(p.binding, e, source, id, ts))
+	if err != nil {
+		return pendingPublish{}
+	}
+	topic := p.topics.path("state/" + e.ID)
+	return p.admit(ctx, revision, func() mqtt.Token {
+		return p.client.Publish(topic, qos, false, raw)
 	})
+}
+
+// A REST readback may precede its WebSocket event. The consumer compares
+// timestamps at millisecond precision, so equality cannot break that tie.
+func (p *sessionPublisher) superseded(s *stateSnapshot, e pool.Entity) bool {
+	prev, ok := p.committed[e.ID]
+	return ok && (prev.source == "command" || prev.tsMilli >= s.capturedAtMilli ||
+		(s.capturedSeq > 0 && prev.seq > s.capturedSeq)) && !reflect.DeepEqual(prev.entity, e)
 }
 
 // Refresh only after a revision signal. Invalidation retires the entire
@@ -240,6 +297,70 @@ func (s *stateSnapshot) wait(ctx context.Context, p devicePool, token mqtt.Token
 	}
 }
 
+func (s *stateSnapshot) unchanged(e pool.Entity) bool {
+	if s.live == nil {
+		return true
+	}
+	live, ok := s.live[e.ID]
+	return ok && reflect.DeepEqual(live, e)
+}
+
+// LAN matching and gate acquisition can both block. A revision interrupts
+// either wait. Never hold the state gate while waiting for local attribution.
+func (p *sessionPublisher) snapshotEntity(ctx context.Context, s *stateSnapshot, e pool.Entity, source, id string) bool {
+	for ctx.Err() == nil {
+		select {
+		case <-s.revision:
+			if !s.refresh(p.connector.pool) {
+				return false
+			}
+		default:
+		}
+		if !s.unchanged(e) {
+			return true
+		}
+		if local := p.connector.local.Load(); source == "startup_snapshot" && local != nil {
+			matched, woke := local.commandStateAbort(ctx, s.revision, e.ID, e.State, e.LastUpdated)
+			if woke {
+				continue
+			}
+			if matched {
+				source = "command"
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.revision:
+			continue
+		case p.stateGate <- struct{}{}:
+		}
+		select {
+		case <-s.revision:
+			<-p.stateGate
+			continue
+		default:
+		}
+		if p.superseded(s, e) {
+			<-p.stateGate
+			return true
+		}
+		sent := p.sendLocked(ctx, e, source, id, s.capturedAt, 0, s.revision)
+		<-p.stateGate
+		if sent.token == nil {
+			// The pool may have changed while encoding, before entering Publish.
+			select {
+			case <-s.revision:
+				continue
+			default:
+				return false
+			}
+		}
+		return s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline))
+	}
+	return false
+}
+
 // QoS 0 snapshots are best effort. A failed write stops this stream, not a
 // healthy connection. Updated entities are covered by the QoS 1 diff.
 func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source, id string) {
@@ -247,25 +368,7 @@ func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source
 		if i > 0 && i%snapshotBatchSize == 0 && !s.wait(ctx, p.connector.pool, nil, snapshotBatchPause) {
 			return
 		}
-		if !p.lockState(ctx) {
-			return
-		}
-		select {
-		case <-s.revision:
-			if !s.refresh(p.connector.pool) {
-				<-p.stateGate
-				return
-			}
-		default:
-		}
-		if s.live != nil {
-			if live, ok := s.live[e.ID]; !ok || !reflect.DeepEqual(live, e) {
-				<-p.stateGate
-				continue
-			}
-		}
-		sent := p.sendLocked(ctx, e, source, id, s.capturedAt, 0)
-		if sent.token == nil || !s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline)) {
+		if !p.snapshotEntity(ctx, &s, e, source, id) {
 			return
 		}
 	}

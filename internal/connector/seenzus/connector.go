@@ -378,11 +378,9 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
 			return cleanupPending()
 		}
-		defer m.Disconnect(100)
-		for _, name := range []string{"catalog", "presence"} {
-			if !publishBytes(ctx, m, routes(b).path(name), true, []byte{}) {
-				return cleanupPending()
-			}
+		pub := &sessionPublisher{client: m, topics: routes(b)}
+		if !pub.retire(ctx) {
+			return cleanupPending()
 		}
 	}
 	if config.WritePrivate(c.root, pairingFile, pairingSession{}) != nil || c.synchronizeIndex(Binding{}) != nil || config.WritePrivate(c.root, bindingFile, Binding{}) != nil {
@@ -420,43 +418,105 @@ func (p pendingPublish) wait(ctx context.Context) bool {
 	}
 }
 
-// Paho's synchronous admission ignores context cancellation. Its own 4s
-// WriteTimeout bounds abandoned calls. Admission and PUBACK share one budget.
-func admit(ctx context.Context, send func() mqtt.Token) pendingPublish {
+func (p *sessionPublisher) retire(ctx context.Context) bool {
+	defer p.closeClient(100)
+	for _, name := range []string{"catalog", "presence"} {
+		if !p.publishBytes(ctx, p.topics.path(name), true, []byte{}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *sessionPublisher) closeClient(quiesce uint) {
+	p.disconnectOnce.Do(func() {
+		if p.abandoned.Load() {
+			quiesce = 0
+		}
+		p.client.Disconnect(quiesce)
+	})
+}
+
+func (p *sessionPublisher) abandon() {
+	if p.abandoned.CompareAndSwap(false, true) {
+		if p.sessionCancel != nil {
+			p.sessionCancel()
+		}
+		p.closeClient(0)
+	}
+}
+
+// Paho cannot withdraw a blocked Publish. Only cancellation during that call
+// poisons the transport. A returned token belongs to the normal ACK phase.
+func (p *sessionPublisher) admit(ctx context.Context, revision <-chan struct{}, send func() mqtt.Token) pendingPublish {
 	deadline := time.Now().Add(publishTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
+	if ctx.Err() != nil || p.abandoned.Load() || !time.Now().Before(deadline) {
+		return pendingPublish{}
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
+	const (
+		waiting = iota
+		publishing
+		returned
+		canceled
+	)
+	var phase atomic.Int32
 	result := make(chan mqtt.Token, 1)
-	go func() { result <- send() }()
+	go func() {
+		select {
+		case <-revision:
+			result <- nil
+			return
+		default:
+		}
+		if ctx.Err() != nil || p.abandoned.Load() || !time.Now().Before(deadline) {
+			result <- nil
+			return
+		}
+		if !phase.CompareAndSwap(waiting, publishing) {
+			return
+		}
+		token := send()
+		phase.Store(returned)
+		result <- token
+	}()
 	select {
 	case <-ctx.Done():
 	case <-timer.C:
 	case token := <-result:
 		return pendingPublish{token, deadline}
 	}
+	// If admission has not started, revoke permission to enter Paho. If
+	// Publish returned before cancellation, do not disconnect a healthy client.
+	switch phase.Swap(canceled) {
+	case publishing:
+		p.abandon()
+	case returned:
+		return pendingPublish{<-result, deadline}
+	}
 	return pendingPublish{}
 }
 
-func publishBytes(ctx context.Context, m mqtt.Client, topic string, retained bool, raw []byte) bool {
+func (p *sessionPublisher) publishBytes(ctx context.Context, topic string, retained bool, raw []byte) bool {
+	return p.admit(ctx, nil, func() mqtt.Token { return p.client.Publish(topic, 1, retained, raw) }).wait(ctx)
+}
+
+func (p *sessionPublisher) publish(ctx context.Context, topic string, retained bool, v any) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	return admit(ctx, func() mqtt.Token { return m.Publish(topic, 1, retained, raw) }).wait(ctx)
+	raw, err := json.Marshal(v)
+	return err == nil && p.publishBytes(ctx, topic, retained, raw)
 }
 
 func publish(ctx context.Context, m mqtt.Client, topic string, retained bool, v any) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	p, e := json.Marshal(v)
-	if e != nil {
-		return false
-	}
-	return publishBytes(ctx, m, topic, retained, p)
+	return (&sessionPublisher{client: m}).publish(ctx, topic, retained, v)
 }
+
 func mqttURL(b Binding) string {
 	u := endpoint(b.Broker)
 	switch u.Scheme {
@@ -536,26 +596,38 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
 		return
 	}
+	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel}
 	var workers sync.WaitGroup
+	var refusing sync.Mutex
 	defer func() {
 		cancel()
 		workers.Wait()
-		if m.IsConnectionOpen() {
+		// An ordered callback runs outside workers. Finish any outstanding
+		// admission before deciding whether this client can publish offline.
+		refusing.Lock()
+		refusing.Unlock()
+		if !pub.abandoned.Load() && m.IsConnectionOpen() {
 			off, done := context.WithTimeout(context.Background(), time.Second)
-			publish(off, m, t.path("presence"), true, c.presence(b, "offline"))
+			pub.publish(off, t.path("presence"), true, c.presence(b, "offline"))
 			done()
 		}
-		m.Disconnect(100)
+		pub.closeClient(100)
 	}()
 	refuse := func(r refusal) {
+		refusing.Lock()
+		if ctx.Err() != nil {
+			refusing.Unlock()
+			return
+		}
 		c.errors.Add(1)
 		raw, _ := json.Marshal(result(b, r.id, outcome{Status: r.status, Error: r.reason}))
 		// Publish hands the small QoS-1 reply to Paho's writer with a bounded
 		// write timeout. Waiting for PUBACK in this ordered callback would block
 		// the reader that must receive it. The original command was not executed.
-		token := admit(ctx, func() mqtt.Token {
+		token := pub.admit(ctx, nil, func() mqtt.Token {
 			return m.Publish(t.path("result/"+r.id), 1, false, raw)
 		}).token
+		refusing.Unlock()
 		if token == nil {
 			cancel()
 			return
@@ -596,7 +668,6 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	if !wait(ctx, m.Subscribe(t.path("command/+"), 1, handler)) {
 		return
 	}
-	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1)}
 	stream := snapshotStream{pending: make(chan snapshotJob, 1)}
 	workers.Go(func() {
 		for {
@@ -625,16 +696,18 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 					if ctx.Err() != nil {
 						return
 					}
+					seq := pub.stateSeq.Load()
 					id, r := c.handleCommand(ctx, b, item)
 					if r.Status >= 400 {
 						c.errors.Add(1)
 					}
-					if !publish(ctx, m, t.path("result/"+id), false, result(b, id, r.outcome)) {
+					if !pub.publish(ctx, t.path("result/"+id), false, result(b, id, r.outcome)) {
 						cancel()
 						return
 					}
 					item.ack()
 					if r.fullSnapshotReady {
+						r.fullSnapshot.capturedSeq = seq
 						stream.replace(ctx, item.sequence, id, r.fullSnapshot)
 					}
 					if r.catalog != nil {
@@ -660,7 +733,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 				case <-ctx.Done():
 					return
 				case <-changes:
-					if !publish(ctx, m, t.path("state/auth_session_changed"), false, object{}) {
+					if !pub.publish(ctx, t.path("state/auth_session_changed"), false, object{}) {
 						cancel()
 						return
 					}
@@ -669,7 +742,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 		}()
 	}
 	online := func() bool {
-		ok := publish(ctx, m, t.path("presence"), true, c.presence(b, "online"))
+		ok := pub.publish(ctx, t.path("presence"), true, c.presence(b, "online"))
 		if ok {
 			c.lastHeartbeat.Store(time.Now().Unix())
 		}
@@ -677,7 +750,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	}
 	// Remove any catalog retained by an earlier connection before advertising
 	// the bridge online when the engine has not yet supplied a complete snapshot.
-	if initial := captureView(c.pool); !initial.Ready {
+	if initial := pub.captureView(); !initial.Ready {
 		if _, ok := pub.retainCatalog(ctx, initial, "startup_snapshot", "", false, nil); !ok {
 			return
 		}
@@ -706,7 +779,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 		go func() {
 			defer workers.Done()
 			s.flush(ctx, func(v localReceipt) bool {
-				return publish(ctx, m, t.path("state/lan_control"), false, v)
+				return pub.publish(ctx, t.path("state/lan_control"), false, v)
 			})
 		}()
 	}

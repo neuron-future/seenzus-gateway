@@ -844,3 +844,213 @@ func TestMQTTCancelWhileMatchingLocalCommand(t *testing.T) {
 		// Session cleanup must join without a response from the LAN request.
 	})
 }
+
+func TestMQTTInvalidationBeforeAdmission(t *testing.T) {
+	for _, stage := range []string{"local", "gate"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := fixtureSnapshot(1)
+				e := &v.Devices[0].Entities[0]
+				e.LastUpdated = "pending"
+				poolStub := &syncFixturePool{view: v, changed: make(chan struct{})}
+				c := &Connector{pool: poolStub}
+				client := &syncClient{base: "fixture"}
+				pub := &sessionPublisher{connector: c, client: client, topics: topics{base: client.base}, stateGate: make(chan struct{}, 1)}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				attempt := &localAttempt{entity: e.ID, state: e.State, updated: e.LastUpdated, until: time.Now().Add(time.Minute), done: make(chan struct{})}
+				if stage == "local" {
+					local := newLocalServer(ctx, c, Binding{})
+					local.commands["pending"] = attempt
+					c.local.Store(local)
+				} else {
+					pub.stateGate <- struct{}{}
+				}
+				start := time.Now()
+				go pub.syncPool(ctx)
+				got := client.take()
+				if len(got) != 1 {
+					t.Fatal("startup did not block before admission")
+				}
+				checkCatalog(t, got[0], "startup_snapshot", "")
+				if stage == "local" && len(pub.stateGate) != 0 {
+					t.Fatal("LAN attribution held gate")
+				}
+				poolStub.replace(pool.Snapshot{})
+				got = client.take()
+				if len(got) != 1 || got[0].topic != "catalog" || !got[0].retained || got[0].data != nil || !time.Now().Equal(start) {
+					t.Fatal("missing immediate tombstone during invalidation")
+				}
+				if stage == "local" {
+					close(attempt.done)
+				} else {
+					<-pub.stateGate
+				}
+				if len(client.take()) != 0 || client.closed.Load() {
+					t.Fatal("old startup survived or clean session was abandoned")
+				}
+			})
+		})
+	}
+}
+
+func TestMQTTLocalAttributionRevision(t *testing.T) {
+	testSyncSession(t, pool.Snapshot{}, func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		m.take()
+		v := fixtureSnapshot(1)
+		e := &v.Devices[0].Entities[0]
+		e.LastUpdated = "old"
+		local := newLocalServer(t.Context(), c, Binding{})
+		a := &localAttempt{entity: e.ID, state: e.State, until: time.Now().Add(time.Minute), done: make(chan struct{})}
+		local.commands["pending"] = a
+		c.local.Store(local)
+		p.replace(v)
+		if len(m.take()) != 1 {
+			t.Fatal("expected LAN wait")
+		}
+		p.replace(v)
+		if len(m.take()) != 0 {
+			t.Fatal("matching state skipped LAN attribution")
+		}
+		next := fixtureSnapshot(1)
+		next.Devices[0].Entities[0].State = "22"
+		p.replace(next)
+		events := m.take()
+		checkStates(t, events, 1, 1, "ha_state_changed", "")
+		if events[0].data["state"] != "22" {
+			t.Fatal("outdated value survived")
+		}
+		close(a.done)
+		if len(m.take()) != 0 {
+			t.Fatal("late LAN response sent stale value")
+		}
+	})
+}
+
+func TestMQTTCommandReadbackFence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := fixtureSnapshot(1)
+		old := v.Devices[0].Entities[0]
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go pub.syncPool(ctx)
+		m.take()
+		before := captureView(p).states([]pool.Entity{old})
+		confirmed := old
+		confirmed.State = "22"
+		if !pub.sendState(ctx, confirmed, "command", "service").wait(ctx) {
+			t.Fatal("REST confirmation failed")
+		}
+		checkStates(t, m.take(), 1, 1, "command", "service")
+		pub.snapshot(ctx, before, "full_snapshot", "same")
+		time.Sleep(time.Millisecond)
+		pub.snapshot(ctx, pub.captureView().states([]pool.Entity{old}), "full_snapshot", "later")
+		if len(m.take()) != 0 {
+			t.Fatal("stale pool covered command readback")
+		}
+		next := fixtureSnapshot(1)
+		next.Devices[0].Entities[0] = confirmed
+		p.replace(next)
+		checkStates(t, m.take(), 1, 1, "ha_state_changed", "")
+		pub.snapshot(ctx, pub.captureView().states([]pool.Entity{confirmed}), "full_snapshot", "current")
+		checkStates(t, m.take(), 1, 0, "full_snapshot", "current")
+
+		// Verify both ordering rules without a command or a revision to help.
+		stale := pub.captureView().states([]pool.Entity{confirmed})
+		if !pub.sendState(ctx, old, "ha_state_changed", "").wait(ctx) {
+			t.Fatal("diff failed")
+		}
+		m.take()
+		atSameMillisecond := stale
+		atSameMillisecond.capturedSeq = 0
+		pub.snapshot(ctx, atSameMillisecond, "full_snapshot", "same")
+		stale.capturedAtMilli++ // Even after a backwards clock adjustment, sequence wins.
+		pub.snapshot(ctx, stale, "full_snapshot", "seq")
+		if len(m.take()) != 0 {
+			t.Fatal("same millisecond or later sequence ignored")
+		}
+
+		// Keep the conflicting REST value while the next generation restores 21.
+		pub.sendState(ctx, confirmed, "command", "service2").wait(ctx)
+		m.take()
+		v.Generation++
+		p.replace(v)
+		restart := m.take()
+		if len(restart) != 2 {
+			t.Fatal("previous generation suppressed restart")
+		}
+		checkCatalog(t, restart[0], "startup_snapshot", "")
+		checkStates(t, restart[1:], 1, 0, "startup_snapshot", "")
+		if restart[1].data["state"] != "21" || len(pub.committed) != 0 {
+			t.Fatal("old command crossed generations")
+		}
+	})
+}
+
+func TestMQTTPreAdmissionCancellationKeepsSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := fixtureSnapshot(1)
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		stream := snapshotStream{pending: make(chan snapshotJob, 1)}
+		stream.replace(t.Context(), 1, "old", pub.captureView().states(v.Devices[0].Entities))
+		old := <-stream.pending
+		pub.stateGate <- struct{}{}
+		go pub.snapshot(old.ctx, old.snapshot, "full_snapshot", old.id)
+		synctest.Wait()
+		stream.replace(t.Context(), 2, "empty", stateSnapshot{})
+		synctest.Wait()
+		<-pub.stateGate
+		if len(m.take()) != 0 || pub.abandoned.Load() || m.closed.Load() {
+			t.Fatal("clean cancellation poisoned the session")
+		}
+		pub.snapshot(t.Context(), old.snapshot, "full_snapshot", "new")
+		checkStates(t, m.take(), 1, 0, "full_snapshot", "new")
+	})
+}
+
+func TestMQTTReadbackDuringGenerationChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := fixtureSnapshot(2)
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go pub.syncPool(ctx)
+		m.take()
+		send := func(index int) {
+			e := v.Devices[0].Entities[index]
+			e.State = "22"
+			if !pub.sendState(ctx, e, "command", "service").wait(ctx) {
+				t.Fatal("readback was not admitted")
+			}
+			checkStates(t, m.take(), 1, 1, "command", "service")
+		}
+		send(0)
+		hold := &syncToken{done: make(chan struct{})}
+		m.hook = func(e publication) mqtt.Token {
+			if e.topic == "catalog" {
+				return hold
+			}
+			return nil
+		}
+		v.Generation++
+		p.replace(v)
+		got := m.take()
+		if len(got) != 1 || got[0].topic != "catalog" {
+			t.Fatal("missing generation change")
+		}
+		send(1)
+		close(hold.done)
+		got = m.take()
+		checkStates(t, got, 1, 0, "startup_snapshot", "")
+		if got[0].data["entityId"] != v.Devices[0].Entities[0].ID {
+			t.Fatal("generation reset lost the post-capture command")
+		}
+	})
+}
