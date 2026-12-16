@@ -18,6 +18,44 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func TestStaleFlowWrites(t *testing.T) {
+	root := t.TempDir()
+	const key = "connect/demo/req"
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	before := sessions{key: {FlowID: "old", Domain: "demo"}}
+	if err := config.WritePrivate(root, "flows.json", before); err != nil {
+		t.Fatal(err)
+	}
+	replacement := session{FlowID: "replacement", Domain: "demo"}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/old" {
+			t.Error("unexpected request")
+		}
+		_, err := registry(root, func(state sessions) (bool, error) {
+			state[key] = replacement
+			return true, nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer api.Close()
+	c := engine.New(root, "", api.Listener.Addr().(*net.TCPAddr).Port, 0)
+	if err := Abort(t.Context(), c, Target{Action: "connect", Domain: "demo", RequestID: "req"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveFlow(t.Context(), root, before, key, nil); err == nil {
+		t.Fatal("stale request removed the new owner")
+	}
+	state, err := registry(root, nil)
+	if s := state[key]; err != nil || s.FlowID != replacement.FlowID || s.Abandoned {
+		t.Fatal("old DELETE rewrote the new owner", err)
+	}
+}
+
 func TestLateCreateOwnership(t *testing.T) {
 	root := t.TempDir()
 	const live = "connect/new/newreq"

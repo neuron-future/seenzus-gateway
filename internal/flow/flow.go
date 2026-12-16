@@ -41,10 +41,8 @@ type sessions map[string]session
 func RequestEntry(ctx context.Context, c *engine.Client, domain, key string, verifyPending func() (map[string]any, error)) (string, error) {
 	c.FlowMu.Lock()
 	defer c.FlowMu.Unlock()
-	var saved sessions
-	if err := config.ReadPrivate(c.Root, "flows.json", &saved); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
+	saved, err := registry(c.Root, nil)
+	if err != nil {
 		return "", err
 	}
 	name := "connect/" + domain + "/" + key
@@ -77,8 +75,7 @@ func RequestEntry(ctx context.Context, c *engine.Client, domain, key string, ver
 	}
 	s.EntryID = id
 	s.Completed = true
-	saved[name] = s
-	if err = config.WritePrivate(c.Root, "flows.json", saved); err != nil {
+	if err = saveFlow(ctx, c.Root, saved, name, &s); err != nil {
 		return "", err
 	}
 	if err = removePrompt(c, s.FlowID); err != nil {
@@ -202,12 +199,9 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		}
 		return map[string]any{"removed": id}, nil
 	}
-	state := sessions{}
-	if err := config.ReadPrivate(c.Root, "flows.json", &state); err != nil && !errors.Is(err, os.ErrNotExist) {
+	state, err := registry(c.Root, nil)
+	if err != nil {
 		return nil, err
-	}
-	if state == nil {
-		state = sessions{}
 	}
 	domain := str(args, "domain")
 	if domain == "" && action == "connect" {
@@ -270,7 +264,6 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		return nil, required("Supply a valid integration domain")
 	}
 	var current any
-	var err error
 	if !managed && reserved(key) {
 		return nil, required("This configuration session belongs to a companion service")
 	}
@@ -314,8 +307,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			if entry != "" {
 				saved.EntryID = entry
 				saved.Completed = true
-				state[key] = saved
-				if e = config.WritePrivate(c.Root, "flows.json", state); e != nil {
+				if e = saveFlow(ctx, c.Root, state, key, &saved); e != nil {
 					return nil, e
 				}
 				if e = removePrompt(c, flowID); e != nil {
@@ -328,8 +320,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			// A lost final response may have already created the entry.
 			// Never repeat a keyed submission when its outcome is ambiguous.
 			if action == "reauth" && requestKey == "" || strings.HasSuffix(key, "/") {
-				delete(state, key)
-				if err = config.WritePrivate(c.Root, "flows.json", state); err != nil {
+				if err = saveFlow(ctx, c.Root, state, key, nil); err != nil {
 					return nil, err
 				}
 			}
@@ -397,9 +388,8 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		return nil, config.NewError(3, "flow_expired", "This authorization request is no longer active")
 	}
 	saved = session{FlowID: flowID, Domain: domain, EntryID: id, Before: saved.Before, BrowserReauth: saved.BrowserReauth || action == "reauth" && browserReauth(ctx, id, requestKey)}
-	state[key] = saved
 	if !IsProgressCheck(ctx) {
-		if err = config.WritePrivate(c.Root, "flows.json", state); err != nil {
+		if err = saveFlow(ctx, c.Root, state, key, &saved); err != nil {
 			return nil, err
 		}
 	}
@@ -477,13 +467,12 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			saved.Completed = true
 			break
 		}
+		var retired *session
 		if requestKey != "" {
 			saved.Abandoned = true
-			state[key] = saved
-		} else {
-			delete(state, key)
+			retired = &saved
 		}
-		if e := config.WritePrivate(c.Root, "flows.json", state); e != nil {
+		if e := saveFlow(ctx, c.Root, state, key, retired); e != nil {
 			return nil, e
 		}
 		return map[string]any{"type": "abort", "reason": code(str(m, "reason"))}, config.NewError(1, "flow_aborted", "The engine ended this configuration flow")
@@ -499,8 +488,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	if !identifier.MatchString(saved.EntryID) {
 		return nil, errors.New("engine did not return a config entry ID")
 	}
-	state[key] = saved
-	if err = config.WritePrivate(c.Root, "flows.json", state); err != nil {
+	if err = saveFlow(ctx, c.Root, state, key, &saved); err != nil {
 		return nil, err
 	}
 	if err = removePrompt(c, flowID); err != nil {

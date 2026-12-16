@@ -22,12 +22,14 @@ import (
 )
 
 func TestRemoteCancelDuringCreate(t *testing.T) {
-	for _, mode := range []string{"late", "timeout"} {
+	for _, mode := range []string{"late", "slow-replacement", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			const path = "/api/config/config_entries/flow"
 			root := t.TempDir()
 			created, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(release) })
+			secondPosted, secondReply := make(chan struct{}), make(chan struct{})
+			resumeSecond := sync.OnceFunc(func() { close(secondReply) })
 			deleted := make(chan map[string]object, 1)
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
@@ -50,6 +52,8 @@ func TestRemoteCancelDuringCreate(t *testing.T) {
 							}
 						}
 					case "second":
+						close(secondPosted)
+						<-secondReply
 						json.NewEncoder(w).Encode(object{"type": "form", "flow_id": "live-42", "step_id": "login", "data_schema": []object{{"name": "password", "type": "string"}}})
 					default:
 						t.Error("unexpected handler")
@@ -89,6 +93,7 @@ func TestRemoteCancelDuringCreate(t *testing.T) {
 			m.Engine = client
 			closeManager := sync.OnceFunc(m.Close)
 			defer closeManager()
+			defer resumeSecond()
 			start := func(domain string) *session {
 				t.Helper()
 				if _, err := m.RemoteAuth(t.Context(), t.Context(), "start", "fixture", object{"owner": "fixture", "domain": domain}); err != nil {
@@ -125,20 +130,62 @@ func TestRemoteCancelDuringCreate(t *testing.T) {
 			// The replacement must progress through a real POST on the same
 			// client before the original server response is released.
 			next := start("second")
-			awaitRemote(t, m, "credentials")
 			select {
-			case <-m.Changes():
-			default:
+			case <-secondPosted:
+			case <-time.After(time.Second):
+				t.Fatal("replacement POST stalled")
+			}
+			if mode == "late" {
+				resumeSecond()
+				awaitRemote(t, m, "credentials")
+				select {
+				case <-m.Changes():
+				default:
+				}
 			}
 			resume()
 			oldKey, nextKey := "connect/first/"+old.id, "connect/second/"+next.id
+			if mode == "slow-replacement" {
+				// No response to the replacement until even the bounded
+				// best-effort client ordering window has elapsed.
+				deadline := time.Now().Add(time.Second)
+				for {
+					var state map[string]object
+					if config.ReadPrivate(root, "flows.json", &state) == nil && state[oldKey]["abort_pending"] == true {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("registration waited for replacement")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 			select {
 			case state := <-deleted:
-				if state[oldKey]["flow_id"] != "delayed-41" || state[oldKey]["abandoned"] != true || state[oldKey]["abort_pending"] != true || state[nextKey]["flow_id"] != "live-42" {
+				if state[oldKey]["flow_id"] != "delayed-41" || state[oldKey]["abandoned"] != true || state[oldKey]["abort_pending"] != true || mode == "late" && state[nextKey]["flow_id"] != "live-42" {
 					t.Fatal("wrong ownership at DELETE")
 				}
-			case <-time.After(4 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("late flow was not deleted")
+			}
+			if mode == "slow-replacement" {
+				deadline := time.Now().Add(time.Second)
+				for {
+					var state map[string]object
+					if config.ReadPrivate(root, "flows.json", &state) == nil && state[oldKey] == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("cleanup waited for replacement")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				resumeSecond()
+				awaitRemote(t, m, "credentials")
+				select {
+				case <-m.Changes():
+				default:
+				}
 			}
 			client.FlowMu.Lock()
 			var state map[string]object

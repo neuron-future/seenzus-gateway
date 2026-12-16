@@ -2,11 +2,9 @@ package flow
 
 import (
 	"context"
-	"errors"
-	"os"
+	"strings"
 	"time"
 
-	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
@@ -61,33 +59,38 @@ func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, bod
 }
 
 func retireLateCreate(c *engine.Client, key, domain, id string) {
+	request, ok := strings.CutPrefix(key, "connect/"+domain+"/")
+	if !ok || !identifier.MatchString(request) || !domainID.MatchString(domain) || !identifier.MatchString(id) || reserved(key) {
+		return
+	}
+	// Record ownership immediately, even while a replacement POST owns
+	// FlowMu. A failed or interrupted DELETE is now safe to retry.
+	pending := session{Domain: domain, FlowID: id, Abandoned: true, AbortPending: true}
+	registered := false
+	_, err := registry(c.Root, func(state sessions) (bool, error) {
+		if _, exists := state[key]; exists {
+			return false, nil
+		}
+		for _, other := range state {
+			if other.FlowID == id {
+				return false, nil
+			}
+		}
+		state[key] = pending
+		registered = true
+		return true, nil
+	})
+	if err != nil || !registered {
+		return
+	}
+	// Prefer normal client ordering after persistence, but a stalled
+	// replacement cannot prevent the exact DELETE from getting its own budget.
+	wait, done := context.WithTimeout(context.Background(), 3*time.Second)
+	if lockForCleanup(wait, c) == nil {
+		defer c.FlowMu.Unlock()
+	}
+	done()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if lockForCleanup(ctx, c) != nil {
-		return
-	}
-	defer c.FlowMu.Unlock()
-	// Other sessions may have progressed since Run released FlowMu. Never
-	// use its old registry or claim an ID that another request already owns.
-	state := sessions{}
-	if err := config.ReadPrivate(c.Root, "flows.json", &state); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	if _, exists := state[key]; exists || state == nil {
-		return
-	}
-	for _, other := range state {
-		if other.FlowID == id {
-			return
-		}
-	}
-	state[key] = session{Domain: domain, FlowID: id}
-	// Persist the exact request as abandoned before DELETE. A failed DELETE
-	// stays pending for the existing retry and startup orphan sweep.
-	err := abandonLocked(ctx, c, state, func(k string, _ session) bool { return k == key })
-	if err != nil || !state[key].Abandoned || state[key].AbortPending {
-		return
-	}
-	delete(state, key)
-	_ = config.WritePrivate(c.Root, "flows.json", state)
+	_ = deletePending(ctx, c, key, pending, true)
 }

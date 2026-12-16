@@ -4,12 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
@@ -42,14 +41,7 @@ func abandon(ctx context.Context, c *engine.Client, only string, t Target) error
 		return err
 	}
 	defer c.FlowMu.Unlock()
-	var state sessions
-	if err := config.ReadPrivate(c.Root, "flows.json", &state); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	return abandonLocked(ctx, c, state, func(k string, s session) bool {
+	return abandonLocked(ctx, c, func(k string, s session) bool {
 		return only == "" || (k == only && s.Domain == t.Domain && (t.FlowID == "" || s.FlowID == t.FlowID))
 	})
 }
@@ -65,8 +57,7 @@ func lockForCleanup(ctx context.Context, c *engine.Client) error {
 	return nil
 }
 
-// The caller holds FlowMu. Use the caller's state so publishing a new flow
-// cannot overwrite the result of a successful retry with an older snapshot.
+// Only retry owners that were pending when this request started.
 func retryPending(ctx context.Context, c *engine.Client, state sessions, domain string) map[string]bool {
 	if !domainID.MatchString(domain) {
 		return nil
@@ -85,55 +76,58 @@ func retryPending(ctx context.Context, c *engine.Client, state sessions, domain 
 	}
 	retry, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	_ = abandonLocked(retry, c, state, func(_ string, s session) bool {
-		return s.AbortPending && s.Domain == domain
+	_ = abandonLocked(retry, c, func(key string, s session) bool {
+		return s.AbortPending && s.Domain == domain && state[key].FlowID == s.FlowID && state[key].AbortPending
 	})
 	return ids
 }
 
-func abandonLocked(ctx context.Context, c *engine.Client, state sessions, match func(string, session) bool) error {
-	owners := map[string]int{}
-	for _, s := range state {
-		if !s.Abandoned || s.AbortPending {
-			owners[s.FlowID]++
-		}
-	}
-	// Retire the entire batch before any DELETE can exhaust the shared
-	// deadline. Even unattempted requests must remain closed and retryable.
+// Called under this client's FlowMu. The root lock covers only the local
+// transition to pending, never the HTTP requests or the batch deadline.
+func abandonLocked(ctx context.Context, c *engine.Client, match func(string, session) bool) error {
 	var keys []string
-	changed := false
-	for k, s := range state {
-		if !match(k, s) || s.Completed || (s.Abandoned && !s.AbortPending) || reserved(k) || !identifier.MatchString(s.FlowID) || owners[s.FlowID] != 1 {
-			continue
+	state, err := registry(c.Root, func(state sessions) (bool, error) {
+		owners := map[string]int{}
+		for _, s := range state {
+			if !s.Abandoned || s.AbortPending {
+				owners[s.FlowID]++
+			}
 		}
-		parts := strings.Split(k, "/")
-		if len(parts) != 3 || !identifier.MatchString(parts[2]) {
-			continue
-		}
-		switch parts[0] {
-		case "connect":
-			if !domainID.MatchString(s.Domain) || parts[1] != s.Domain {
+		// Retire the entire batch before any DELETE can exhaust the shared
+		// deadline. Even unattempted requests must remain closed and retryable.
+		changed := false
+		for k, s := range state {
+			if !match(k, s) || s.Completed || (s.Abandoned && !s.AbortPending) || reserved(k) || !identifier.MatchString(s.FlowID) || owners[s.FlowID] != 1 {
 				continue
 			}
-		case "reauth":
-			if !identifier.MatchString(s.EntryID) || parts[1] != s.EntryID {
+			parts := strings.Split(k, "/")
+			if len(parts) != 3 || !identifier.MatchString(parts[2]) {
 				continue
 			}
-		default:
-			continue
+			switch parts[0] {
+			case "connect":
+				if !domainID.MatchString(s.Domain) || parts[1] != s.Domain {
+					continue
+				}
+			case "reauth":
+				if !identifier.MatchString(s.EntryID) || parts[1] != s.EntryID {
+					continue
+				}
+			default:
+				continue
+			}
+			keys = append(keys, k)
+			if !s.Abandoned || !s.AbortPending {
+				s.Abandoned = true
+				s.AbortPending = true
+				state[k] = s
+				changed = true
+			}
 		}
-		keys = append(keys, k)
-		if !s.Abandoned || !s.AbortPending {
-			s.Abandoned = true
-			s.AbortPending = true
-			state[k] = s
-			changed = true
-		}
-	}
-	if changed {
-		if err := config.WritePrivate(c.Root, "flows.json", state); err != nil {
-			return err
-		}
+		return changed, nil
+	})
+	if err != nil {
+		return err
 	}
 
 	// Only acknowledged deletions leave the retry set. A crash before the
@@ -146,7 +140,6 @@ func abandonLocked(ctx context.Context, c *engine.Client, state sessions, match 
 		return cmp.Compare(a, b)
 	})
 	var result error
-	changed = false
 	deadline, bounded := ctx.Deadline()
 	for i, k := range keys {
 		if err := ctx.Err(); err != nil {
@@ -166,28 +159,50 @@ func abandonLocked(ctx context.Context, c *engine.Client, state sessions, match 
 			share := min(left, max(250*time.Millisecond, left/time.Duration(remaining)))
 			itemCtx, cancel = context.WithTimeout(ctx, share)
 		}
-		s := state[k]
-		_, err := c.REST(itemCtx, "DELETE", path+"/"+s.FlowID, nil)
+		err := deletePending(itemCtx, c, k, state[k], false)
 		if cancel != nil {
 			cancel()
 		}
-		if err != nil && !engine.StatusIs(err, 404) {
-			if s.AbortAttempts < 1<<30 {
-				s.AbortAttempts++
-				state[k] = s
-				changed = true
-			}
-			result = errors.Join(result, err)
-			continue
-		}
-		s.AbortPending = false
-		s.AbortAttempts = 0
-		state[k] = s
-		changed = true
-		result = errors.Join(result, removePrompt(c, s.FlowID))
-	}
-	if changed {
-		result = errors.Join(result, config.WritePrivate(c.Root, "flows.json", state))
+		result = errors.Join(result, err)
 	}
 	return result
+}
+
+// DELETE is idempotent, but its result belongs only to the exact pending
+// record. A different client may have completed cleanup or registered other
+// requests while the engine was responding.
+func deletePending(ctx context.Context, c *engine.Client, key string, pending session, forget bool) error {
+	current, err := registry(c.Root, nil)
+	if err != nil || !pending.Abandoned || !pending.AbortPending || !reflect.DeepEqual(current[key], pending) {
+		return err
+	}
+	_, requestErr := c.REST(ctx, "DELETE", path+"/"+pending.FlowID, nil)
+	if engine.StatusIs(requestErr, 404) {
+		requestErr = nil
+	}
+	_, err = registry(c.Root, func(state sessions) (bool, error) {
+		if !reflect.DeepEqual(state[key], pending) {
+			return false, nil
+		}
+		if requestErr != nil {
+			if pending.AbortAttempts >= 1<<30 {
+				return false, nil
+			}
+			pending.AbortAttempts++
+			state[key] = pending
+			return true, nil
+		}
+		if err := removePrompt(c, pending.FlowID); err != nil {
+			return false, err
+		}
+		if forget {
+			delete(state, key)
+		} else {
+			pending.AbortPending = false
+			pending.AbortAttempts = 0
+			state[key] = pending
+		}
+		return true, nil
+	})
+	return errors.Join(requestErr, err)
 }
