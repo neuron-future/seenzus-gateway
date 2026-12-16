@@ -337,9 +337,10 @@ func (c *Connector) runBinding(ctx context.Context, b Binding) {
 		defer waitLocal()
 	}
 	delay := time.Second
+	immediate := true
 	for ctx.Err() == nil {
 		began := time.Now()
-		c.session(ctx, b)
+		abandoned := c.session(ctx, b)
 		c.connected.Store(false)
 		if ctx.Err() != nil {
 			return
@@ -347,7 +348,14 @@ func (c *Connector) runBinding(ctx context.Context, b Binding) {
 		c.errors.Add(1)
 		if time.Since(began) > 30*time.Second {
 			delay = time.Second
+			immediate = true
 		}
+		// Recover an invalidated transport immediately, but back off on repeated failures.
+		if abandoned && immediate {
+			immediate = false
+			continue
+		}
+		immediate = true
 		select {
 		case <-ctx.Done():
 			return
@@ -373,12 +381,14 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !b.Retiring || ctx.Err() != nil {
 			return cleanupPending()
 		}
-		m := mqtt.NewClient(clientOptions(b))
+		opts := clientOptions(b)
+		fence := attachTransportFence(opts)
+		m := mqtt.NewClient(opts)
 		token := m.Connect()
 		if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
 			return cleanupPending()
 		}
-		pub := &sessionPublisher{client: m, topics: routes(b)}
+		pub := &sessionPublisher{client: m, topics: routes(b), fenceTransport: fence.Fence}
 		if !pub.retire(ctx) {
 			return cleanupPending()
 		}
@@ -438,17 +448,25 @@ func (p *sessionPublisher) closeClient(quiesce uint) {
 }
 
 func (p *sessionPublisher) abandon() {
-	if p.abandoned.CompareAndSwap(false, true) {
+	p.abandonOnce.Do(func() {
+		p.abandoned.Store(true)
+		if p.fenceTransport != nil {
+			p.fenceTransport()
+		}
 		if p.sessionCancel != nil {
 			p.sessionCancel()
 		}
 		p.closeClient(0)
-	}
+	})
 }
 
 // Paho cannot withdraw a blocked Publish. Only cancellation during that call
 // poisons the transport. A returned token belongs to the normal ACK phase.
-func (p *sessionPublisher) admit(ctx context.Context, revision <-chan struct{}, send func() mqtt.Token) pendingPublish {
+func (p *sessionPublisher) admit(ctx context.Context, watch *stateWatch, send func() mqtt.Token) pendingPublish {
+	var revision <-chan struct{}
+	if watch != nil {
+		revision = watch.view.revision
+	}
 	deadline := time.Now().Add(publishTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -466,9 +484,9 @@ func (p *sessionPublisher) admit(ctx context.Context, revision <-chan struct{}, 
 	)
 	var phase atomic.Int32
 	result := make(chan mqtt.Token, 1)
-	go func() {
+	go func(initial <-chan struct{}) {
 		select {
-		case <-revision:
+		case <-initial:
 			result <- nil
 			return
 		default:
@@ -483,12 +501,24 @@ func (p *sessionPublisher) admit(ctx context.Context, revision <-chan struct{}, 
 		token := send()
 		phase.Store(returned)
 		result <- token
-	}()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	case token := <-result:
-		return pendingPublish{token, deadline}
+	}(revision)
+	// Only this goroutine advances the private view. Leave the caller's
+	// revision intact so it will still process changes after admission.
+waitingForAdmission:
+	for {
+		select {
+		case <-ctx.Done():
+			break waitingForAdmission
+		case <-timer.C:
+			break waitingForAdmission
+		case token := <-result:
+			return pendingPublish{token, deadline}
+		case <-revision:
+			if !watch.refresh(p.connector.pool) {
+				break waitingForAdmission
+			}
+			revision = watch.view.revision
+		}
 	}
 	// If admission has not started, revoke permission to enter Paho. If
 	// Publish returned before cancellation, do not disconnect a healthy client.
@@ -577,16 +607,21 @@ func clientOptions(b Binding) *mqtt.ClientOptions {
 	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(4 * time.Second).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
 }
 
-func (c *Connector) session(parent context.Context, b Binding) {
-	c.sessionWithClient(parent, b, mqtt.NewClient)
+func (c *Connector) session(parent context.Context, b Binding) bool {
+	return c.sessionWithClient(parent, b, mqtt.NewClient)
 }
 
-func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClient func(*mqtt.ClientOptions) mqtt.Client) {
+func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
+	return c.sessionWithOptions(parent, b, clientOptions(b), newClient)
+}
+
+func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) (abandoned bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	t := routes(b)
 	in := make(chan incoming, 16)
-	opts := clientOptions(b).SetAutoAckDisabled(true)
+	opts.SetAutoAckDisabled(true)
+	fence := attachTransportFence(opts)
 	will, _ := json.Marshal(c.presence(b, "offline"))
 	opts.SetBinaryWill(t.path("presence"), will, 1, true)
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { cancel() })
@@ -596,7 +631,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
 		return
 	}
-	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel}
+	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t, stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: fence.Fence}
 	var workers sync.WaitGroup
 	var refusing sync.Mutex
 	defer func() {
@@ -612,6 +647,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 			done()
 		}
 		pub.closeClient(100)
+		abandoned = pub.abandoned.Load()
 	}()
 	refuse := func(r refusal) {
 		refusing.Lock()
@@ -708,6 +744,7 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 					item.ack()
 					if r.fullSnapshotReady {
 						r.fullSnapshot.capturedSeq = seq
+						r.fullSnapshot.hasSeq = true
 						stream.replace(ctx, item.sequence, id, r.fullSnapshot)
 					}
 					if r.catalog != nil {
@@ -784,4 +821,5 @@ func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClie
 		}()
 	}
 	pub.syncPool(ctx)
+	return
 }

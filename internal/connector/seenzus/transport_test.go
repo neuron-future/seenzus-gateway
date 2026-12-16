@@ -1,0 +1,323 @@
+package seenzus
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
+)
+
+type pausedDisconnect struct {
+	slog.Handler
+	entered, release chan struct{}
+}
+
+func (*pausedDisconnect) Enabled(context.Context, slog.Level) bool { return true }
+func (h *pausedDisconnect) Handle(_ context.Context, r slog.Record) error {
+	switch r.Message {
+	case "disconnecting":
+		close(h.entered)
+		<-h.release
+	case "internalConnLost called":
+		// Closing the pipe also wakes Paho's error path. Hold it before
+		// ConnectionLost so the explicit Disconnect always wins that race.
+		<-h.release
+	}
+	return nil
+}
+
+func fencedPipe(t *testing.T, logger *slog.Logger) (*observedClient, *transportFence, net.Conn, Binding) {
+	t.Helper()
+	wire, broker := net.Pipe()
+	t.Cleanup(func() {
+		wire.Close()
+		broker.Close()
+		// A blocked Publish can outlive the socket until Paho's admission timer.
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+	})
+	b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "pipe"}
+	opts := clientOptions(b).SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+	if logger != nil {
+		opts.SetLogger(logger)
+	}
+	f := attachTransportFence(opts)
+	go func() {
+		if _, err := packets.ReadPacket(broker); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := packets.NewControlPacket(packets.Connack).Write(broker); err != nil {
+			t.Error(err)
+		}
+	}()
+	client := &observedClient{Client: mqtt.NewClient(opts), disconnected: make(chan time.Time, 2)}
+	if tok := client.Connect(); !tok.WaitTimeout(time.Second) || tok.Error() != nil {
+		t.Fatal("pipe handshake failed")
+	}
+	return client, f, broker, b
+}
+
+func readPipePublish(t *testing.T, broker net.Conn) *packets.PublishPacket {
+	t.Helper()
+	_ = broker.SetReadDeadline(time.Now().Add(time.Second))
+	packet, err := packets.ReadPacket(broker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := packet.(*packets.PublishPacket)
+	if !ok {
+		t.Fatalf("unexpected packet %T", packet)
+	}
+	return msg
+}
+
+func ackPipe(t *testing.T, broker net.Conn, msg *packets.PublishPacket) {
+	t.Helper()
+	ack := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
+	ack.MessageID = msg.MessageID
+	if err := ack.Write(broker); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fillPipe(client mqtt.Client) {
+	client.Publish("fixture/first", 0, false, "a")
+	client.Publish("fixture/second", 0, false, "b")
+}
+
+func checkFencedPipe(t *testing.T, f *transportFence, broker net.Conn) {
+	t.Helper()
+	_ = broker.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := broker.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("transport still writable after abort: %v", err)
+	}
+	if n, err := f.conn.Write([]byte("late")); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatal("fence did not reject late write")
+	}
+}
+
+func TestMQTTDisconnectPausedBeforeSocketClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		barrier := &pausedDisconnect{entered: make(chan struct{}), release: make(chan struct{})}
+		defer close(barrier.release)
+		client, f, broker, b := fencedPipe(t, slog.New(barrier))
+		v := fixtureSnapshot(1)
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: f.Fence}
+		job, cancelJob := context.WithCancel(ctx)
+		defer cancelJob()
+		fillPipe(client.Client)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pub.snapshot(job, pub.captureView().states(v.Devices[0].Entities), "full_snapshot", "replaced")
+		}()
+		synctest.Wait()
+		if client.started.Load() != 1 || client.admitted.Load() != 0 {
+			t.Fatal("not blocked on admission")
+		}
+		start := time.Now()
+		cancelJob()
+		<-done
+		// Assert the fence without waiting for the asynchronous Disconnect.
+		if len(pub.stateGate) != 0 || !f.conn.fenced.Load() || ctx.Err() == nil {
+			t.Fatal("gate released before synchronous fence")
+		}
+		<-barrier.entered
+		checkFencedPipe(t, f, broker)
+		if client.disconnects.Load() != 1 || client.quiesce.Load() != 0 || time.Now() != start {
+			t.Fatal("abort did not immediately close transport")
+		}
+	})
+}
+
+func TestMQTTStartupAdmissionRevision(t *testing.T) {
+	for _, kind := range []string{"not-ready", "generation", "changed", "unrelated"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, f, broker, b := fencedPipe(t, nil)
+				p := &syncFixturePool{view: fixtureSnapshot(2), changed: make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), sessionCancel: cancel, fenceTransport: f.Fence}
+				defer pub.closeClient(0)
+				done := make(chan struct{})
+				go func() { defer close(done); pub.syncPool(ctx) }()
+				cat := readPipePublish(t, broker)
+				if cat.TopicName != pub.topics.path("catalog") || len(cat.Payload) == 0 {
+					t.Fatal("missing startup catalog")
+				}
+				fillPipe(client.Client)
+				ackPipe(t, broker, cat)
+				synctest.Wait()
+				if client.started.Load() != 2 || client.admitted.Load() != 1 {
+					t.Fatal("startup not blocked on real Paho admission")
+				}
+				next := fixtureSnapshot(2)
+				switch kind {
+				case "not-ready":
+					next = pool.Snapshot{}
+				case "generation":
+					next.Generation++
+				case "changed":
+					next.Devices[0].Entities[0].State = "22"
+				case "unrelated":
+					next.Devices[0].Entities[1].State = "22"
+				}
+				start := time.Now()
+				p.replace(next)
+				synctest.Wait()
+				if kind == "unrelated" {
+					if pub.abandoned.Load() || ctx.Err() != nil {
+						t.Fatal("unrelated change poisoned session")
+					}
+					readPipePublish(t, broker)
+					readPipePublish(t, broker)
+					state := readPipePublish(t, broker)
+					if state.Qos != 0 || state.TopicName != pub.topics.path("state/sensor.test000") {
+						t.Fatal("unchanged startup state missing")
+					}
+					diff := readPipePublish(t, broker)
+					if diff.Qos != 1 || diff.TopicName != pub.topics.path("state/sensor.test001") {
+						t.Fatal("new diff missing")
+					}
+					ackPipe(t, broker, diff)
+					synctest.Wait()
+					if ctx.Err() != nil || pub.abandoned.Load() {
+						t.Fatal("expected healthy transport")
+					}
+					cancel()
+					<-done
+					return
+				}
+				select {
+				case <-done:
+				default:
+					t.Fatal("invalidation did not interrupt admission")
+				}
+				if !pub.abandoned.Load() || ctx.Err() == nil || len(pub.stateGate) != 0 || !time.Now().Equal(start) {
+					t.Fatal("slow or incomplete abort")
+				}
+				checkFencedPipe(t, f, broker)
+			})
+		})
+	}
+}
+
+func TestMQTTTransportFenceDuringDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire, peer := net.Pipe()
+		defer peer.Close()
+		release := make(chan struct{})
+		opts := mqtt.NewClientOptions().SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { <-release; return wire, nil })
+		f := attachTransportFence(opts)
+		finished := make(chan error, 1)
+		go func() { _, err := opts.CustomOpenConnectionFn(nil, *opts); finished <- err }()
+		synctest.Wait()
+		f.Fence()
+		close(release)
+		if !errors.Is(<-finished, net.ErrClosed) {
+			t.Fatal("late dial succeeded")
+		}
+		if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatal("late connection left open")
+		}
+		if _, err := opts.CustomOpenConnectionFn(nil, *opts); !errors.Is(err, net.ErrClosed) {
+			t.Fatal("dial after fence accepted")
+		}
+	})
+}
+
+func TestMQTTTransportLoopback(t *testing.T) {
+	for _, scheme := range []string{"tcp", "ssl", "ws", "wss"} {
+		t.Run(scheme, func(t *testing.T) {
+			isWS := scheme == "ws" || scheme == "wss"
+			secure := scheme == "ssl" || scheme == "wss"
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !isWS {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if r.URL.Path != "/mqtt" || r.Header.Get("X-Fixture") != "ok" {
+					t.Error("missing WebSocket path or headers")
+				}
+				upgrader := websocket.Upgrader{Subprotocols: []string{"mqtt"}}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				kind, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				_ = conn.WriteMessage(kind, data)
+			}))
+			if secure {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			u, err := url.Parse(server.URL + "/mqtt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.Scheme = scheme
+			opts := mqtt.NewClientOptions().SetConnectTimeout(3 * time.Second)
+			opts.HTTPHeaders = http.Header{"X-Fixture": []string{"ok"}}
+			if secure {
+				roots := x509.NewCertPool()
+				roots.AddCert(server.Certificate())
+				opts.SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots})
+			}
+			f := attachTransportFence(opts)
+			conn, err := opts.CustomOpenConnectionFn(u, *opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, ok := conn.(*fencedConn); !ok {
+				t.Fatal("unwrapped connection")
+			}
+			if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			req := "GET /mqtt HTTP/1.1\r\nHost: localhost\r\n\r\n"
+			want := "HTTP/1.1 200"
+			if isWS {
+				req = "echo"
+				want = req
+			}
+			if _, err := conn.Write([]byte(req)); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, len(want))
+			if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != want {
+				t.Fatal("incorrect loopback response", err)
+			}
+			f.Fence()
+			if n, err := conn.Write([]byte("late")); n != 0 || !errors.Is(err, net.ErrClosed) {
+				t.Fatal("transport still writable")
+			}
+		})
+	}
+}

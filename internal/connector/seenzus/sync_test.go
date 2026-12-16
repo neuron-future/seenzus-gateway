@@ -1054,3 +1054,185 @@ func TestMQTTReadbackDuringGenerationChange(t *testing.T) {
 		}
 	})
 }
+
+func TestMQTTTombstonePreservesNewReadback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := fixtureSnapshot(2)
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go pub.syncPool(ctx)
+		m.take()
+		readback := func(i int) {
+			e := v.Devices[0].Entities[i]
+			e.State = "22"
+			if !pub.sendState(ctx, e, "command", "service").wait(ctx) {
+				t.Fatal("readback failed")
+			}
+			checkStates(t, m.take(), 1, 1, "command", "service")
+		}
+		readback(0)
+		hold := &syncToken{done: make(chan struct{})}
+		m.hook = func(e publication) mqtt.Token {
+			if e.topic == "catalog" && e.data == nil {
+				return hold
+			}
+			return nil
+		}
+		p.replace(pool.Snapshot{})
+		got := m.take()
+		if len(got) != 1 || got[0].topic != "catalog" || got[0].data != nil {
+			t.Fatal("missing tombstone")
+		}
+		p.replace(v)
+		readback(1)
+		close(hold.done)
+		got = m.take()
+		if len(got) != 2 {
+			t.Fatal("unexpected restart publications", len(got))
+		}
+		checkCatalog(t, got[0], "startup_snapshot", "")
+		checkStates(t, got[1:], 1, 0, "startup_snapshot", "")
+		if got[1].topic != "state/sensor.test000" || len(pub.committed) != 1 || pub.committed["sensor.test001"].entity.State != "22" {
+			t.Fatal("tombstone reset retained old or lost new readback")
+		}
+	})
+}
+
+func TestMQTTDelayedDiffReadback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &syncFixturePool{view: fixtureSnapshot(1), changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go pub.syncPool(ctx)
+		m.take()
+		first := pub.captureView()
+		if !first.hasSeq || first.capturedSeq != 0 {
+			t.Fatal("missing zero capture sequence")
+		}
+		hold := &syncToken{done: make(chan struct{})}
+		m.hook = func(e publication) mqtt.Token {
+			if e.topic == "catalog" {
+				return hold
+			}
+			return nil
+		}
+		change := func(name, state string) pool.Entity {
+			v := fixtureSnapshot(1)
+			e := &v.Devices[0].Entities[0]
+			e.Name, e.State = name, state
+			p.replace(v)
+			return *e
+		}
+		e := change("changed", "20")
+		got := m.take()
+		if len(got) != 1 || got[0].topic != "catalog" {
+			t.Fatal("missing delayed catalog")
+		}
+		e.State = "22"
+		if !pub.sendState(ctx, e, "command", "service").wait(ctx) {
+			t.Fatal("readback failed")
+		}
+		checkStates(t, m.take(), 1, 1, "command", "service")
+		time.Sleep(time.Millisecond)
+		close(hold.done)
+		if len(m.take()) != 0 || pub.committed[e.ID].source != "command" {
+			t.Fatal("old diff replaced command")
+		}
+		change("renamed", "20")
+		got = m.take()
+		if len(got) != 1 || got[0].topic != "catalog" || pub.committed[e.ID].entity.State != "22" {
+			t.Fatal("metadata-only update defeated readback")
+		}
+		change("renamed", "23")
+		got = m.take()
+		checkStates(t, got, 1, 1, "ha_state_changed", "")
+		if got[0].data["state"] != "23" || pub.committed[e.ID].source != "ha_state_changed" || pub.committed[e.ID].entity.State != "23" {
+			t.Fatal("new WebSocket state suppressed")
+		}
+	})
+}
+
+func TestMQTTZeroCaptureSequence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := fixtureSnapshot(1)
+		p := &syncFixturePool{view: v, changed: make(chan struct{})}
+		m := &syncClient{base: "fixture"}
+		pub := &sessionPublisher{connector: &Connector{pool: p}, client: m, topics: topics{base: m.base}, stateGate: make(chan struct{}, 1)}
+		s := pub.captureView().states(v.Devices[0].Entities)
+		s.capturedAtMilli++ // A clock adjustment must not defeat the sequence.
+		e := v.Devices[0].Entities[0]
+		e.State = "22"
+		if !pub.sendState(t.Context(), e, "ha_state_changed", "").wait(t.Context()) {
+			t.Fatal("initial diff failed")
+		}
+		m.take()
+		pub.snapshot(t.Context(), s, "full_snapshot", "old")
+		if len(m.take()) != 0 {
+			t.Fatal("sequence zero treated as an absent sequence")
+		}
+	})
+}
+
+func TestMQTTDiffRevisionAfterCatalog(t *testing.T) {
+	for _, kind := range []string{"changed", "removed", "generation", "offline"} {
+		t.Run(kind, func(t *testing.T) {
+			testSyncSession(t, fixtureSnapshot(1), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+				m.take()
+				hold := &syncToken{done: make(chan struct{})}
+				m.hook = func(e publication) mqtt.Token {
+					if e.topic == "catalog" {
+						return hold
+					}
+					return nil
+				}
+				before := fixtureSnapshot(1)
+				before.Devices[0].Name = "updated"
+				before.Devices[0].Entities[0].State = "20"
+				p.replace(before)
+				got := m.take()
+				if len(got) != 1 || got[0].topic != "catalog" {
+					t.Fatal("expected delayed catalog")
+				}
+				next := fixtureSnapshot(1)
+				next.Devices[0].Name = "updated"
+				next.Devices[0].Entities[0].State = "23"
+				switch kind {
+				case "removed":
+					next = fixtureSnapshot(0)
+				case "generation":
+					next.Generation++
+				case "offline":
+					next = pool.Snapshot{}
+				}
+				p.replace(next)
+				close(hold.done)
+				got = m.take()
+				if m.closed.Load() || !c.connected.Load() {
+					t.Fatal("clean revision disconnected session")
+				}
+				switch kind {
+				case "changed":
+					checkStates(t, got, 1, 1, "ha_state_changed", "")
+					if got[0].data["state"] != "23" {
+						t.Fatal("stale diff admitted")
+					}
+				case "generation":
+					if len(got) != 2 {
+						t.Fatal("unexpected cross-generation publications", len(got))
+					}
+					checkCatalog(t, got[0], "startup_snapshot", "")
+					checkStates(t, got[1:], 1, 0, "startup_snapshot", "")
+				default:
+					if len(got) != 1 || got[0].topic != "catalog" || (got[0].data == nil) != (kind == "offline") {
+						t.Fatal("removed or invalidated diff admitted")
+					}
+				}
+			})
+		})
+	}
+}

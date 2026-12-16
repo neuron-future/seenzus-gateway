@@ -27,6 +27,7 @@ type poolView struct {
 	capturedAt      string
 	capturedAtMilli int64
 	capturedSeq     uint64
+	hasSeq          bool
 }
 
 func captureView(p devicePool) poolView {
@@ -39,6 +40,7 @@ func (p *sessionPublisher) captureView() poolView {
 	seq := p.stateSeq.Load()
 	v := captureView(p.connector.pool)
 	v.capturedSeq = seq
+	v.hasSeq = true
 	return v
 }
 
@@ -49,11 +51,13 @@ type stateSnapshot struct {
 	capturedAt      string
 	capturedAtMilli int64
 	capturedSeq     uint64
+	hasSeq          bool
 	live            map[string]pool.Entity
+	invalid         bool
 }
 
 func (v poolView) states(entities []pool.Entity) stateSnapshot {
-	return stateSnapshot{entities: entities, generation: v.Generation, revision: v.revision, capturedAt: v.capturedAt, capturedAtMilli: v.capturedAtMilli, capturedSeq: v.capturedSeq}
+	return stateSnapshot{entities: entities, generation: v.Generation, revision: v.revision, capturedAt: v.capturedAt, capturedAtMilli: v.capturedAtMilli, capturedSeq: v.capturedSeq, hasSeq: v.hasSeq}
 }
 
 type committedState struct {
@@ -65,6 +69,8 @@ type committedState struct {
 
 type sessionPublisher struct {
 	sessionCancel  context.CancelFunc
+	fenceTransport func()
+	abandonOnce    sync.Once
 	disconnectOnce sync.Once
 	abandoned      atomic.Bool
 
@@ -156,11 +162,11 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 			if !p.lockState(ctx) {
 				return
 			}
-			if !v.Ready || p.stateSeq.Load() == v.capturedSeq {
+			if p.stateSeq.Load() == v.capturedSeq {
 				p.committed = nil
 			} else {
-				// A command may have confirmed a new value while the replacement
-				// catalog waited for PUBACK. Retire only the pre-capture records.
+				// A command may have confirmed a new value while a catalog
+				// or tombstone waited for PUBACK. Retire only the pre-capture records.
 				for id, prev := range p.committed {
 					if prev.seq <= v.capturedSeq {
 						delete(p.committed, id)
@@ -172,23 +178,29 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 		lastGeneration = v.Generation
 		if v.Ready {
 			current := make(map[string]pool.Entity, len(previous))
-			var diffs []pool.Entity
+			var initial []pool.Entity
+			var diffs []stateDiff
 			for _, d := range v.Devices {
 				for _, e := range d.Entities {
 					current[e.ID] = e
+					if previous == nil {
+						initial = append(initial, e)
+						continue
+					}
 					if old, exists := previous[e.ID]; !exists || !reflect.DeepEqual(old, e) {
-						diffs = append(diffs, e)
+						stateChanged := !exists || old.State != e.State || old.Available != e.Available || old.LastUpdated != e.LastUpdated || !reflect.DeepEqual(old.Attributes, e.Attributes)
+						diffs = append(diffs, stateDiff{e, stateChanged})
 					}
 				}
 			}
 			startup := previous == nil
 			previous = current
 			if startup {
-				p.snapshot(ctx, v.states(diffs), "startup_snapshot", "")
+				p.snapshot(ctx, v.states(initial), "startup_snapshot", "")
 				if ctx.Err() != nil || !p.client.IsConnectionOpen() {
 					return
 				}
-			} else if !p.publishDiffs(ctx, diffs) {
+			} else if !p.publishDiffs(ctx, v, diffs) {
 				return
 			}
 		}
@@ -222,8 +234,11 @@ func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source,
 		return pendingPublish{}
 	}
 	defer func() { <-p.stateGate }()
+	return p.commitLocked(ctx, e, source, id, nil)
+}
+func (p *sessionPublisher) commitLocked(ctx context.Context, e pool.Entity, source, id string, watch *stateWatch) pendingPublish {
 	at := time.Now().UTC()
-	sent := p.sendLocked(ctx, e, source, id, at.Format(time.RFC3339Nano), 1, nil)
+	sent := p.sendLocked(ctx, e, source, id, at.Format(time.RFC3339Nano), 1, watch)
 	if sent.token != nil && sent.token.Error() == nil {
 		if p.committed == nil {
 			p.committed = make(map[string]committedState)
@@ -233,7 +248,7 @@ func (p *sessionPublisher) sendState(ctx context.Context, e pool.Entity, source,
 	return sent
 }
 
-func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source, id, ts string, qos byte, revision <-chan struct{}) pendingPublish {
+func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source, id, ts string, qos byte, watch *stateWatch) pendingPublish {
 	if ctx.Err() != nil || !p.client.IsConnectionOpen() {
 		return pendingPublish{}
 	}
@@ -242,17 +257,26 @@ func (p *sessionPublisher) sendLocked(ctx context.Context, e pool.Entity, source
 		return pendingPublish{}
 	}
 	topic := p.topics.path("state/" + e.ID)
-	return p.admit(ctx, revision, func() mqtt.Token {
+	return p.admit(ctx, watch, func() mqtt.Token {
 		return p.client.Publish(topic, qos, false, raw)
 	})
 }
 
 // A REST readback may precede its WebSocket event. The consumer compares
 // timestamps at millisecond precision, so equality cannot break that tie.
-func (p *sessionPublisher) superseded(s *stateSnapshot, e pool.Entity) bool {
-	prev, ok := p.committed[e.ID]
-	return ok && (prev.source == "command" || prev.tsMilli >= s.capturedAtMilli ||
-		(s.capturedSeq > 0 && prev.seq > s.capturedSeq)) && !reflect.DeepEqual(prev.entity, e)
+func (p *sessionPublisher) superseded(s *stateSnapshot, d stateDiff, diff bool) bool {
+	prev, ok := p.committed[d.entity.ID]
+	if !ok || reflect.DeepEqual(prev.entity, d.entity) {
+		return false
+	}
+	if s.hasSeq && prev.seq > s.capturedSeq {
+		return true
+	}
+	if diff {
+		// Metadata-only changes cannot confirm an earlier REST readback.
+		return !d.stateChanged && prev.source == "command"
+	}
+	return prev.source == "command" || prev.tsMilli >= s.capturedAtMilli
 }
 
 // Refresh only after a revision signal. Invalidation retires the entire
@@ -260,6 +284,7 @@ func (p *sessionPublisher) superseded(s *stateSnapshot, e pool.Entity) bool {
 func (s *stateSnapshot) refresh(p devicePool) bool {
 	v, changed := p.View()
 	if !v.Ready || v.Generation != s.generation {
+		s.invalid = true
 		return false
 	}
 	s.revision = changed
@@ -305,21 +330,38 @@ func (s *stateSnapshot) unchanged(e pool.Entity) bool {
 	return ok && reflect.DeepEqual(live, e)
 }
 
+type stateWatch struct {
+	view   stateSnapshot
+	entity pool.Entity
+}
+
+func (w *stateWatch) refresh(p devicePool) bool {
+	return w.view.refresh(p) && w.view.unchanged(w.entity)
+}
+
+type stateDiff struct {
+	entity       pool.Entity
+	stateChanged bool
+}
+
 // LAN matching and gate acquisition can both block. A revision interrupts
 // either wait. Never hold the state gate while waiting for local attribution.
-func (p *sessionPublisher) snapshotEntity(ctx context.Context, s *stateSnapshot, e pool.Entity, source, id string) bool {
+// A nil token with ok=true skips an obsolete entity; ok=false stops this view.
+func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot, d stateDiff, source, id string) (sent pendingPublish, ok bool) {
+	e := d.entity
+	diff := source == "ha_state_changed"
 	for ctx.Err() == nil {
 		select {
 		case <-s.revision:
 			if !s.refresh(p.connector.pool) {
-				return false
+				return pendingPublish{}, false
 			}
 		default:
 		}
 		if !s.unchanged(e) {
-			return true
+			return pendingPublish{}, true
 		}
-		if local := p.connector.local.Load(); source == "startup_snapshot" && local != nil {
+		if local := p.connector.local.Load(); (source == "startup_snapshot" || source == "ha_state_changed") && local != nil {
 			matched, woke := local.commandStateAbort(ctx, s.revision, e.ID, e.State, e.LastUpdated)
 			if woke {
 				continue
@@ -330,7 +372,7 @@ func (p *sessionPublisher) snapshotEntity(ctx context.Context, s *stateSnapshot,
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return pendingPublish{}, false
 		case <-s.revision:
 			continue
 		case p.stateGate <- struct{}{}:
@@ -341,24 +383,32 @@ func (p *sessionPublisher) snapshotEntity(ctx context.Context, s *stateSnapshot,
 			continue
 		default:
 		}
-		if p.superseded(s, e) {
+		if p.superseded(s, d, diff) {
 			<-p.stateGate
-			return true
+			return pendingPublish{}, true
 		}
-		sent := p.sendLocked(ctx, e, source, id, s.capturedAt, 0, s.revision)
+		watch := &stateWatch{view: *s, entity: e}
+		if diff {
+			sent = p.commitLocked(ctx, e, source, id, watch)
+		} else {
+			sent = p.sendLocked(ctx, e, source, id, s.capturedAt, 0, watch)
+		}
 		<-p.stateGate
-		if sent.token == nil {
-			// The pool may have changed while encoding, before entering Publish.
-			select {
-			case <-s.revision:
-				continue
-			default:
-				return false
-			}
+		if sent.token != nil {
+			return sent, true
 		}
-		return s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline))
+		if p.abandoned.Load() {
+			return pendingPublish{}, false
+		}
+		// If the revision changed before entry into Publish, revalidate this entity.
+		select {
+		case <-s.revision:
+			continue
+		default:
+			return pendingPublish{}, false
+		}
 	}
-	return false
+	return pendingPublish{}, false
 }
 
 // QoS 0 snapshots are best effort. A failed write stops this stream, not a
@@ -368,23 +418,31 @@ func (p *sessionPublisher) snapshot(ctx context.Context, s stateSnapshot, source
 		if i > 0 && i%snapshotBatchSize == 0 && !s.wait(ctx, p.connector.pool, nil, snapshotBatchPause) {
 			return
 		}
-		if !p.snapshotEntity(ctx, &s, e, source, id) {
+		sent, ok := p.submitObserved(ctx, &s, stateDiff{entity: e}, source, id)
+		if !ok || (sent.token != nil && !s.wait(ctx, p.connector.pool, sent.token, time.Until(sent.deadline))) {
 			return
 		}
 	}
 }
 
 // Keep at most one window of unacknowledged state changes in flight.
-func (p *sessionPublisher) publishDiffs(ctx context.Context, diffs []pool.Entity) bool {
+func (p *sessionPublisher) publishDiffs(ctx context.Context, v poolView, diffs []stateDiff) bool {
+	view := v.states(nil)
 	var tokens [statePublishWindow]pendingPublish
 	for wave := range slices.Chunk(diffs, statePublishWindow) {
-		for i, e := range wave {
-			tokens[i] = p.sendState(ctx, e, "ha_state_changed", "")
-			if tokens[i].token == nil {
-				return false
+		n := 0
+		for _, d := range wave {
+			sent, ok := p.submitObserved(ctx, &view, d, "ha_state_changed", "")
+			if !ok {
+				// Only an invalidated view may restart without tearing down the session.
+				return view.invalid && ctx.Err() == nil && !p.abandoned.Load()
+			}
+			if sent.token != nil {
+				tokens[n] = sent
+				n++
 			}
 		}
-		for _, token := range tokens[:len(wave)] {
+		for _, token := range tokens[:n] {
 			if !token.wait(ctx) {
 				return false
 			}

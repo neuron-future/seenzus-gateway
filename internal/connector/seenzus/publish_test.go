@@ -88,8 +88,8 @@ func TestMQTTPahoShutdownBudget(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					c.sessionWithClient(ctx, b, func(opts *mqtt.ClientOptions) mqtt.Client {
-						opts.SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+					opts := clientOptions(b).SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+					c.sessionWithOptions(ctx, b, opts, func(opts *mqtt.ClientOptions) mqtt.Client {
 						client.Client = mqtt.NewClient(opts)
 						return client
 					})
@@ -174,6 +174,7 @@ func TestMQTTPahoAbandonedAdmission(t *testing.T) {
 				defer broker.Close()
 				b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "abandon"}
 				opts := clientOptions(b).SetKeepAlive(0).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+				fence := attachTransportFence(opts)
 				client := &observedClient{Client: mqtt.NewClient(opts), disconnected: make(chan time.Time, 2)}
 				go func() {
 					if _, err := packets.ReadPacket(broker); err != nil {
@@ -189,7 +190,7 @@ func TestMQTTPahoAbandonedAdmission(t *testing.T) {
 				}
 				v := fixtureSnapshot(1)
 				p := &syncFixturePool{view: v, changed: make(chan struct{})}
-				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1)}
+				pub := &sessionPublisher{connector: &Connector{pool: p}, client: client, binding: b, topics: routes(b), stateGate: make(chan struct{}, 1), fenceTransport: fence.Fence}
 				defer pub.closeClient(100)
 				stream := snapshotStream{pending: make(chan snapshotJob, 1)}
 				ctx, cancel := context.WithCancel(t.Context())
