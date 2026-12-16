@@ -3,10 +3,14 @@ package seenzus
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,6 +190,52 @@ func state(b Binding, e pool.Entity, source, msg string) object {
 	}
 	return p
 }
+
+var catalogAttributes = [...]struct{ key, wire string }{
+	{"device_class", "deviceClass"}, {"unit_of_measurement", "unit"}, {"icon", "icon"},
+}
+
+// Pool IDs are unique and normally already sorted. Never reorder a shared view.
+func orderedByID[T any](rows []T, id func(T) string) []T {
+	compare := func(a, b T) int { return strings.Compare(id(a), id(b)) }
+	if slices.IsSortedFunc(rows, compare) {
+		return rows
+	}
+	out := slices.Clone(rows)
+	slices.SortFunc(out, compare)
+	return out
+}
+
+// Stream newline-delimited JSON records into the hash without constructing the
+// wire catalog. State values and timestamps travel on the state topics.
+func catalogStructureDigest(s pool.Snapshot) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	if enc.Encode([]any{s.Ready, s.EngineVersion, len(s.Devices)}) != nil {
+		return ""
+	}
+	for _, d := range orderedByID(s.Devices, func(d pool.Device) string { return d.ID }) {
+		sources := orderedByID(d.Sources, func(src pool.Source) string { return src.ID })
+		if enc.Encode([]any{d.ID, d.Name, d.AreaID, d.Manufacturer, d.Model, d.ModelID, d.ViaDeviceID, sources, len(d.Entities)}) != nil {
+			return ""
+		}
+		for _, e := range orderedByID(d.Entities, func(e pool.Entity) string { return e.ID }) {
+			// A missing property and a property whose JSON value is null differ.
+			var attrs [len(catalogAttributes)]struct {
+				Value   any
+				Present bool
+			}
+			for i, a := range catalogAttributes {
+				attrs[i].Value, attrs[i].Present = e.Attributes[a.key]
+			}
+			if enc.Encode([]any{e.ID, e.Name, e.Domain, e.DeviceID, e.StableID, e.AreaID, e.MainFeature, e.Available, attrs}) != nil {
+				return ""
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func catalog(b Binding, s pool.Snapshot, source, msg string) object {
 	devices := make([]object, 0, len(s.Devices))
 	count := 0
@@ -204,9 +254,9 @@ func catalog(b Binding, s pool.Snapshot, source, msg string) object {
 			if e.MainFeature {
 				item["isMainFeature"] = true
 			}
-			for k, out := range map[string]string{"device_class": "deviceClass", "unit_of_measurement": "unit", "icon": "icon"} {
-				if v, ok := e.Attributes[k]; ok {
-					item[out] = v
+			for _, a := range catalogAttributes {
+				if v, ok := e.Attributes[a.key]; ok {
+					item[a.wire] = v
 				}
 			}
 			ents = append(ents, item)

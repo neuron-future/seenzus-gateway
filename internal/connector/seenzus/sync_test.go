@@ -1,0 +1,581 @@
+package seenzus
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
+)
+
+func fixtureSnapshot(n int) pool.Snapshot {
+	s := pool.Snapshot{Ready: true, EngineVersion: "fixture"}
+	for i := 0; i < n; i++ {
+		if i%39 == 0 {
+			s.Devices = append(s.Devices, pool.Device{ID: fmt.Sprintf("d%02d", i/39), Name: "Room",
+				Sources: []pool.Source{{ID: "a", Domain: "fixture", Title: "Test"}, {ID: "b"}}})
+		}
+		d := &s.Devices[len(s.Devices)-1]
+		d.Entities = append(d.Entities, pool.Entity{
+			ID: fmt.Sprintf("sensor.test%03d", i), Name: "Temperature", DeviceID: d.ID, Domain: "sensor",
+			State: "21", Available: true, Attributes: object{"device_class": "temperature", "unit_of_measurement": "C", "icon": "mdi:thermometer"},
+		})
+	}
+	return s
+}
+
+func TestCatalogStructureDigest(t *testing.T) {
+	original := fixtureSnapshot(538)
+	want := catalogStructureDigest(original)
+	if len(want) != 64 {
+		t.Fatal("missing SHA-256")
+	}
+	s := fixtureSnapshot(538)
+	e := &s.Devices[0].Entities[0]
+	e.State, e.LastUpdated, e.LastChanged = "22", "later", "recent"
+	e.Attributes["brightness"] = 123
+	slices.Reverse(s.Devices[0].Entities)
+	slices.Reverse(s.Devices[0].Sources)
+	slices.Reverse(s.Devices)
+	if catalogStructureDigest(s) != want || s.Devices[0].ID != "d13" || s.Devices[13].Entities[0].ID != "sensor.test038" || s.Devices[13].Sources[0].ID != "b" {
+		t.Fatal("ordering or non-catalog data affected digest, or view mutated")
+	}
+	base := catalogStructureDigest(fixtureSnapshot(2))
+	for name, change := range map[string]func(*pool.Device, *pool.Entity){
+		"device":        func(d *pool.Device, _ *pool.Entity) { d.ID += "x" },
+		"name":          func(d *pool.Device, _ *pool.Entity) { d.Name += "x" },
+		"area":          func(d *pool.Device, _ *pool.Entity) { d.AreaID = "a" },
+		"manufacturer":  func(d *pool.Device, _ *pool.Entity) { d.Manufacturer = "maker" },
+		"model":         func(d *pool.Device, _ *pool.Entity) { d.Model = "model" },
+		"model id":      func(d *pool.Device, _ *pool.Entity) { d.ModelID = "m" },
+		"via":           func(d *pool.Device, _ *pool.Entity) { d.ViaDeviceID = "parent" },
+		"source id":     func(d *pool.Device, _ *pool.Entity) { d.Sources[0].ID = "new" },
+		"source title":  func(d *pool.Device, _ *pool.Entity) { d.Sources[0].Title = "new" },
+		"source domain": func(d *pool.Device, _ *pool.Entity) { d.Sources[0].Domain = "other" },
+		"entity":        func(_ *pool.Device, e *pool.Entity) { e.ID += "x" },
+		"entity name":   func(_ *pool.Device, e *pool.Entity) { e.Name += "x" },
+		"entity area":   func(_ *pool.Device, e *pool.Entity) { e.AreaID = "b" },
+		"domain":        func(_ *pool.Device, e *pool.Entity) { e.Domain = "light" },
+		"entity device": func(_ *pool.Device, e *pool.Entity) { e.DeviceID = "x" },
+		"stable":        func(_ *pool.Device, e *pool.Entity) { e.StableID = "x" },
+		"feature":       func(_ *pool.Device, e *pool.Entity) { e.MainFeature = true },
+		"availability":  func(_ *pool.Device, e *pool.Entity) { e.Available = false },
+		"class":         func(_ *pool.Device, e *pool.Entity) { e.Attributes["device_class"] = "humidity" },
+		"unit":          func(_ *pool.Device, e *pool.Entity) { e.Attributes["unit_of_measurement"] = "F" },
+		"icon":          func(_ *pool.Device, e *pool.Entity) { e.Attributes["icon"] = "new" },
+	} {
+		v := fixtureSnapshot(2)
+		change(&v.Devices[0], &v.Devices[0].Entities[0])
+		if catalogStructureDigest(v) == base {
+			t.Error("missed", name)
+		}
+	}
+	a, b := fixtureSnapshot(2), fixtureSnapshot(2)
+	a.Devices[0].Manufacturer, a.Devices[0].Model = "a", "bc"
+	b.Devices[0].Manufacturer, b.Devices[0].Model = "ab", "c"
+	if catalogStructureDigest(a) == catalogStructureDigest(b) {
+		t.Fatal("field boundary collision")
+	}
+	a, b = fixtureSnapshot(2), fixtureSnapshot(2)
+	a.Ready = false
+	b.EngineVersion = "other"
+	if catalogStructureDigest(a) == base || catalogStructureDigest(b) == base || catalogStructureDigest(fixtureSnapshot(1)) == base {
+		t.Fatal("missed readiness, version or removal")
+	}
+	a, b = fixtureSnapshot(2), fixtureSnapshot(2)
+	delete(a.Devices[0].Entities[0].Attributes, "icon")
+	b.Devices[0].Entities[0].Attributes["icon"] = nil
+	if catalogStructureDigest(a) == catalogStructureDigest(b) {
+		t.Fatal("missing and null attributes conflated")
+	}
+}
+
+// The test drives the production subscription and session workers. Only MQTT
+// transport and the immutable pool snapshots are simulated.
+type syncFixturePool struct {
+	devicePool
+	mu      sync.Mutex
+	view    pool.Snapshot
+	changed chan struct{}
+}
+
+func (p *syncFixturePool) View() (pool.Snapshot, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.view, p.changed
+}
+
+func (p *syncFixturePool) replace(s pool.Snapshot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	close(p.changed)
+	p.changed = make(chan struct{})
+	p.view = s
+}
+
+func (p *syncFixturePool) Do(_ context.Context, action string, args object) (any, error) {
+	v, _ := p.View()
+	if action == "get" && v.Ready && args["id"] == v.Devices[0].Entities[0].ID {
+		return v.Devices[0].Entities[0], nil
+	}
+	return nil, unavailable()
+}
+
+type syncToken struct {
+	mqtt.Token
+	done chan struct{}
+	err  error
+}
+
+func (t *syncToken) Done() <-chan struct{}          { return t.done }
+func (t *syncToken) Error() error                   { return t.err }
+func (t *syncToken) WaitTimeout(time.Duration) bool { return true }
+func completedToken() *syncToken {
+	t := &syncToken{done: make(chan struct{})}
+	close(t.done)
+	return t
+}
+
+type syncMessage struct {
+	mqtt.Message
+	topic string
+	data  []byte
+	acked atomic.Bool
+}
+
+func (m *syncMessage) Topic() string   { return m.topic }
+func (m *syncMessage) Payload() []byte { return m.data }
+func (m *syncMessage) Retained() bool  { return false }
+func (m *syncMessage) Ack()            { m.acked.Store(true) }
+
+type publication struct {
+	topic    string
+	qos      byte
+	retained bool
+	data     object
+}
+
+type syncClient struct {
+	mqtt.Client
+	handler mqtt.MessageHandler
+	base    string
+	mu      sync.Mutex
+	events  []publication
+	hook    func(publication) mqtt.Token
+	closed  atomic.Bool
+}
+
+func (m *syncClient) Connect() mqtt.Token    { return completedToken() }
+func (m *syncClient) Disconnect(uint)        { m.closed.Store(true) }
+func (m *syncClient) IsConnectionOpen() bool { return !m.closed.Load() }
+func (m *syncClient) Subscribe(_ string, _ byte, h mqtt.MessageHandler) mqtt.Token {
+	m.handler = h
+	return completedToken()
+}
+func (m *syncClient) Publish(topic string, qos byte, retained bool, payload any) mqtt.Token {
+	raw := payload.([]byte)
+	event := publication{topic: strings.TrimPrefix(topic, m.base+"/"), qos: qos, retained: retained}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &event.data); err != nil {
+			panic(err)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, event)
+	if m.hook != nil {
+		if token := m.hook(event); token != nil {
+			return token
+		}
+	}
+	return completedToken()
+}
+func (m *syncClient) take() []publication {
+	synctest.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	events := m.events
+	m.events = nil
+	return events
+}
+func (m *syncClient) get(id, path string) *syncMessage {
+	raw, _ := json.Marshal(object{"method": "GET", "path": path, "msgId": id})
+	msg := &syncMessage{topic: m.base + "/command/" + id, data: raw}
+	m.handler(m, msg)
+	synctest.Wait()
+	return msg
+}
+
+func testSyncSession(t *testing.T, initial pool.Snapshot, test func(*testing.T, *syncClient, *syncFixturePool, *Connector)) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		p := &syncFixturePool{view: initial, changed: make(chan struct{})}
+		c := &Connector{pool: p}
+		b := Binding{Broker: "mqtt://localhost", TopicRoot: "fixture", BridgeID: "fixture"}
+		m := &syncClient{base: routes(b).base}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.sessionWithClient(ctx, b, func(opts *mqtt.ClientOptions) mqtt.Client {
+				if opts.WriteTimeout != 10*time.Second || opts.ConnectTimeout != 4*time.Second || opts.KeepAlive != 30 {
+					t.Error("unexpected WAN options")
+				}
+				return m
+			})
+		}()
+		defer func() {
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Error("session workers did not drain")
+			}
+			if !m.closed.Load() {
+				t.Error("client not disconnected")
+			}
+		}()
+		synctest.Wait()
+		test(t, m, p, c)
+	})
+}
+
+func checkCatalog(t *testing.T, event publication, source, id string) {
+	t.Helper()
+	if event.topic != "catalog" || event.qos != 1 || !event.retained || event.data["source"] != source || str(event.data["correlationMsgId"]) != id || event.data["isComplete"] != true {
+		t.Fatalf("expected retained %s catalog for %q, got %s source=%v", source, id, event.topic, event.data["source"])
+	}
+}
+
+func checkStates(t *testing.T, events []publication, n int, qos byte, source, id string) {
+	t.Helper()
+	if len(events) != n {
+		t.Fatalf("expected %d %s states, got %d events", n, source, len(events))
+	}
+	seen := map[string]bool{}
+	for _, event := range events {
+		entity := str(event.data["entityId"])
+		if entity == "" || seen[entity] || event.topic != "state/"+entity || event.qos != qos || event.retained || event.data["source"] != source || str(event.data["correlationMsgId"]) != id {
+			t.Fatalf("unexpected %s event for %q: topic=%s qos=%d source=%v", source, id, event.topic, event.qos, event.data["source"])
+		}
+		seen[entity] = true
+	}
+}
+
+func TestMQTTCatalogFirstAndDiffs(t *testing.T) {
+	testSyncSession(t, fixtureSnapshot(538), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		first := m.take()
+		if len(first) != 52 || first[0].topic != "presence" || c.synced.Load() != 14 {
+			t.Fatal("expected presence, catalog, first batch", len(first))
+		}
+		checkCatalog(t, first[1], "startup_snapshot", "")
+		all := first[2:]
+		for i := 1; i <= 10; i++ {
+			time.Sleep(49 * time.Millisecond)
+			if len(m.take()) != 0 {
+				t.Fatal("batch pause too short")
+			}
+			time.Sleep(time.Millisecond)
+			batch := m.take()
+			if len(batch) != min(50, 538-i*50) {
+				t.Fatal("incorrect batch size", i, len(batch))
+			}
+			all = append(all, batch...)
+		}
+		checkStates(t, all, 538, 0, "startup_snapshot", "")
+		v := fixtureSnapshot(538)
+		v.Devices[0].Entities[0].State = "22"
+		p.replace(v)
+		events := m.take()
+		checkStates(t, events, 1, 1, "ha_state_changed", "")
+		if events[0].data["state"] != "22" {
+			t.Fatal("missing changed value")
+		}
+
+		// Hold the first wave just before a scheduled heartbeat. No later
+		// wave can start until the last token in this one has completed.
+		time.Sleep(29 * time.Second)
+		barrier := &syncToken{done: make(chan struct{})}
+		m.hook = func(e publication) mqtt.Token {
+			if e.topic == "state/sensor.test015" {
+				return barrier
+			}
+			return nil
+		}
+		v = fixtureSnapshot(538)
+		for i := range v.Devices {
+			for j := range v.Devices[i].Entities {
+				v.Devices[i].Entities[j].State = "23"
+			}
+		}
+		p.replace(v)
+		wave := m.take()
+		checkStates(t, wave, 16, 1, "ha_state_changed", "")
+		time.Sleep(500 * time.Millisecond)
+		beat := m.take()
+		if len(beat) != 1 || beat[0].topic != "presence" || beat[0].data["status"] != "online" || !beat[0].retained || beat[0].qos != 1 {
+			t.Fatal("heartbeat starved or exceeded window")
+		}
+		close(barrier.done)
+		checkStates(t, append(wave, m.take()...), 538, 1, "ha_state_changed", "")
+	})
+}
+
+func TestMQTTCatalogTransitions(t *testing.T) {
+	initial := fixtureSnapshot(1)
+	initial.Devices[0].Entities[0].State = "on"
+	testSyncSession(t, initial, func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		m.take()
+		for _, key := range []string{"availability", "restored", "add", "remove", "name", "device_class", "unit_of_measurement", "icon", "version"} {
+			v := fixtureSnapshot(1)
+			switch key {
+			case "availability":
+				v.Devices[0].Entities[0].State = "unavailable"
+				v.Devices[0].Entities[0].Available = false
+			case "restored":
+				v.Devices[0].Entities[0].State = "on"
+			case "add":
+				v = fixtureSnapshot(2)
+			case "name":
+				v.Devices[0].Name = "new"
+			case "device_class", "unit_of_measurement", "icon":
+				v.Devices[0].Entities[0].Attributes[key] = "new"
+			case "version":
+				v.EngineVersion = "updated"
+			}
+			p.replace(v)
+			events := m.take()
+			if len(events) == 0 {
+				t.Fatal("missing update", key)
+			}
+			checkCatalog(t, events[0], "registry_update", "")
+			if events[0].data["entityCount"] != float64(len(v.Devices[0].Entities)) {
+				t.Fatal("wrong topology", key)
+			}
+		}
+		p.replace(pool.Snapshot{})
+		events := m.take()
+		if len(events) != 1 || events[0].topic != "catalog" || !events[0].retained || events[0].data != nil || events[0].qos != 1 || c.synced.Load() != 0 {
+			t.Fatal("missing catalog tombstone")
+		}
+		p.replace(pool.Snapshot{})
+		if len(m.take()) != 0 {
+			t.Fatal("repeated tombstone")
+		}
+		p.replace(fixtureSnapshot(1))
+		events = m.take()
+		if len(events) != 2 || c.synced.Load() != 1 {
+			t.Fatal("missing resnapshot")
+		}
+		checkCatalog(t, events[0], "startup_snapshot", "")
+		checkStates(t, events[1:], 1, 0, "startup_snapshot", "")
+	})
+}
+
+func TestMQTTCatalogCommandRevision(t *testing.T) {
+	for _, path := range []string{"/api/seenzus/device-catalog", "/api/seenzus/devices"} {
+		t.Run(path, func(t *testing.T) {
+			testSyncSession(t, fixtureSnapshot(1), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+				m.take()
+				for _, id := range []string{"one", "two"} {
+					msg := m.get(id, path)
+					events := m.take()
+					if !msg.acked.Load() || len(events) != 2 || events[0].topic != "result/"+id || events[0].qos != 1 || events[0].data["success"] != true {
+						t.Fatal("missing command result or receipt", id)
+					}
+					checkCatalog(t, events[1], "command", id)
+					data := obj(events[0].data["data"])
+					if data["eventId"] == nil || data["ts"] == nil || data["eventId"] != events[1].data["eventId"] || data["ts"] != events[1].data["ts"] {
+						t.Fatal("rebuilt unchanged result")
+					}
+				}
+				for _, id := range []string{"changed", "invalidated"} {
+					hold := &syncToken{done: make(chan struct{})}
+					m.hook = func(e publication) mqtt.Token {
+						if e.topic == "result/"+id {
+							return hold
+						}
+						return nil
+					}
+					msg := m.get(id, path)
+					result := m.take()
+					if len(result) != 1 || msg.acked.Load() || result[0].topic != "result/"+id {
+						t.Fatal("missing PUBACK barrier")
+					}
+					if id == "changed" {
+						p.replace(fixtureSnapshot(2))
+					} else {
+						p.replace(pool.Snapshot{})
+					}
+					m.take() // pool notification publishes before the command resumes
+					close(hold.done)
+					receipt := m.take()
+					if len(receipt) != 1 || !msg.acked.Load() || receipt[0].topic != "catalog" || !receipt[0].retained || receipt[0].qos != 1 {
+						t.Fatal("lost command catalog", id)
+					}
+					if id == "changed" {
+						checkCatalog(t, receipt[0], "command", id)
+						if receipt[0].data["entityCount"] != float64(2) || obj(result[0].data["data"])["entityCount"] != float64(1) {
+							t.Fatal("stale command view")
+						}
+					} else if receipt[0].data != nil || c.synced.Load() != 0 {
+						t.Fatal("stale catalog resurrected")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestMQTTFullSnapshotPreemption(t *testing.T) {
+	testSyncSession(t, fixtureSnapshot(538), func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		time.Sleep(time.Second)
+		m.take()
+		// The first result is delayed past the next one. Its late ACK must
+		// not restart that older snapshot. Also block the next stream mid-write.
+		late := &syncToken{done: make(chan struct{})}
+		block := &syncToken{done: make(chan struct{})}
+		m.hook = func(e publication) mqtt.Token {
+			if e.topic == "result/late" {
+				return late
+			}
+			if e.data["source"] == "full_snapshot" && e.data["correlationMsgId"] == "old" {
+				return block
+			}
+			return nil
+		}
+		delayed := m.get("late", "/api/states")
+		if delayed.acked.Load() || len(m.take()) != 1 {
+			t.Fatal("stream started before result ACK")
+		}
+		old := m.get("old", "/api/states")
+		events := m.take()
+		if !old.acked.Load() || len(events) != 2 || events[0].topic != "result/old" || events[0].qos != 1 || len(events[0].data["data"].([]any)) != 538 {
+			t.Fatal("missing full result")
+		}
+		checkStates(t, events[1:], 1, 0, "full_snapshot", "old")
+		close(late.done)
+		if len(m.take()) != 0 || !delayed.acked.Load() {
+			t.Fatal("late ACK replaced newer request")
+		}
+		next := m.get("new", "/api/states")
+		events = m.take()
+		if !next.acked.Load() || len(events) != 51 || events[0].topic != "result/new" {
+			t.Fatal("old stream did not yield", len(events))
+		}
+		states := events[1:]
+		if !m.get("config", "/api/config").acked.Load() {
+			t.Fatal("config blocked behind snapshot")
+		}
+		reply := m.take()
+		if len(reply) != 1 || reply[0].topic != "result/config" || reply[0].data["status"] != float64(200) {
+			t.Fatal("config result missing")
+		}
+		m.get("single", "/api/states/sensor.test000")
+		reply = m.take()
+		if len(reply) != 2 || reply[0].topic != "result/single" {
+			t.Fatal("missing entity result")
+		}
+		checkStates(t, reply[1:], 1, 1, "command", "single")
+		time.Sleep(500 * time.Millisecond)
+		checkStates(t, append(states, m.take()...), 538, 0, "full_snapshot", "new")
+		// Leave an uncompleted write in flight. Cleanup must cancel it and
+		// join the single stream worker without advancing the virtual clock.
+		m.get("old", "/api/states")
+		if len(m.take()) != 2 {
+			t.Fatal("did not start final stream")
+		}
+	})
+}
+
+func TestMQTTSnapshotFailure(t *testing.T) {
+	testSyncSession(t, pool.Snapshot{}, func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		m.take()
+		m.hook = func(e publication) mqtt.Token {
+			if e.qos == 0 {
+				failed := completedToken()
+				failed.err = errors.New("fixture write failure")
+				return failed
+			}
+			return nil
+		}
+		p.replace(fixtureSnapshot(100))
+		events := m.take()
+		if len(events) != 2 || m.closed.Load() || !c.connected.Load() {
+			t.Fatal("failed snapshot disconnected or kept sending")
+		}
+		checkCatalog(t, events[0], "startup_snapshot", "")
+		v := fixtureSnapshot(100)
+		v.Devices[0].Entities[0].State = "22"
+		p.replace(v)
+		checkStates(t, m.take(), 1, 1, "ha_state_changed", "")
+	})
+}
+
+func TestMQTTSnapshotTimeoutAndHeartbeatFailure(t *testing.T) {
+	testSyncSession(t, pool.Snapshot{}, func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		m.take()
+		m.hook = func(e publication) mqtt.Token {
+			if e.qos == 0 || e.data["status"] == "online" {
+				return &syncToken{done: make(chan struct{})}
+			}
+			return nil
+		}
+		p.replace(fixtureSnapshot(2))
+		if len(m.take()) != 2 {
+			t.Fatal("missing catalog or first state")
+		}
+		v := fixtureSnapshot(2)
+		v.Devices[0].Entities[0].State = "22"
+		p.replace(v)
+		time.Sleep(9 * time.Second)
+		if len(m.take()) != 0 {
+			t.Fatal("publish timed out early")
+		}
+		time.Sleep(time.Second)
+		checkStates(t, m.take(), 1, 1, "ha_state_changed", "")
+		time.Sleep(20 * time.Second)
+		events := m.take()
+		if len(events) != 1 || events[0].data["status"] != "online" {
+			t.Fatal("no heartbeat after QoS 0 timeout")
+		}
+		time.Sleep(10 * time.Second)
+		events = m.take()
+		if !m.closed.Load() || len(events) != 1 || events[0].data["status"] != "offline" {
+			t.Fatal("heartbeat timeout did not close session")
+		}
+	})
+}
+
+func TestMQTTLocalStateAttribution(t *testing.T) {
+	testSyncSession(t, pool.Snapshot{}, func(t *testing.T, m *syncClient, p *syncFixturePool, c *Connector) {
+		m.take()
+		local := newLocalServer(t.Context(), c, Binding{})
+		c.local.Store(local)
+		for i, updated := range []string{"first", "second"} {
+			v := fixtureSnapshot(1)
+			e := &v.Devices[0].Entities[0]
+			e.LastUpdated = updated
+			done := make(chan struct{})
+			close(done)
+			local.commands[updated] = &localAttempt{entity: e.ID, state: e.State, updated: updated, until: time.Now().Add(time.Minute), done: done}
+			p.replace(v)
+			events := m.take()
+			if i == 0 {
+				checkCatalog(t, events[0], "startup_snapshot", "")
+				events = events[1:]
+			}
+			checkStates(t, events, 1, byte(i), "command", "")
+		}
+	})
+}

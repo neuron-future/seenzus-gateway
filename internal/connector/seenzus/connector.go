@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -397,12 +396,14 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 	return nil
 }
 func wait(ctx context.Context, t mqtt.Token) bool {
+	timer := time.NewTimer(publishTimeout)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return false
 	case <-t.Done():
 		return t.Error() == nil
-	case <-time.After(6 * time.Second):
+	case <-timer.C:
 		return false
 	}
 }
@@ -432,6 +433,7 @@ type incoming struct {
 	payload  []byte
 	retained bool
 	ack      func()
+	sequence uint64
 }
 type refusal struct {
 	id     string
@@ -472,10 +474,14 @@ func (c *Connector) handleCommand(ctx context.Context, b Binding, item incoming)
 func clientOptions(b Binding) *mqtt.ClientOptions {
 	// Paho checks the Remaining Length before allocating its payload buffer. The
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
-	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(4 * time.Second).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
+	return mqtt.NewClientOptions().AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(publishTimeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
 }
 
 func (c *Connector) session(parent context.Context, b Binding) {
+	c.sessionWithClient(parent, b, mqtt.NewClient)
+}
+
+func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClient func(*mqtt.ClientOptions) mqtt.Client) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	t := routes(b)
@@ -484,7 +490,7 @@ func (c *Connector) session(parent context.Context, b Binding) {
 	will, _ := json.Marshal(c.presence(b, "offline"))
 	opts.SetBinaryWill(t.path("presence"), will, 1, true)
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { cancel() })
-	m := mqtt.NewClient(opts)
+	m := newClient(opts)
 	// Always wait for the bounded handshake before abandoning a client, including on shutdown.
 	token := m.Connect()
 	if !token.WaitTimeout(6*time.Second) || token.Error() != nil {
@@ -518,6 +524,7 @@ func (c *Connector) session(parent context.Context, b Binding) {
 		}
 		r.ack()
 	}
+	var sequence atomic.Uint64
 	handler := func(_ mqtt.Client, msg mqtt.Message) {
 		if ctx.Err() != nil {
 			return
@@ -535,44 +542,31 @@ func (c *Connector) session(parent context.Context, b Binding) {
 			refuse(refusal{id, msg.Ack, 429, "command_overload"})
 			return
 		}
-		if r := enqueue(in, incoming{id, append([]byte(nil), msg.Payload()...), msg.Retained(), msg.Ack}); r != nil {
+		item := incoming{id: id, payload: append([]byte(nil), msg.Payload()...), retained: msg.Retained(), ack: msg.Ack, sequence: sequence.Add(1)}
+		if r := enqueue(in, item); r != nil {
 			refuse(*r)
 		}
 	}
 	if !wait(ctx, m.Subscribe(t.path("command/+"), 1, handler)) {
 		return
 	}
-	// Both command catalog refreshes and pool notifications publish under the
-	// same lock. An old command result may never repopulate a cleared catalog.
-	var catalogMu sync.Mutex
-	retainCatalog := func(payload object, revision <-chan struct{}) bool {
-		catalogMu.Lock()
-		defer catalogMu.Unlock()
-		select {
-		case <-revision:
-			current, _ := c.pool.View()
-			if !current.Ready {
-				payload = nil
-			} else if payload != nil && payload["source"] == "command" {
-				return true
-			} else {
-				payload = catalog(b, current, "registry_update", "")
+	pub := &sessionPublisher{connector: c, client: m, binding: b, topics: t}
+	stream := snapshotStream{pending: make(chan snapshotJob, 1)}
+	workers.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job := <-stream.pending:
+				pub.snapshot(job.ctx, job.entities, "full_snapshot", job.id)
+				job.cancel()
+				if !m.IsConnectionOpen() {
+					cancel()
+					return
+				}
 			}
-		default:
 		}
-		if payload == nil {
-			ok := wait(ctx, m.Publish(t.path("catalog"), 1, true, []byte{}))
-			if ok {
-				c.synced.Store(0)
-			}
-			return ok
-		}
-		ok := publish(ctx, m, t.path("catalog"), true, payload)
-		if n, valid := payload["deviceCount"].(int); ok && valid {
-			c.synced.Store(int64(n))
-		}
-		return ok
-	}
+	})
 	for i := 0; i < 4; i++ {
 		workers.Add(1)
 		go func() {
@@ -594,8 +588,11 @@ func (c *Connector) session(parent context.Context, b Binding) {
 						return
 					}
 					item.ack()
+					if len(r.fullSnapshot) > 0 {
+						stream.replace(ctx, item.sequence, id, r.fullSnapshot)
+					}
 					if r.catalog != nil {
-						if !retainCatalog(r.catalog, r.revision) {
+						if _, _, ok := pub.retainCatalog(ctx, r.catalogSnapshot, r.revision, "command", id, true, r.catalog); !ok {
 							cancel()
 							return
 						}
@@ -625,8 +622,6 @@ func (c *Connector) session(parent context.Context, b Binding) {
 			}
 		}()
 	}
-	heartbeat := time.NewTicker(30 * time.Second)
-	defer heartbeat.Stop()
 	online := func() bool {
 		ok := publish(ctx, m, t.path("presence"), true, c.presence(b, "online"))
 		if ok {
@@ -636,13 +631,30 @@ func (c *Connector) session(parent context.Context, b Binding) {
 	}
 	// Remove any catalog retained by an earlier connection before advertising
 	// the bridge online when the engine has not yet supplied a complete snapshot.
-	if initial, rev := c.pool.View(); !initial.Ready && !retainCatalog(nil, rev) {
-		return
+	if initial, rev := c.pool.View(); !initial.Ready {
+		if _, _, ok := pub.retainCatalog(ctx, initial, rev, "startup_snapshot", "", false, nil); !ok {
+			return
+		}
 	}
 	if !online() {
 		return
 	}
 	c.connected.Store(true)
+	workers.Go(func() {
+		heartbeat := time.NewTicker(30 * time.Second)
+		defer heartbeat.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-heartbeat.C:
+				if !online() {
+					cancel()
+					return
+				}
+			}
+		}
+	})
 	if s := c.local.Load(); s != nil && s.binding == b {
 		workers.Add(1)
 		go func() {
@@ -652,49 +664,5 @@ func (c *Connector) session(parent context.Context, b Binding) {
 			})
 		}()
 	}
-	// View supplies one wakeup for all intervening changes. The pool retains just the latest
-	// state per entity. Reconnects always resnapshot, so queued MQTT packets never grow offline.
-	var previous map[string]pool.Entity
-	for ctx.Err() == nil {
-		v, changed := c.pool.View()
-		if v.Ready {
-			source := "ha_state_changed"
-			if previous == nil {
-				source = "startup_snapshot"
-			}
-			current := make(map[string]pool.Entity)
-			for _, d := range v.Devices {
-				for _, e := range d.Entities {
-					current[e.ID] = e
-					if old, ok := previous[e.ID]; !ok || !reflect.DeepEqual(old, e) {
-						eventSource := source
-						if s := c.local.Load(); s != nil && s.commandState(e.ID, e.State, e.LastUpdated) {
-							eventSource = "command"
-						}
-						if !publish(ctx, m, t.path("state/"+e.ID), false, state(b, e, eventSource, "")) {
-							return
-						}
-					}
-				}
-			}
-			if !retainCatalog(catalog(b, v, source, ""), changed) {
-				return
-			}
-			previous = current
-		} else {
-			previous = nil
-			if !retainCatalog(nil, changed) {
-				return
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-changed:
-		case <-heartbeat.C:
-			if !online() {
-				return
-			}
-		}
-	}
+	pub.syncPool(ctx)
 }

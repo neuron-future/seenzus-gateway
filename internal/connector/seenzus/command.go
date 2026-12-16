@@ -84,9 +84,11 @@ func digest(v any) string {
 
 type response struct {
 	outcome
-	states   []pool.Entity
-	catalog  object
-	revision <-chan struct{}
+	states          []pool.Entity
+	fullSnapshot    []pool.Entity
+	catalog         object
+	catalogSnapshot pool.Snapshot
+	revision        <-chan struct{}
 }
 
 func denied(status int, reason string) response {
@@ -175,7 +177,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		data = pool.Services()
 	case "/api/seenzus/device-catalog", "/api/seenzus/devices":
 		cat := catalog(b, s, "command", req.MsgID)
-		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, revision: revision}
+		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, catalogSnapshot: s, revision: revision}
 	case "/api/states":
 		rows := []object{}
 		for _, d := range s.Devices {
@@ -184,7 +186,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 				touched = append(touched, e)
 			}
 		}
-		data = rows
+		return response{outcome: outcome{Status: 200, Data: rows}, fullSnapshot: touched}
 	default:
 		if !strings.HasPrefix(path, "/api/states/") {
 			return denied(404, "Endpoint unavailable")
