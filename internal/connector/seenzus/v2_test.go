@@ -35,6 +35,7 @@ type fixtureV2 struct {
 	port                        int
 	sessions                    map[string]object
 	sessionLabels               []string
+	firstState                  string
 }
 
 func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
@@ -57,9 +58,15 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 		switch strings.TrimPrefix(r.URL.Path, prefixV2) {
 		case "session":
 			f.sessionLabels = append(f.sessionLabels, str(body["environment"]))
-			if f.result.Load() == "fallback" && len(f.sessionLabels) == 1 {
-				reply(400, object{"ok": false, "error": "pairing_origin_mismatch"})
-				return
+			if f.result.Load() == "fallback" {
+				if len(f.sessionLabels) == 1 {
+					f.firstState = str(body["state"])
+					reply(400, object{"ok": false, "error": "pairing_origin_mismatch"})
+					return
+				}
+				if f.firstState == "" || body["state"] != f.firstState {
+					t.Error("session retry changed state")
+				}
 			}
 			if body["flow"] == "device" {
 				if _, present := body["redirectUri"]; present || body["protocolVersion"] != float64(2) || body["environment"] != "custom" || len(str(body["state"])) != 64 || str(body["haInstanceId"]) == "" || body["claimHash"] != nil || body["bridgeName"] != c.machineName() {

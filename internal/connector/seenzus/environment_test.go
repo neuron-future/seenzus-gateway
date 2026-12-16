@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -13,6 +14,110 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
+
+func TestNamedRelayCallback(t *testing.T) {
+	const origin, label = "https://relay.example.invalid", "staging-lab"
+	for _, version := range []string{"legacy", "legacy-echo", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			c := testPairConnector(t)
+			old := http.DefaultTransport
+			defer func() { http.DefaultTransport = old }()
+			starts, exchanges := 0, 0
+			var state string
+			http.DefaultTransport = customRelayTransport(func(r *http.Request) object {
+				var body object
+				if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&body) != nil {
+					t.Fatal("invalid relay request")
+				}
+				switch r.URL.Path {
+				case prefixV2 + "session":
+					starts++
+					state = str(body["state"])
+					if body["environment"] != label || state == "" {
+						t.Fatal("missing operator label or state")
+					}
+					reply := object{"sessionId": "fixture", "pairingPageUrl": origin + "/approve"}
+					if version != "legacy" {
+						reply["environment"] = label
+					}
+					if version == "v2" {
+						reply["protocolVersion"] = 2
+					}
+					return reply
+				case prefixV2 + "callback/exchange":
+					exchanges++
+					if body["state"] != state || body["sessionId"] != "fixture" || body["code"] != "fixture-code" {
+						t.Fatal("incorrect exchange")
+					}
+					return object{"sessionId": "fixture", "mqtt": testPayload(nil)["mqtt"]}
+				default:
+					t.Fatal("unexpected relay endpoint")
+					return nil
+				}
+			})
+			out, err := c.Do(t.Context(), "bind", object{"mode": "relay", "environment": "custom", "custom_environment": label, "api_base": origin + "/api/seenzus", "callback_scope": "local"})
+			if err != nil || obj(out)["environment"] != label || starts != 1 {
+				t.Fatal("named invitation failed", err)
+			}
+			link := str(obj(out)["redirect_uri"]) + "?state=" + state + "&code=fixture-code"
+			if receive(c, link+"&environment=custom").Code != 400 {
+				t.Fatal("unexpected environment accepted")
+			}
+			if version == "v2" {
+				if receive(c, link).Code != 400 {
+					t.Fatal("V2 callback accepted without an environment")
+				}
+			}
+			if version != "legacy" {
+				link += "&environment=" + label
+			}
+			if receive(c, link).Code != 200 || exchanges != 1 {
+				t.Fatal("callback did not complete exactly once")
+			}
+			b, err := c.load()
+			if err != nil || b.Environment != label || b.Broker == "" || b.Pending != nil {
+				t.Fatal("operator label did not survive binding", err)
+			}
+		})
+	}
+}
+
+func TestProductionRelayOrigin(t *testing.T) {
+	for base, env := range map[string]string{
+		"https://app.seenzus.cn:443/api/seenzus": "cn",
+		"https://seenzus.ai:443/api/seenzus":     "global",
+		"HTTPS://APP.SEENZUS.CN:443/other":       "cn",
+		"HTTPS://SEENZUS.AI:0443/other":          "global",
+		"https://app.seenzus.cn:8443":            "custom",
+		"http://seenzus.ai:443":                  "custom",
+	} {
+		t.Run(base, func(t *testing.T) {
+			if environmentFor(base) != env {
+				t.Fatal("incorrect origin classification")
+			}
+			if env == "custom" {
+				return
+			}
+			args := object{"environment": "custom", "api_base": base, "custom_environment": "staging-lab"}
+			if _, _, err := preset(args); err == nil || matchesEnvironment(base, "staging-lab") {
+				t.Fatal("production origin accepted a custom label")
+			}
+			// Verify the retry guard independently of the CLI and preset checks.
+			old := http.DefaultTransport
+			defer func() { http.DefaultTransport = old }()
+			calls := 0
+			http.DefaultTransport = sessionTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"ok":false,"error":"pairing_origin_mismatch"}`))}, nil
+			})
+			p := &directPair{environment: env}
+			_, retried, err := p.requestSession(t.Context(), base, object{"protocolVersion": 2})
+			if err == nil || retried || calls != 1 {
+				t.Fatal("production origin retried")
+			}
+		})
+	}
+}
 
 func TestRelayEnvironmentFallback(t *testing.T) {
 	const label = "staging-lab"
@@ -113,29 +218,36 @@ func TestRelayEnvironmentFailure(t *testing.T) {
 		unavailableCode = "connector_unavailable"
 		unsupported     = "device_flow_unsupported"
 	)
+	failure := func(reason string) object { return object{"ok": false, "error": reason} }
 	for _, flow := range []string{"device", "callback"} {
 		for _, tc := range []struct {
 			name, env  string
 			status     int
-			reason     string
+			response   object
 			attempts   int
 			deviceCode string
 		}{
-			{"invalid context", label, 400, "invalid_pairing_context", 1, unsupported},
-			{"missing redirect", label, 400, "missing_redirect_or_state", 1, unsupported},
-			{"other reason", label, 400, mismatch + "_other", 1, unavailableCode},
-			{"missing endpoint", label, 404, mismatch, 1, unsupported},
-			{"server error", label, 500, mismatch, 1, unavailableCode},
-			{"network error", label, 0, "", 1, unavailableCode},
-			{"cn", "cn", 400, mismatch, 1, unavailableCode},
-			{"global", "global", 400, mismatch, 1, unavailableCode},
-			{"generic", "custom", 400, mismatch, 1, unavailableCode},
-			{"repeat mismatch", label, 400, mismatch, 2, unavailableCode},
-			{"unsupported on retry", label, 404, "", 2, unsupported},
-			{"missing initial echo", label, 200, "", 1, "invalid_binding"},
-			{"missing echo", label, 200, "", 2, "invalid_binding"},
-			{"wrong echo", label, 200, label, 2, "invalid_binding"},
-			{"unsolicited custom", label, 200, "custom", 1, "invalid_binding"},
+			{"invalid context", label, 400, failure("invalid_pairing_context"), 1, unsupported},
+			{"missing redirect", label, 400, failure("missing_redirect_or_state"), 1, unsupported},
+			{"other reason", label, 400, failure(mismatch + "_other"), 1, unavailableCode},
+			{"missing endpoint", label, 404, failure(mismatch), 1, unsupported},
+			{"server error", label, 500, failure(mismatch), 1, unavailableCode},
+			{"network error", label, 0, nil, 1, unavailableCode},
+			{"cn", "cn", 400, failure(mismatch), 1, unavailableCode},
+			{"global", "global", 400, failure(mismatch), 1, unavailableCode},
+			{"generic", "custom", 400, failure(mismatch), 1, unavailableCode},
+			{"repeat mismatch", label, 400, failure(mismatch), 2, unavailableCode},
+			{"unsupported on retry", label, 404, failure(""), 2, unsupported},
+			{"legacy wrong echo", label, 200, object{"environment": "custom"}, 1, unsupported},
+			{"legacy null echo", label, 200, object{"environment": nil}, 1, unsupported},
+			{"missing initial echo", label, 200, object{"protocolVersion": 2}, 1, "invalid_binding"},
+			{"generic missing echo", "custom", 200, object{"protocolVersion": 2}, 1, "invalid_binding"},
+			{"missing version", label, 200, object{"environment": "custom"}, 2, unsupported},
+			{"null version", label, 200, object{"protocolVersion": nil, "environment": "custom"}, 2, unsupported},
+			{"missing echo", label, 200, object{"protocolVersion": 2}, 2, "invalid_binding"},
+			{"null echo", label, 200, object{"protocolVersion": 2, "environment": nil}, 2, "invalid_binding"},
+			{"wrong echo", label, 200, object{"protocolVersion": 2, "environment": label}, 2, "invalid_binding"},
+			{"unsolicited custom", label, 200, object{"protocolVersion": 2, "environment": "custom"}, 1, "invalid_binding"},
 		} {
 			t.Run(flow+"/"+tc.name, func(t *testing.T) {
 				c := testPairConnector(t)
@@ -167,21 +279,18 @@ func TestRelayEnvironmentFailure(t *testing.T) {
 						json.NewDecoder(r.Body).Decode(&body) != nil || body["environment"] != env {
 						t.Error("unexpected request")
 					}
-					status, reason := tc.status, tc.reason
+					status, reply := tc.status, tc.response
 					if calls < tc.attempts {
-						status, reason = 400, mismatch
+						status, reply = 400, failure(mismatch)
 					}
 					if status == 0 {
 						return nil, errors.New("offline")
 					}
-					reply := object{"ok": false, "error": reason}
 					if status == 200 {
 						reply = deviceReply(origin, "wps_fixture")
-						if reason == "" {
-							delete(reply, "environment")
-						} else {
-							reply["environment"] = reason
-						}
+						delete(reply, "protocolVersion")
+						delete(reply, "environment")
+						maps.Copy(reply, tc.response)
 					}
 					raw, _ := json.Marshal(reply)
 					return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(raw))}, nil

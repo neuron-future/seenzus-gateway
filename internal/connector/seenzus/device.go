@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -44,7 +43,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 	if claimHash != "" {
 		body["claimHash"] = claimHash
 	}
-	reply, err := p.requestSession(ctx, base, body)
+	reply, _, err := p.requestSession(ctx, base, body)
 	if err != nil {
 		var f *pairingFailure
 		if errors.As(err, &f) && (f.status == 404 || f.status == 400 && (f.reason == "invalid_pairing_context" || f.reason == "missing_redirect_or_state")) {
@@ -82,21 +81,10 @@ func validDeviceLink(base, link, id string) bool {
 	}
 	origin, e := url.Parse(base)
 	u, err := url.Parse(link)
-	if e != nil || err != nil || u.User != nil || origin.Scheme != u.Scheme || u.Path != "/pair" || u.RawQuery != "session_id="+id || strings.HasSuffix(u.Host, ":") {
+	if e != nil || err != nil || u.User != nil || u.Path != "/pair" || u.RawQuery != "session_id="+id || strings.HasSuffix(u.Host, ":") {
 		return false
 	}
-	canonical := func(v *url.URL) string {
-		port := v.Port()
-		if port == "" {
-			if v.Scheme == "https" {
-				port = "443"
-			} else {
-				port = "80"
-			}
-		}
-		return net.JoinHostPort(strings.ToLower(v.Hostname()), port)
-	}
-	return canonical(origin) == canonical(u)
+	return sameOrigin(origin, u)
 }
 
 func (c *Connector) watchDevice(ctx context.Context, p *directPair) {

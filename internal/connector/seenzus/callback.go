@@ -20,12 +20,32 @@ import (
 
 const CallbackPath = "/api/seenzus_bridge/quick_pair/callback"
 
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+				return strconv.FormatUint(n, 10)
+			}
+			return p
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			return "443"
+		case "http":
+			return "80"
+		}
+		return ""
+	}
+	return strings.ToLower(a.Scheme) == strings.ToLower(b.Scheme) &&
+		strings.ToLower(a.Hostname()) == strings.ToLower(b.Hostname()) && port(a) == port(b)
+}
+
 func environmentFor(base string) string {
 	u, _ := url.Parse(base)
 	if u != nil {
 		for env, raw := range environments {
 			b, _ := url.Parse(raw)
-			if b.Scheme == u.Scheme && strings.EqualFold(b.Host, u.Host) {
+			if sameOrigin(b, u) {
 				return env
 			}
 		}
@@ -140,8 +160,8 @@ func parseCallback(raw string) (url.Values, error) {
 	return q, nil
 }
 func (p *directPair) matches(q url.Values) bool {
-	// Only pre-V2 callbacks on an unmodified preset may omit the label.
-	legacy := !p.cloud.V2 && !q.Has("environment") && p.environment == environmentFor(p.cloud.API)
+	// A retry must have confirmed V2 before the invitation was published.
+	legacy := !p.cloud.V2 && !q.Has("environment")
 	return !p.consumed && time.Now().Before(p.expires) && p.cloud.State != "" && subtle.ConstantTimeCompare([]byte(p.cloud.State), []byte(q.Get("state"))) == 1 &&
 		(!q.Has("session_id") || q.Get("session_id") == p.cloud.ID) && p.wireEnvironment != "" && (legacy || q.Get("environment") == p.wireEnvironment)
 }

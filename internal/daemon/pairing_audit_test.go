@@ -31,7 +31,7 @@ func TestPairingAuditSkipsOnlyReads(t *testing.T) {
 	}
 	defer s.sessions.Close()
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sessionId": "fixture", "protocolVersion": 2, "pairingPageUrl": "http://" + r.Host + "/approve"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessionId": "fixture", "protocolVersion": 2, "environment": "custom", "pairingPageUrl": "http://" + r.Host + "/approve"})
 	}))
 	defer relay.Close()
 	ctx, cancel := context.WithCancel(t.Context())

@@ -287,7 +287,7 @@ func (c *Connector) pair(ctx context.Context, args object) (Binding, error) {
 // Some custom origins know their operator label, others only recognize "custom".
 // Retry session creation once on an explicit origin mismatch, keeping the same
 // endpoint, state and local trust label. Native legacy requests have no label.
-func (p *directPair) requestSession(ctx context.Context, base string, body object) (object, error) {
+func (p *directPair) requestSession(ctx context.Context, base string, body object) (object, bool, error) {
 	wireEnv := p.environment
 	v2 := body["protocolVersion"] == 2
 	if v2 {
@@ -295,17 +295,18 @@ func (p *directPair) requestSession(ctx context.Context, base string, body objec
 	}
 	reply, err := pairingRequest(ctx, base, http.MethodPost, "session", body)
 	var failure *pairingFailure
-	if errors.As(err, &failure) && failure.status == http.StatusBadRequest && failure.reason == "pairing_origin_mismatch" &&
-		v2 && wireEnv != "custom" && environmentFor(base) == "custom" {
+	retried := errors.As(err, &failure) && failure.status == http.StatusBadRequest && failure.reason == "pairing_origin_mismatch" &&
+		v2 && wireEnv != "custom" && environmentFor(base) == "custom"
+	if retried {
 		wireEnv = "custom"
 		body["environment"] = wireEnv
 		reply, err = pairingRequest(ctx, base, http.MethodPost, "session", body)
 	}
 	if err != nil {
-		return nil, err
+		return nil, retried, err
 	}
 	p.wireEnvironment = wireEnv
-	return reply, nil
+	return reply, retried, nil
 }
 
 func (c *Connector) createPair(ctx context.Context, base, machineName string, p *directPair) (pairingSession, error) {
@@ -322,16 +323,16 @@ func (c *Connector) createPair(ctx context.Context, base, machineName string, p 
 		}
 		body["haInstanceId"], body["protocolVersion"] = cfg.InstallID, 2
 	}
-	reply, e := p.requestSession(ctx, base, body)
+	reply, retried, e := p.requestSession(ctx, base, body)
 	if e != nil {
 		return pairingSession{}, e
 	}
 	session := pairingSession{API: base, ID: str(reply["sessionId"]), State: stateKey, AuthorizationURL: first(str(reply["pairingPageUrl"]), str(reply["authorizeUrl"]), str(reply["pairingUrl"])), Created: time.Now().UTC(), V2: reply["protocolVersion"] == float64(2)}
-	// A named custom origin must confirm the requested label on either attempt.
-	if (reply["environment"] != nil || p.environment != environmentFor(base)) && reply["environment"] != p.wireEnvironment {
+	// Only a first-attempt legacy response may omit the version and label.
+	if !session.V2 && (retried || reply["protocolVersion"] != nil) {
 		return pairingSession{}, invalid()
 	}
-	if reply["protocolVersion"] != nil && !session.V2 {
+	if env, present := reply["environment"]; (session.V2 || present) && env != p.wireEnvironment {
 		return pairingSession{}, invalid()
 	}
 	if raw := str(reply["expiresAt"]); raw != "" {
