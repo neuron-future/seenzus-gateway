@@ -187,6 +187,10 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 		plan, _ := res.Data.(map[string]any)
 		commit, license := control.Str(plan, "commit"), control.Str(plan, "license_sha256")
 		original := control.Str(plan, "license_text")
+		if archive := control.Str(plan, "archive_sha256"); archive != "" {
+			v.args["approved_archive_sha256"] = archive
+			fmt.Fprintln(progress, "Archive SHA-256:", cell(archive), "Source:", cell(plan["download_source"]), "Integrity:", cell(plan["integrity"]))
+		}
 		if commit == "" || license == "" || original == "" {
 			return control.Failure(4, "invalid_preview", "Gateway did not return a pinned commit and its original license.")
 		}

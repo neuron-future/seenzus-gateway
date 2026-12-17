@@ -46,7 +46,7 @@ func pendingFixture(t *testing.T) (*Catalog, string, Plan) {
 func TestPendingInstallCLI(t *testing.T) {
 	for _, scenario := range []string{"offline", "moved_HEAD"} {
 		t.Run(scenario, func(t *testing.T) {
-			c, dir, p := pendingFixture(t)
+			c, dir, p := verifiedPending(t)
 			requests, activations := 0, 0
 			c.client.Transport = transport(func(*http.Request) (*http.Response, error) {
 				requests++
@@ -55,7 +55,7 @@ func TestPendingInstallCLI(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(advertisement(strings.Repeat("b", 40) + " HEAD")))}, nil
 			})
-			c.Activate = func() error { activations++; return nil }
+			c.Activate = func(Activation) error { activations++; return nil }
 			args := map[string]any{"domain": p.Domain, "repository": p.Repository, "dry_run": true}
 			raw, err := c.Do(t.Context(), "install", args)
 			if err != nil {
@@ -69,7 +69,8 @@ func TestPendingInstallCLI(t *testing.T) {
 			args["yes"] = true
 			args["approved_commit"] = preview.Commit
 			args["approved_license_sha256"] = preview.LicenseSHA256
-			for _, key := range []string{"approved_commit", "approved_license_sha256", "ref"} {
+			args["approved_archive_sha256"] = preview.ArchiveSHA256
+			for _, key := range []string{"approved_commit", "approved_license_sha256", "approved_archive_sha256", "ref"} {
 				old := args[key]
 				args[key] = strings.Repeat("b", 40)
 				var fault *config.Fault
@@ -100,7 +101,7 @@ func TestInvalidPendingInstall(t *testing.T) {
 	for _, name := range []string{"domain", "repo", "commit", "uppercase", "url", "license", "digest", "missing", "broken", "marker_dir", "manifest_dir", "manifest_missing", "wrong_request"} {
 		t.Run(name, func(t *testing.T) {
 			c, dir, p := pendingFixture(t)
-			c.Activate = func() error { t.Fatal("activated invalid installation"); return nil }
+			c.Activate = func(Activation) error { t.Fatal("activated invalid installation"); return nil }
 			args := map[string]any{"domain": p.Domain, "repository": p.Repository, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256, "yes": true}
 			switch name {
 			case "domain":
@@ -171,7 +172,7 @@ func rejectPendingLicense(t *testing.T, c *Catalog, dir string, p Plan) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Activate = func() error { t.Fatal("activated inconsistent installation"); return nil }
+	c.Activate = func(Activation) error { t.Fatal("activated inconsistent installation"); return nil }
 	for _, args := range []map[string]any{
 		{"domain": p.Domain, "repository": p.Repository, "dry_run": true},
 		{"domain": p.Domain, "repository": p.Repository, "yes": true, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256},

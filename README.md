@@ -101,6 +101,10 @@ export SEENZUS_GATEWAY_HOME="$PWD/output/gateway"
 
 The default image includes English and Simplified Chinese. To add Japanese at build time, pass `--build-arg SEENZUS_GATEWAY_LANGUAGES=en,zh-Hans,ja` and use a different local tag. Translations come from the same Core wheel. Set `UV_INDEX_URL` at runtime to choose a PyPI mirror. For the build, pass `--build-arg UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple`. Each supported Core version uses its own constraints file and derives the frontend version and dependency directory from the Core release.
 
+## Community integrations / 社区集成
+
+See [社区集成镜像与首次安装](docs/COMMUNITY.md) for trusted ZIP pins in `catalog.json`, ordered HTTPS mirrors with optional GitHub fallback, first-install discovery and the managed engine's `SEENZUS_GATEWAY_UV_INDEX_URL` setting. GitHub and PyPI remain the defaults.
+
 ## Companion services / 伴随服务
 
 The supplied engine template selects the API, onboarding and recorder integrations explicitly. Enabling the entire upstream `default_config:` bundle also requests media and discovery services. Its `go2rtc` dependency requires a separate binary that this headless image does not ship.

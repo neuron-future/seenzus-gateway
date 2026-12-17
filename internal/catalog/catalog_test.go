@@ -79,8 +79,9 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 	z := zip.NewWriter(&buf)
 	for name, value := range map[string]string{
 		"LICENSE": "Apache License, Version 2.0\n" + strings.Repeat("test terms\n", 1027),
-		"custom_components/midea_auto_cloud/manifest.json": `{"domain":"midea_auto_cloud","name":"Midea Auto Cloud","version":"1.0.0","config_flow":true,"requirements":["lupa>=2.0"]}`,
-		"custom_components/midea_auto_cloud/__init__.py":   "# fixture",
+		"custom_components/midea_auto_cloud/manifest.json":  `{"domain":"midea_auto_cloud","name":"Midea Auto Cloud","version":"1.0.0","config_flow":true,"requirements":["lupa>=2.0"]}`,
+		"custom_components/midea_auto_cloud/__init__.py":    "# fixture",
+		"custom_components/midea_auto_cloud/config_flow.py": "# fixture",
 	} {
 		f, err := z.Create(domain + "-" + fixtureSHA + "/" + name)
 		if err != nil {
@@ -106,7 +107,7 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
 	})
 	activated := false
-	c.Activate = func() error { activated = true; return nil }
+	c.Activate = func(a Activation) error { activated = a.FirstInstall && a.ConfigFlow && a.Domain == domain; return nil }
 	raw, err := c.Do(t.Context(), "install", map[string]any{"domain": domain, "dry_run": true})
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +116,7 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 	if activated || p.Noncommercial || p.Notice != LicenseNotice || p.Commit != fixtureSHA || len(p.LicenseText) < 11000 {
 		t.Fatal("wrong preview")
 	}
-	raw, err = c.Do(t.Context(), "install", map[string]any{"domain": domain, "yes": true, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256})
+	raw, err = c.Do(t.Context(), "install", map[string]any{"domain": domain, "yes": true, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256, "approved_archive_sha256": p.ArchiveSHA256})
 	if err != nil || !activated || !raw.(Plan).Installed {
 		t.Fatal("installation not activated", err)
 	}
@@ -190,6 +191,7 @@ func TestPinnedInstallation(t *testing.T) {
 	delete(args, "dry_run")
 	args["yes"] = true
 	args["approved_commit"] = preview.Commit
+	args["approved_archive_sha256"] = preview.ArchiveSHA256
 	args["approved_license_sha256"] = strings.Repeat("0", 64)
 	if _, err = c.Do(t.Context(), "install", args); err == nil {
 		t.Fatal("mismatched license was accepted")
@@ -204,8 +206,11 @@ func TestPinnedInstallation(t *testing.T) {
 	}
 	currentCommit = fixtureSHA
 	activations := 0
-	c.Activate = func() error {
+	c.Activate = func(a Activation) error {
 		activations++
+		if a.FirstInstall != (activations == 1) || a.ConfigFlow {
+			t.Fatal("pending activation was misclassified")
+		}
 		if _, err := os.Stat(filepath.Join(root, "engine", "custom_components", "fixture_lamp", "manifest.json")); err != nil {
 			t.Fatal("activated before publication")
 		}
