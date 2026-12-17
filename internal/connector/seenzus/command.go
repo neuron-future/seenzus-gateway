@@ -52,7 +52,7 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 	if !segment.MatchString(id) {
 		return command{}, false
 	}
-	c := command{strings.ToUpper(first(str(v["method"]), "GET")), first(str(v["path"]), "/"), id, strings.TrimSpace(str(v["operationKey"])), obj(v["body"]), v[initiatorField] == initiatorUser}
+	c := command{strings.ToUpper(first(str(v["method"]), "GET")), first(str(v["path"]), "/"), id, strings.TrimSpace(str(v["operationKey"])), obj(v["body"]), v[initiatorField] == initiatorUser && jsontext.Value(raw).IsValid()}
 	if len(c.OperationKey) > 512 || len(c.Path) > 512 {
 		return command{}, false
 	}
@@ -95,6 +95,12 @@ type response struct {
 const initiatorField = "initiator"
 const initiatorUser = "user_direct"
 
+// A host can opt a custom environment into gateway management. That does
+// not make it an official issuer of user gestures.
+func officialIssuer(b Binding) bool {
+	return environments[b.Environment] != "" && trustedGateway(b)
+}
+
 func manualRefusal(err error) bool {
 	var f *config.Fault
 	return errors.As(err, &f) && f.Code == pool.ManualCode
@@ -135,14 +141,17 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		if len(parts) != 2 {
 			return denied(404, "Endpoint unavailable")
 		}
-		allowed, _ := pool.Services()[parts[0]].(object)
-		if _, ok := allowed[parts[1]]; !ok {
+		person := req.Person && officialIssuer(b)
+		if err := pool.CheckService(parts[0], parts[1], req.Body, person); err != nil {
+			if manualRefusal(err) {
+				return manualOnly()
+			}
 			return denied(403, "Service blocked by bridge security policy")
 		}
 		if !s.Ready {
 			return denied(503, "Device pool unavailable")
 		}
-		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body, req.Person && trustedGateway(b))
+		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body, person)
 		if manualRefusal(e) {
 			return manualOnly()
 		}

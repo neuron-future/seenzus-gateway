@@ -384,17 +384,25 @@ type controlPlan struct {
 	byPerson        bool
 }
 
-func (p *Pool) prepare(domain, service string, body object, selected *Entity, byPerson bool) (*controlPlan, error) {
-	fields, ok := services[domain][service]
-	if !ok {
+// CheckService lets a remote connector apply the same service allowlist
+// before checking the availability of its device pool.
+func CheckService(domain, service string, body object, byPerson bool) error {
+	if _, ok := services[domain][service]; !ok {
 		// Some restricted equipment has no supported action at all. An agent
 		// still gets the answer that tells the user what to do.
 		if (domain == "water_heater" || domain == "valve") && !byPerson && !switchesOff(service, body) {
-			return nil, manualOnly()
+			return manualOnly()
 		}
-		return nil, config.NewError(1, "forbidden", "service is outside the device control policy")
+		return config.NewError(1, "forbidden", "service is outside the device control policy")
 	}
-	allowed := words(fields)
+	return nil
+}
+
+func (p *Pool) prepare(domain, service string, body object, selected *Entity, byPerson bool) (*controlPlan, error) {
+	if err := CheckService(domain, service, body, byPerson); err != nil {
+		return nil, err
+	}
+	allowed := words(services[domain][service])
 	for key, v := range body {
 		if key != "entity_id" && (!allowed[key] || !publicValue(v)) {
 			return nil, invalid()

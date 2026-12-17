@@ -8,15 +8,17 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"strings"
 	"time"
 )
 
 type localAction struct{ device, control, service string }
 type localTarget struct {
-	ticket  string
-	entity  string
-	execute func(context.Context) (any, error)
+	manualRequired bool
+	ticket         string
+	entity         string
+	execute        func(context.Context) (any, error)
 }
 
 type localLease struct {
@@ -111,7 +113,7 @@ func (g *localLease) ticketUser(b Binding, ticket, entity, service string) (stri
 	if json.Unmarshal(raw, &fields) != nil {
 		return "", false
 	}
-	return claim.UserID, fields[initiatorField] == initiatorUser
+	return claim.UserID, fields[initiatorField] == initiatorUser && jsontext.Value(raw).IsValid() && officialIssuer(b)
 }
 
 func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
@@ -168,7 +170,7 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		if err != nil {
 			execute = nil
 		}
-		grant.targets[a] = localTarget{ticket, entity, execute}
+		grant.targets[a] = localTarget{ticket: ticket, entity: entity, execute: execute, manualRequired: manualRefusal(err)}
 	}
 	return grant
 }

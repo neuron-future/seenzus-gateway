@@ -14,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	bridge "github.com/neuron-future/seenzus-gateway/internal/mcp"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -43,7 +44,8 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			rows := []any{}
-			for id := range map[string]bool{"lock.door": true, "climate.room": true, "switch.lamp": true} {
+			e.mu.Lock()
+			for id := range e.states {
 				name := strings.SplitN(id, ".", 2)[1]
 				switch in["type"] {
 				case "config/device_registry/list":
@@ -52,6 +54,7 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					rows = append(rows, wire{"id": "r-" + name, "entity_id": id, "device_id": name, "config_entry_id": "account", "platform": "mqtt"})
 				}
 			}
+			e.mu.Unlock()
 			if in["type"] == "config_entries/get" {
 				rows = append(rows, wire{"entry_id": "account", "domain": "mqtt", "state": "loaded"})
 			}
@@ -128,7 +131,7 @@ func deviceFixture(t *testing.T, fake *deviceEngine) (*Server, config.Auth) {
 }
 
 func TestManualActionsAtEveryLocalEntry(t *testing.T) {
-	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off"}}
+	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off", "switch.gas": "off", "switch.heater": "off"}}
 	s, a := deviceFixture(t, fake)
 	_, agent, err := s.agents.Issue("automation", access.Admin, nil)
 	if err != nil {
@@ -145,15 +148,34 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+agent)
 		return entryResponse(s, r).Body.String()
 	}
+	endpoint := httptest.NewServer(s)
+	s.publicURL = endpoint.URL
+	defer endpoint.Close()
+	stdio := func(args map[string]any) string {
+		frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "seenzus_gateway_control_device", "arguments": args}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := bridge.ServeStdio(t.Context(), strings.NewReader(string(frame)), &out, endpoint.URL+"/mcp", agent, bridge.Access{}); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
 	reader := webReader(t, s, a.Admin)
 	web := func(args map[string]any) string {
 		return entryResponse(s, reader("command", map[string]any{"group": "device", "action": "call", "args": args})).Body.String()
 	}
-	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp} {
+	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio} {
 		for _, args := range []map[string]any{
 			{"id": "door", "service": "lock.unlock"},
 			{"id": "lock.door", "service": "unlock"},
 			{"id": "door", "service": "lock.open"},
+			{"id": "gas", "service": "switch.turn_on"},
+			{"id": "switch.gas", "service": "toggle", "dry_run": true},
+			{"id": "heater", "service": "switch.toggle"},
+			{"id": "switch.heater", "service": "turn_on"},
 			{"id": "door", "service": "lock.unlock", "dry_run": true},
 			{"id": "room", "service": "climate.set_temperature", "data": map[string]any{"temperature": 28}},
 			{"id": "room", "service": "climate.turn_on"},
@@ -195,15 +217,15 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	if body := web(map[string]any{"id": "door", "service": "lock.unlock"}); !strings.Contains(body, `"confirmed":true`) {
 		t.Error("web page could not unlock", body)
 	}
-	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp} {
-		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp"} {
+	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio} {
+		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
 			service, id, _ := strings.Cut(action, " ")
 			if body := call(map[string]any{"id": id, "service": service}); !strings.Contains(body, "confirmed") || strings.Contains(body, pool.ManualCode) {
 				t.Errorf("%s %s: %s", name, action, body)
 			}
 		}
 	}
-	if got := fake.sent(); strings.Count(got, "lock/unlock") != 1 || strings.Count(got, "lock/lock") != 2 {
+	if got := fake.sent(); strings.Count(got, "lock/unlock") != 1 || strings.Count(got, "lock/lock") != 3 {
 		t.Error("unexpected commands: ", got)
 	}
 }

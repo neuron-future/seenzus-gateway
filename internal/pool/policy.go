@@ -76,8 +76,14 @@ func deviceRisks(registry any, states map[string]object) map[string]risk {
 
 func entityRisk(inherited risk, registry, device, state object) risk {
 	attrs := obj(state["attributes"])
-	names := []any{registry["entity_id"], registry["name"], registry["original_name"], registry["translation_key"], attrs["friendly_name"],
-		device["name"], device["name_by_user"], device["model"]}
+	names := []any{registry["entity_id"], registry["name"], registry["original_name"], registry["translation_key"], attrs["friendly_name"], registry["device_class"], registry["original_device_class"]}
+	// An ordinary lamp on the same device is independent. A lamp with its
+	// own risk markers or a wrapped switch is still restricted.
+	if strings.HasPrefix(str(registry["entity_id"]), "light.") && registry["platform"] != "switch_as_x" {
+		inherited = 0
+	} else {
+		names = append(names, device["name"], device["name_by_user"], device["model"], device["model_id"])
+	}
 	if matches(riskWords, names...) {
 		inherited |= riskHeat
 	}
@@ -108,7 +114,7 @@ func agentMay(domain, service string, body object, e Entity) bool {
 		}
 	case "light":
 		// A lamp on a heater is only a lamp, unless it wraps a switch.
-		if e.Source.Domain != "switch_as_x" || e.risk == 0 {
+		if e.risk == 0 {
 			return true
 		}
 		if e.risk&riskLock != 0 {
@@ -124,7 +130,7 @@ func agentMay(domain, service string, body object, e Entity) bool {
 		return false
 	}
 	for _, key := range []string{"preset_mode", "mode", "option"} {
-		if matches(riskWords, body[key]) {
+		if matches(riskWords, body[key]) || matches(lockWords, body[key]) {
 			return false
 		}
 	}
@@ -132,7 +138,11 @@ func agentMay(domain, service string, body object, e Entity) bool {
 	// neither says whether the result heats.
 	if domain == "fan" || domain == "humidifier" || service == "select_next" || service == "select_previous" {
 		for _, key := range []string{"preset_mode", "preset_modes", "mode", "options"} {
-			if list, ok := e.Attributes[key].([]any); ok && matches(riskWords, list...) || matches(riskWords, e.Attributes[key]) {
+			values, ok := e.Attributes[key].([]any)
+			if !ok {
+				values = []any{e.Attributes[key]}
+			}
+			if matches(riskWords, values...) || matches(lockWords, values...) {
 				return false
 			}
 		}

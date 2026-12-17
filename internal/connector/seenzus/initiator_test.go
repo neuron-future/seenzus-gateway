@@ -44,6 +44,12 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	plain.Broker = "mqtt://fixture.invalid"
 	custom := trusted
 	custom.Environment = "custom"
+	optedIn := trusted
+	optedIn.Environment = "lab"
+	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "lab")
+	if !trustedGateway(optedIn) {
+		t.Fatal("fixture must have management access")
+	}
 	const body = `"body":{"entity_id":"lock.front"}`
 	for name, c := range map[string]struct {
 		fields  string
@@ -52,6 +58,9 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	}{
 		"marked":               {`"initiator":"user_direct",` + body, trusted, true},
 		"missing":              {body, trusted, false},
+		"duplicate":            {`"initiator":"agent","initiator":"user_direct",` + body, trusted, false},
+		"resident":             {`"initiator":"resident_direct",` + body, trusted, false},
+		"custom management":    {`"initiator":"user_direct",` + body, optedIn, false},
 		"unknown value":        {`"initiator":"user",` + body, trusted, false},
 		"other case":           {`"initiator":"USER_DIRECT",` + body, trusted, false},
 		"padded":               {`"initiator":" user_direct",` + body, trusted, false},
@@ -110,6 +119,16 @@ func TestInitiatorMarkStaysOutOfManagement(t *testing.T) {
 	}
 }
 
+func TestUnsupportedHighRiskServiceRefusal(t *testing.T) {
+	c := &Connector{pool: &countedSwitch{}}
+	for _, path := range []string{"water_heater/turn_on", "water_heater/set_temperature", "valve/open_valve"} {
+		r := c.dispatch(t.Context(), Binding{}, command{Method: "POST", Path: "/api/services/" + path})
+		if r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage {
+			t.Errorf("%s: %+v", path, r.outcome)
+		}
+	}
+}
+
 func TestInitiatorRefusalAfterClaim(t *testing.T) {
 	root := t.TempDir()
 	if err := config.Init(root, config.Settings{Listen: "127.0.0.1:1", EnginePort: 2, BrokerPort: 3}); err != nil {
@@ -148,6 +167,7 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 	}{
 		"missing":     {func(object) {}, false},
 		"marked":      {func(o object) { o["initiator"] = "user_direct" }, true},
+		"resident":    {func(o object) { o["initiator"] = "resident_direct" }, false},
 		"unknown":     {func(o object) { o["initiator"] = "agent" }, false},
 		"wrong type":  {func(o object) { o["initiator"] = true }, false},
 		"other case":  {func(o object) { o["INITIATOR"] = "user_direct" }, false},
@@ -165,6 +185,12 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 			}
 		}
 	}
+	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "lab")
+	c.binding.Environment = "lab"
+	if g := grant(func(o object) { o["initiator"] = "user_direct" }); g == nil || p.persons[len(p.persons)-1] {
+		t.Error("custom management environment lifted action limits")
+	}
+	c.binding.Environment = "cn"
 	// The mark does not widen a ticket's scope.
 	if grant(func(o object) { o["initiator"], o["entityId"] = "user_direct", "switch.other" }) != nil {
 		t.Error("mark bypassed the ticket scope")
@@ -186,5 +212,31 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 	req["initiator"] = "user_direct"
 	if r := c.send(req); r != nil && r["outcome"] != "rejected" || p.calls+int(c.pool.calls.Load()) != 0 {
 		t.Error("client request carried the field", r)
+	}
+}
+
+func (p *restrictedPool) View() (pool.Snapshot, <-chan struct{}) {
+	return (&localPool{}).View()
+}
+
+func TestLANManualRefusalAtGrantAndExecution(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		c := newLocalClient(t)
+		p := &restrictedPool{late: late}
+		c.connector.pool = p
+		id := str(c.body["grantId"])
+		delete(c.grants, id)
+		if r := c.connector.localGrant(c.ctx, c.binding, c.body); r.Status != 200 {
+			t.Fatalf("grant failed: %d", r.Status)
+		}
+		req := c.controlRequest()
+		r := c.send(req)
+		if r["outcome"] != "rejected" || r["error"] != pool.ManualCode || r["message"] != pool.ManualMessage || p.calls != 0 {
+			t.Errorf("late=%v reply=%v calls=%d", late, r, p.calls)
+		}
+		req["challenge"] = c.hello()
+		if c.send(req) != nil {
+			t.Error("duplicate operation ID accepted")
+		}
 	}
 }

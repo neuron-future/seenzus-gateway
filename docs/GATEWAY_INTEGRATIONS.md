@@ -1,6 +1,6 @@
 # 网关集成接入
 
-seenzus-gateway 在官方环境完成云端配对且使用带认证的 MQTT TLS 或安全 WebSocket 时，才通告 `capabilities.integration_pairing`。绑定必须包含世界、来源和桥接 ID。普通设备控制仍使用原有目录和白名单。局域网授权见 [V2 局域网直连](GATEWAY_LAN.md)。
+seenzus-gateway 在官方环境完成云端配对且使用带认证的 MQTT TLS 或安全 WebSocket 时，才通告 `capabilities.integration_pairing`。绑定必须包含空间、来源和桥接 ID。普通设备控制仍使用原有目录和白名单。局域网授权见 [V2 局域网直连](GATEWAY_LAN.md)。
 
 ## 传输边界
 
@@ -12,7 +12,7 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 | GET integrations/search | query | 最多 40 个 domain、name，可带 note |
 | POST auth/start | domain | 只启动本地目录内的集成 |
 | GET auth/status | 无 | 当前会话或 null |
-| POST auth/submit | sessionId、revision、stepId、data | 许可、区域、凭据或家庭选择 |
+| POST auth/submit | sessionId、revision、stepId、data | 许可、区域、凭据或空间选择 |
 | POST auth/callback | sessionId、revision、stepId、data | 仅接收该次登录的 code 和 state |
 
 每个 owner 在该次绑定中最多有一个活动会话，有效期十分钟。每个提交必须匹配当前步骤，成功后版本递增。客户端在 waiting 时可订阅不保留的 `state/auth_session_changed` 空对象并重新查询。此事件不含输入、身份和授权地址。内存重放保护只保存短期消息 ID，重启后旧会话失效。协议未提供跨重启的 start 时效证明，服务端须禁用过期命令重发。已提交的安装可能需要重启引擎。服务端事后复核不能回滚已执行的操作。
@@ -41,7 +41,7 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 {"msgId":"…","method":"POST","path":"/api/services/lock/unlock","operationKey":"…","initiator":"user_direct","body":{"entity_id":"lock.front"}}
 ```
 
-写在 `body` 里不生效，指令会因参数不符被拒绝。`/api/seenzus/` 下的管理消息字段数量固定，不能加。网关只在官方环境配对、来源完整并使用 `mqtts` 或 `wss` 的绑定上认这个标记，手动填写 Broker 的绑定不认。
+写在 `body` 里不生效，指令会因参数不符被拒绝。`/api/seenzus/` 下的管理消息字段数量固定，不能加。网关只在官方环境配对、来源完整并使用 `mqtts` 或 `wss` 的绑定上认这个标记，手动填写 Broker 和自定义环境的绑定都不认。即使自定义环境已获得管理权限也不例外。重复字段和 `resident_direct` 也不能证明是本人操作。
 
 **位置二，局域网授权。** 放在每个目标的 `ticket` 载荷里，和 `userId`、`entityId`、`service` 并列。不能加到授权的 body、目标对象或 App 的局域网请求上。只有这份授权只给界面上的手动开关使用时才能带。
 
