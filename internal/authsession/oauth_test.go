@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -16,6 +17,7 @@ func TestXiaomiOrdinaryOAuth(t *testing.T) {
 		t.Fatal("ordinary provider link misclassified")
 	}
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	n := 0
 	m := New(root, 8123, guarded(t, func(ctx context.Context, g, a string, in object) (any, error) {
 		switch g + "/" + a {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
@@ -63,6 +64,10 @@ func (s *Server) serveClients(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, _, ok := s.browser(r, base); !ok {
 			fail(w, 3, 401, "login_required", "Sign in to this gateway.")
+			return
+		}
+		if availability.LogoHidden(s.root, domain) {
+			http.NotFound(w, r) // the page shows a letter instead
 			return
 		}
 		s.icons.Serve(w, r, domain)

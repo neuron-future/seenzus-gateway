@@ -66,6 +66,7 @@ const notices = new Map([
   ["无法连接本地网关，请检查网络后重试。", "Can't reach the local gateway. Check your network and try again."],
   ["网关响应无法读取。", "Couldn't read the gateway response."],
   ["操作未完成，请重试。", "The action didn't finish. Try again."],
+  ["当前版本暂不提供此集成。", "This integration is not available in the current release."],
   ["授权会话地址无效。", "The authorization link is invalid."],
   ["操作未完成，请稍后重试。", "The action didn't finish. Try again later."],
   ["请复制小米登录后新页面的完整网址，再试一次。", "Copy the full URL from the page that opened after signing in to Xiaomi and try again."],

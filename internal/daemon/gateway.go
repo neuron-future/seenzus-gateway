@@ -289,5 +289,8 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 	if cmd.Writes && !pairingRead(cmd, args, result) {
 		s.audit.record(source, group, action, e)
 	}
+	if note := s.searchNote(group, action, args, e); note != "" && source == "mcp" {
+		return map[string]any{"items": result, "note": note}, nil
+	}
 	return result, e
 }

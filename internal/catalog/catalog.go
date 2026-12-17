@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/service"
 )
@@ -89,12 +90,21 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 	case "search":
 		result := []Integration{}
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
+		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
+				if hidden[entry.Domain] {
+					continue
+				}
 				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) || (entry.Domain == "midea_auto_cloud" && query == "美的") {
 					entry.CompanionServices = service.ForIntegration(entry.Domain)
 					result = append(result, entry)
 				}
+			}
+		}
+		if len(result) == 0 {
+			if err := availability.Search(c.root, query); err != nil {
+				return nil, err
 			}
 		}
 		sort.Slice(result, func(i, j int) bool {
@@ -245,7 +255,13 @@ type Activation struct {
 
 func (c *Catalog) install(ctx context.Context, community map[string]Integration, args map[string]any) (any, error) {
 	domain := arg(args, "domain", "id")
-	if !domainPattern.MatchString(domain) || reserved(domain) {
+	if !domainPattern.MatchString(domain) {
+		return nil, invalid("choose an installable integration domain")
+	}
+	if err := availability.Check(c.root, domain); err != nil {
+		return nil, err
+	}
+	if reserved(domain) {
 		return nil, invalid("choose an installable integration domain")
 	}
 	entry, found := community[domain]

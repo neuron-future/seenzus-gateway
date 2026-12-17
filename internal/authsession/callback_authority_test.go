@@ -11,6 +11,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -18,6 +19,7 @@ import (
 // Only a local synthetic callback and isolated HTTP handler are created.
 func TestAlreadyOpenedWindowChecksRevokedIssuerAtDelivery(t *testing.T) {
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	store := access.New(root)
 	agent, _, e := store.Issue("pair fixture", access.Admin, nil)
 	if e != nil {

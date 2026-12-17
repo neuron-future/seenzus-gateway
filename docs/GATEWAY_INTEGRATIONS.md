@@ -9,12 +9,12 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 | 方法与路径 | 其他参数 | 结果 |
 | --- | --- | --- |
 | GET integrations | 无 | groups、companions |
-| GET integrations/search | query | 最多 40 个 domain、name |
+| GET integrations/search | query | 最多 40 个 domain、name，可带 note |
 | POST auth/start | domain、可选 language | 只启动本地目录内的集成 |
 | GET auth/status | 无 | 当前会话或 null |
 | POST auth/cancel | 可选 sessionId | 取消活动会话或移除残留卡片，返回 `{"cancelled":true}` 或 `{"cancelled":false}` |
 | POST auth/submit | sessionId、revision、stepId、data | 许可、区域、凭据或家庭选择 |
-| POST auth/callback | sessionId、revision、stepId、data | 仅接收小米 code 和 state |
+| POST auth/callback | sessionId、revision、stepId、data | 仅接收该次登录的 code 和 state |
 
 仅当网关通告 `capabilities.integration_pairing_language=true` 时，服务端才可在 `POST auth/start` 的 `owner`、`domain` 之外传入 `language`。仅接受字符串 `"zh-Hans"` 或 `"en"`，不裁剪空白。非法值或额外字段返回 400。省略时沿用网关默认语言。相同 owner 和 domain 重复启动会返回现有活动会话快照，语言保持不变。会话语言用于许可提示、地区列表和小米集成语言，原始许可正文和审批摘要保持不变。
 
@@ -22,7 +22,9 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 
 仅当网关通告 `integration_pairing_cancel=true` 时调用 `POST auth/cancel`。建议回传当前卡片的 `sessionId`（1–128 个 ASCII 字母、数字、下划线或连字符），以免取消后续会话。省略时作用于当前绑定下该 owner 的会话。重复字段、额外字段和非法值返回 400，重复消息 ID 返回 409。匹配活动会话时返回 200 和 `cancelled=true`，匹配已过期、done 或 failed 的卡片时移除卡片并返回 200 和 `cancelled=false`。两种情况都通知变更，状态立即变为 null，允许启动其他集成。不存在会话或 ID 不匹配时返回 200 和 `cancelled=false`，不修改状态或通知。取消不会卸载已经发布的集成。
 
-社区集成安装复用本机许可预览和固定提交、许可摘要的确认流程。默认目录包含 [Midea Auto Cloud](https://github.com/sususweet/midea_auto_cloud)（`midea_auto_cloud`，Apache-2.0），可搜索“美的”或“midea”。首次安装需在 license 步骤提交 `{"accepted":true}`，激活后按引擎返回的表单继续。小米在确认许可并选择区域后继续，回调由现有窗口校验并仅转发给本机引擎，无需在局域网开回调端口。完成后触发设备池刷新和目录同步。OAuth 链接以及账号输入仅供授权界面使用，不能写入聊天、审计详情或日志。
+社区集成安装复用本机许可预览和固定提交、许可摘要的确认流程。默认目录包含 [Midea Auto Cloud](https://github.com/sususweet/midea_auto_cloud)（`midea_auto_cloud`，Apache-2.0），可搜索“美的”或“midea”。首次安装需在 license 步骤提交 `{"accepted":true}`，激活后按引擎返回的表单继续。需要回调的登录在确认许可并选择区域后继续，回调由现有窗口校验并仅转发给本机引擎，无需在局域网开回调端口。完成后触发设备池刷新和目录同步。OAuth 链接以及账号输入仅供授权界面使用，不能写入聊天、审计详情或日志。
+
+当前版本暂不提供的集成不会出现在搜索结果里，`note` 给出说明。对它发起 start 会得到 `failed` 会话，`code` 为 `unsupported_step`，`detail` 为“当前版本暂不提供此集成。”。`code` 取自固定集合，客户端应优先显示 `detail`。远程命令不能改变这项设置，见 [架构说明](ARCHITECTURE.md#暂缓提供的集成)。
 
 上游当前只提供 domain 级的 start，没有用于选择已有账号的 entry ID 或专门的 reauth 指令。重新授权已有账号仍需通过本地界面完成。这里不提供任意仓库安装、移除、服务管理或任意引擎请求。不在契约内的表单会终止远端流程。
 

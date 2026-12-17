@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -24,6 +25,9 @@ type Envelope struct {
 
 func Failure(exit int, code, message string) (Envelope, int) {
 	suggestion := map[int]string{1: "Run seenzus-gateway doctor to inspect local service health.", 2: "Consult seenzus-gateway --help --json for valid inputs.", 3: "Complete the requested confirmation or authorization.", 4: "Check the target and retry when the gateway is ready."}[exit]
+	if code == availability.Code {
+		suggestion = "Choose another integration from seenzus-gateway integration search."
+	}
 	return Envelope{Error: &Problem{code, message, suggestion}}, exit
 }
 func Result(data any, err error) (Envelope, int) {

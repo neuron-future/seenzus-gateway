@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
@@ -26,6 +27,7 @@ func TestResumePendingAuthorization(t *testing.T) {
 		for _, scenario := range []string{"offline", "moved_HEAD"} {
 			t.Run(domain+"/"+scenario, func(t *testing.T) {
 				root := t.TempDir()
+				availabilitytest.Enable(t, root)
 				if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"fixture_lamp","repository":"https://github.com/example/fixture","version":"HEAD","license":"Fixture"}]}`), 0600); err != nil {
 					t.Fatal(err)
 				}

@@ -13,6 +13,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -225,6 +226,7 @@ func TestRemoteCancelDuringInstall(t *testing.T) {
 
 func TestRemoteGatewayDaemon(t *testing.T) {
 	s := &Server{root: t.TempDir()}
+	availabilitytest.Enable(t, s.root)
 	s.sessions = authsession.New(s.root, 1, s.coreCall, &s.gate)
 	g := remoteGateway{s, s.sessions}
 	defer g.manager.Close()

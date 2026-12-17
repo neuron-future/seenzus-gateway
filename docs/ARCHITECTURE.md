@@ -1,6 +1,6 @@
 # seenzus-gateway 架构与接口约定
 
-seenzus-gateway 把协议、账号和设备状态集中在一台本地网关。Agent 提供模型和交互，网关负责确定性的发现、读取与控制。设备历史默认保留七天。M0 提供引擎和部署模板，M1 提供 Go 守护进程、CLI、设备池、备份与内置连接器。M2 与 M3 提供 MCP、Web 和主机安装能力。[现有控制接口](CONTROL_API.md)
+seenzus-gateway 把协议、账号和设备状态集中在一台本地网关。Agent 提供模型和交互，网关负责确定性的发现、读取与控制。设备历史默认保留七天。项目包含引擎和部署模板、Go 守护进程、CLI、设备池、备份、内置连接器、MCP、Web 和主机安装程序。[现有控制接口](CONTROL_API.md)
 
 ## 1. 引擎与运行目录
 
@@ -8,21 +8,27 @@ Go 守护进程通过本地 REST 和 WebSocket 访问 `seenzus-gateway-engine`�
 
 ## 2. 入站集成与授权
 
-每个接入账号对应一个独立的 config entry。设备及实体保存来源 `integration_instance_id` 与稳定注册表 ID，同名设备可分属不同账号。同一集成是否接受多个实例取决于其配置流。内置集成由引擎提供；社区目录保存上游仓库、版本和许可信息。用户确认许可后本地拉取。个人非商用插件与正式商业交付隔离。
+每个接入账号对应一个独立的 config entry。设备及实体保存来源 `integration_instance_id` 与稳定注册表 ID，同名设备可分属不同账号。同一集成是否接受多个实例取决于其配置流。内置集成由引擎提供；社区目录保存上游仓库、版本和许可信息。用户确认许可后本地拉取。限个人或非商用的集成会显示提示。
 
 配置流驱动器将表单、局域网发现、外部授权转换成幂等会话。创建条目后等待 `loaded`，断线、`setup_error`、重新授权等状态进入 `doctor`、Web 与 MCP。远程请求用 MCP OAuth 或可吊销的 Bearer 授权。第三方账号绑定是另一段会话：URL elicitation 提供一次性 `/auth/<session_id>` 链接，旧客户端显示链接或二维码。浏览器完成授权；凭据仅保存在网关受限目录，工具结果只回报状态。
 
-小米官方插件的回调适配放在控制面。Linux 网关先检查 mDNS 名称和端口冲突，再限时启用回调别名及指定 webhook 转发；受限网络使用专属授权引导。未来可增加独立 WebView 助手。商业接入优先选开放协议或已取得商业授权的接口。
+第三方登录的回调适配放在控制面。Linux 网关先检查 mDNS 名称和端口冲突，再限时启用回调别名及指定 webhook 转发；受限网络使用专属授权引导。
+
+### 暂缓提供的集成
+
+许可条件尚未确认的集成当前版本不提供，名单见 `internal/availability`。目录、搜索、CLI、Web、MCP 和远程接入都不列出它们，新的接入和安装返回 `integration_unavailable`。适配代码保留。已有的接入照常查看、控制、重新授权和移除，网页不显示对应品牌图标。
+
+网关操作者可在本机停机后把数据目录 `config.json` 的 `offer_deferred_integrations` 设为 `true`，再启动网关。默认不写入，等同关闭。CLI、Web、MCP 和远程接口都不能修改，恢复备份时沿用当前值。
 
 ## 3. 伴随服务
 
-宿主机按需组合 Compose 文件。Mosquitto 接局域网 MQTT 设备；Zigbee2MQTT 使用指定协调器并把设备发布到本地 broker；Matter Server 使用宿主机 IPv6/mDNS 网络和自己的 fabric 存储。启用服务后，控制面还需创建对应的引擎配置项并确认加载。引擎容器无需 Docker 管理权限。硬件首批验证面为原生 Linux 串口和 BlueZ；桌面平台的硬件转发单独验证。
+宿主机按需组合 Compose 文件。Mosquitto 接局域网 MQTT 设备；Zigbee2MQTT 使用指定协调器并把设备发布到本地 broker；Matter Server 使用宿主机 IPv6/mDNS 网络和自己的 fabric 存储。启用服务后，控制面还需创建对应的引擎配置项并确认加载。引擎容器无需 Docker 管理权限。串口和蓝牙硬件以原生 Linux 为准，桌面平台的硬件转发需自行验证。
 
 ## 4. 设备池、出站连接器与备份
 
 守护进程以 device registry 和 entity registry 关联已授权第三方实例，按设备聚合可见实体。启动时构建快照，再合并实时变更；重连时重新取快照。对 CLI、MCP、Web 与出站连接器使用同一过滤结果，防止备份、人员、区域等系统实体进入设备池。
 
-首版只允许一个活动的 `seenzus connector`，配置结构保留连接器数组。扫码明确环境与绑定对象，Go 连接器直连目标 EMQX；本地 Mosquitto 专用于本地设备。跨语言契约测试覆盖 presence、catalog、状态变化、目标设备控制和关联回执，按消息 ID 去重并回读状态。兼容协议版本保存在报文层。后续连接器可通过 Webhook、MQTT 或独立进程扩展。
+当前只允许一个活动的 `seenzus connector`，配置结构保留连接器数组。扫码明确环境与绑定对象，Go 连接器直连目标 MQTT Broker；本地 Mosquitto 专用于本地设备。跨语言契约测试覆盖 presence、catalog、状态变化、目标设备控制和关联回执，按消息 ID 去重并回读状态。兼容协议版本保存在报文层。后续连接器可通过 Webhook、MQTT 或独立进程扩展。
 
 备份范围包含守护配置、凭据、引擎 `/config`、各伴随服务数据及 Compose 描述。生成一致性快照；恢复须经显式确认。凭据随快照按同等访问级别保护。
 
@@ -38,20 +44,13 @@ MCP 支持 stdio 与 Streamable HTTP `/mcp`。远程访问要求认证；`--read
 
 静态 Web 资源由 Go 嵌入。主页面聚合健康、账号、服务与设备详情，异常旁提供恢复入口；独立授权页专注当前会话。调用方可通过 CLI 或 MCP 接入，无需开启浏览器仪表盘。
 
-## 6. 部署与里程碑
+## 6. 部署形态
 
-Linux 使用 systemd 与原生容器引擎。NAS 使用 Compose profiles，硬件支持取决于内核与网络。macOS 的目标形态为 launchd 与容器或本机 uv 引擎；Windows 按 Docker 的运行身份选系统服务或用户会话后台启动。首版控制面采用 Go；三端共享一个内核。入站品牌扩展走索引，本地协议扩展走 Compose，出站扩展走连接器契约。
-
-| 里程碑 | 交付与验收边界 |
-|---|---|
-| M0 | 本仓库、镜像、Compose、冷启与离线重建验证。硬件不属于本轮验收。 |
-| M1 | Go 守护、设备池、CLI、备份、单主环境连接器；本地 broker 端到端验证，系统实体过滤。 |
-| M2 | 九个 MCP 工具、两跳授权、面向桌面及手机的两页 Web 界面。 |
-| M3 | 跨端安装、Agent 接入、NAS 控制面和发布验证。原生 Linux 硬件与局域网实测留给 M3-B。 |
+Linux 使用 systemd 与原生容器引擎。NAS 使用 Compose profiles，硬件支持取决于内核与网络。macOS 使用 launchd 与容器引擎。Windows 按 Docker 的运行身份选系统服务或用户会话后台启动。控制面采用 Go，三端共享一个内核。入站品牌扩展走索引，本地协议扩展走 Compose，出站扩展走连接器契约。
 
 ## 7. 主机安装与 NAS
 
-机器级部署先用独立的 `seenzus-gateway-init` 容器初始化管理员。该容器只有自己的回环，服务账户通过受保护的引擎数据卷接收一次性凭据。守护进程将凭据持久化到私有存储后删除交接文件。常驻引擎在每次启动前检查管理员及用户步骤的持久状态，缺失时拒绝启动。原生系统服务此后才使用宿主回环。NAS 不映射引擎端口，HTTP、WebSocket 和小米回调统一经独立卷内的 Unix 套接字，连接失败时不会退回宿主 TCP。
+机器级部署先用独立的 `seenzus-gateway-init` 容器初始化管理员。该容器只有自己的回环，服务账户通过受保护的引擎数据卷接收一次性凭据。守护进程将凭据持久化到私有存储后删除交接文件。常驻引擎在每次启动前检查管理员及用户步骤的持久状态，缺失时拒绝启动。原生系统服务此后才使用宿主回环。NAS 不映射引擎端口，HTTP、WebSocket 和登录回调统一经独立卷内的 Unix 套接字，连接失败时不会退回宿主 TCP。
 
 `seenzus-gateway install --dry-run` 展示本机变更，确认后换用 `--yes`。Windows Desktop 用登录任务，系统 Docker 可显式选服务。Windows 仅为固定回环映射请求 UAC，可用 `--no-hosts` 跳过。新装引擎使用 18123，给授权监听预留 8123。Linux 用 systemd 用户或系统单元，macOS 用当前用户 LaunchAgent。安装凭据记录目标和文件摘要。`seenzus-gateway uninstall --yes` 注销自启并保留数据，另选 `--purge-data` 时核对数据归属。
 
@@ -65,7 +64,7 @@ Linux NAS 运行 `docker compose -f deploy/compose.full.yml up -d`。Compose 管
 
 `seenzus-gateway update status` 读取本地状态。仪表盘沿用网关状态轮询，MCP 的 `seenzus_gateway_get_status` 通过 `update` 或 `all` 分区读取摘要。检查、配置、隐藏提示、安装与回滚都需要管理员权限。运行中的网关需能写入专用数据目录。
 
-`seenzus-gateway update config` 默认启用稳定通道和自动下载，关闭自动安装。检查间隔默认 360 分钟并加入随机抖动，可配置为 15 至 10080 分钟。默认清单地址为 `https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json`，测试通道使用 `beta` 子目录。自建源只允许管理员在本机 `config.json` 的 `update.manifest_url` 中指定可信 HTTPS 地址。更换来源不会更换内置验签公钥。
+`seenzus-gateway update config` 默认启用稳定通道和自动下载，关闭自动安装。检查间隔默认 360 分钟并加入随机抖动，可配置为 15 至 10080 分钟。默认清单地址为 `https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json`，测试通道使用 `beta` 子目录。自建源只允许管理员在本机 `config.json` 的 `update.manifest_url` 中指定可信 HTTPS 地址。更换来源不会更换内置验签公钥。
 
 `seenzus-gateway update check` 主动检查，`--download` 请求预下载。已绑定的 seenzus 连接器只响应轻量 `update_check` 唤醒，同一网关至少间隔 60 秒才接受下一次。网关不从消息中读取下载地址、版本或摘要。仅管理员明确同时开启自动下载和自动安装时，定时检查才可触发无人值守安装。MQTT 唤醒不触发安装。`seenzus-gateway update dismiss X.Y.Z` 只影响该版的通知。
 
@@ -84,19 +83,19 @@ Windows 计划任务（task）、Linux systemd 和 macOS launchd 支持一键原
 签名和签名包验收需 Python 的 `cryptography` 40 或更高版本。签名任务通过受保护的二进制标准输入管道提供恰好 32 字节 Ed25519 种子，写完立即关闭管道。以下命令由签名任务调用，不在交互终端输入密钥。
 
 ```sh
-python -B scripts/release.py --ota-sign-stdin --ota-channel stable --ota-base-url https://neuron-future.github.io/seenzus-gateway-ota/ota
+python -B scripts/release.py --ota-sign-stdin --ota-channel stable --ota-base-url https://neuron-future.github.io/seenzus-gateway-releases/ota
 python -B scripts/check_compliance.py
 ```
 
 签名构建只向 Go 链接器传递公钥，额外产出 `ota-manifest.json`、64 字节原始签名 `ota-manifest.json.sig` 和公开的 `ota-public-key.hex`。所有文件均计入校验和。验包检查签名、清单与原生包的一致性，以及二进制中的公钥。发布前须通过独立可信渠道核对公钥，客户端始终使用编译时固定的公钥。构建容器时用 `--build-arg OTA_PUBLIC_KEY_HEX=<64位小写十六进制公钥>` 传入同一公开值。
 
-本地打包脚本不发布文件。私有仓 `neuron-future/seenzus-gateway` 的发布工作流将与程序版本一致的 `vX.Y.Z` 标签映射到 `stable`。工作流要求同时配置 `SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64` 和仅对公开仓有写权限的 `SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY`。构建后核对内置公钥、签名、镜像摘要和四个平台的文件路径与字节，再使用固定 GitHub 主机公钥的 SSH 连接发布。
+本地打包脚本不发布文件。开发仓 `neuron-future/seenzus-gateway` 的发布工作流将与程序版本一致的 `vX.Y.Z` 标签映射到 `stable`。工作流要求同时配置 `SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64` 和仅对公开仓有写权限的 `SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY`。构建后核对内置公钥、签名、镜像摘要和四个平台的文件路径与字节，再使用固定 GitHub 主机公钥的 SSH 连接发布。
 
-公开仓 `neuron-future/seenzus-gateway-ota` 的 Pages 包括通道签名、清单、公钥、版本目录程序、三份许可、引擎包清单和对应源码校验和。公开分支和版本标签原子推送。四平台 ZIP 保存在开发仓 Release，Debian 对应源码在公开仓 Release 提供。发行说明仅允许 [公开版本页](https://github.com/neuron-future/seenzus-gateway-ota/releases) 或其 `/tag/vX.Y.Z` 链接。发布后核对 Pages 清单、签名与二进制均可通过 HTTPS 直达，原始字节保持不变。可用 `python -B -m unittest scripts/test_ota_release.py` 做离线回归，测试只使用内存中的一次性密钥。
+公开仓 `neuron-future/seenzus-gateway-releases` 的 Pages 包括通道签名、清单、公钥、版本目录程序、三份许可、引擎包清单和对应源码校验和。公开分支和版本标签原子推送。四平台 ZIP 保存在开发仓 Release，Debian 对应源码在公开仓 Release 提供。发行说明仅允许 [公开版本页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 或其 `/tag/vX.Y.Z` 链接。发布后核对 Pages 清单、签名与二进制均可通过 HTTPS 直达，原始字节保持不变。可用 `python -B -m unittest scripts/test_ota_release.py` 做离线回归，测试只使用内存中的一次性密钥。
 
 发布时按引擎索引摘要读取两种架构的镜像，导出 `engine-debian-packages.tsv`。清单随发版附件、ZIP、OTA 版本及通道目录交付。发布方须按 [书面要约](../NOTICE) 保留各版本的完整对应源码和构建材料。通过 `seenzus-gateway notices` 可查看随程序嵌入的许可全文。
 
-本机守护进程默认不信任自定义环境。只有宿主机设置 `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=staging-lab` 并重启后，列出的受控标签才与生产预设一样允许宣告 `integration_pairing`、执行 V2 管理和 LAN grant。列表用英文逗号分隔，每项须匹配 `^[a-z0-9-]{1,32}$`，任一无效项或通用 `custom` 项使整个自定义列表失效。请仅授权由本机操作者控制的服务，同一标签下所有绑定都受此策略影响。配对时指定标签本身不授予权限，MCP、Web 和远程接口均无法设置信任列表。未授权请求返回 403，TLS 与绑定屏障始终生效。
+本机守护进程默认不信任自定义环境。只有宿主机设置 `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab` 并重启后，列出的受控标签才与生产预设一样允许宣告 `integration_pairing`、执行 V2 管理和 LAN grant。列表用英文逗号分隔，每项须匹配 `^[a-z0-9-]{1,32}$`，任一无效项或通用 `custom` 项使整个自定义列表失效。请仅授权由本机操作者控制的服务，同一标签下所有绑定都受此策略影响。配对时指定标签本身不授予权限，MCP、Web 和远程接口均无法设置信任列表。未授权请求返回 403，TLS 与绑定屏障始终生效。
 
 ### 发布审批与对应源码
 
@@ -106,4 +105,4 @@ python -B scripts/check_compliance.py
 
 工作流把两架构引擎导出为本地 OCI，验证索引、各架构配置和层摘要。容器内按精确版本下载 Debian 源码，必要时查询 Snapshot。校验每个 .dsc 的完整 SHA-256 列表后，归档源码、补丁、构建文件、两架构元数据及镜像摘要清单，并读回校验。单文件大于 1900 MiB 时按 part-aa、part-ab 顺序分卷。任何缺包或摘要不符都会停止发布。公开仓草稿中的每个附件在镜像推送前先核对摘要。使用 skopeo 保留已审计 OCI 摘要推送，并读取注册表核对。原子发布 Pages 和标签后，以版本目录中的校验清单重新验证并公开源码附件。中断后可重跑工作流恢复未完成的发布。
 
-从 [公开 Release](https://github.com/neuron-future/seenzus-gateway-ota/releases) 选择对应版本，按索引或架构摘要匹配 `engine-debian-packages.tsv`，下载全部附件并运行 `sha256sum -c engine-debian-sources.SHA256SUMS.txt`。分卷按文件名字典序拼接为 tar.gz 后解压。无需开发仓权限。
+从 [公开 Release](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择对应版本，按索引或架构摘要匹配 `engine-debian-packages.tsv`，下载全部附件并运行 `sha256sum -c engine-debian-sources.SHA256SUMS.txt`。分卷按文件名字典序拼接为 tar.gz 后解压。无需开发仓权限。

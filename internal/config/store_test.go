@@ -157,7 +157,7 @@ func TestInterruptedLegacyTargetRemovalRevokesBeforePublishing(t *testing.T) {
 }
 
 func TestManifestOnLoad(t *testing.T) {
-	const current = "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json"
+	const current = "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json"
 	const mirror = "https://mirror.example.com/ota/stable/ota-manifest.json"
 	for input, want := range map[string]string{
 		mirror: mirror, current + ".custom": current + ".custom", current: current,

@@ -187,6 +187,9 @@ func run(ctx context.Context, call Call, access Access, name string, a Object) (
 		case "seenzus_gateway_search_integrations":
 			a["limit"] = intValue(a, "limit", 20)
 			v, e := call(ctx, "integration", "search", a)
+			if listed, ok := v.(Object); ok {
+				return listed, e // includes a note about an omitted integration
+			}
 			return Object{"items": v}, e
 		case "seenzus_gateway_list_devices":
 			start, count := intValue(a, "offset", 0), intValue(a, "limit", 20)

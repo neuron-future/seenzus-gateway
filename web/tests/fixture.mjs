@@ -101,7 +101,7 @@ let autoLogin = false,
   startConflicts = 0,
   approvals = 0,
   rejections = 0;
-const releaseNotes = "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v0.4.0";
+const releaseNotes = "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v0.4.0";
 const prepared = {
   mode: "native",
   state: "ready",
@@ -1472,9 +1472,9 @@ try {
         "https://github.com/neuron-future/seenzus-gateway/releases/tag/v0.4.0",
         releaseNotes.replace("v0.", "v00."),
         releaseNotes + "9".repeat(64),
-        "http://github.com/neuron-future/seenzus-gateway-ota/releases",
-        "https://github.com@untrusted.invalid/neuron-future/seenzus-gateway-ota/releases",
-        "https://github.com/neuron-future/seenzus-gateway-ota/releases?redirect=https://untrusted.invalid",
+        "http://github.com/neuron-future/seenzus-gateway-releases/releases",
+        "https://github.com@untrusted.invalid/neuron-future/seenzus-gateway-releases/releases",
+        "https://github.com/neuron-future/seenzus-gateway-releases/releases?redirect=https://untrusted.invalid",
         releaseNotes + "\n",
       ].entries()) {
         update = { ...update, notes_url: url, latest_version: "0.4." + (index + 2) };
@@ -2217,7 +2217,7 @@ try {
       await page.getByRole("button", { name: "复制口令" }).first().click();
       assert.equal(
         await page.evaluate(() => navigator.clipboard.readText()),
-        "帮我接入米家设备",
+        "帮我接入家里的智能设备",
       );
       await click("复制配置命令");
       assert.equal(

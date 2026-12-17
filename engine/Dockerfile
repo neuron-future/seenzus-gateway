@@ -46,7 +46,7 @@ RUN mkdir -p /etc/uv && printf '[pip]\ntarget = "/config/deps/ha-%s-py314"\n' "$
 
 # Export the cleaned filesystem once so deleted files do not survive in lower layers.
 FROM scratch
-LABEL org.opencontainers.image.documentation="https://github.com/neuron-future/seenzus-gateway-ota/releases"
+LABEL org.opencontainers.image.documentation="https://github.com/neuron-future/seenzus-gateway-releases/releases"
 ARG HA_VERSION=2026.12.1
 COPY --from=filesystem / /
 ENV LANG=C.UTF-8 VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \

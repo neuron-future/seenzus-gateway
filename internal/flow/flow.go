@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
@@ -242,6 +243,13 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		}
 		if !found {
 			return nil, required("Unknown local configuration session")
+		}
+	}
+	// The domain can also come from the saved flow. Reauthorization and
+	// removal of existing entries stay available.
+	if action == "connect" {
+		if err := availability.Check(c.Root, domain); err != nil {
+			return nil, err
 		}
 	}
 	if saved.Completed && (flowID != "" || requestKey != "") {

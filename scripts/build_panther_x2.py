@@ -86,7 +86,7 @@ def pack(path, entries):
                 require(hashlib.file_digest(f, "sha256").hexdigest() == expected, "Bad tar content")
 
 
-def check_config(stream, image_id, code):
+def check_config(stream, image_id, code, arch="arm64"):
     # Classic Docker IDs hash the config directly. With the containerd
     # store the ID may hash the OCI index or platform manifest instead.
     if image_id == "sha256:" + code:
@@ -102,13 +102,13 @@ def check_config(stream, image_id, code):
     if "manifests" in manifest:
         matches = [entry for entry in manifest["manifests"]
                    if entry.get("platform", {}).get("os") == "linux"
-                   and entry["platform"].get("architecture") == "arm64"]
-        require(len(matches) == 1, "Expected one Linux ARM64 descriptor")
+                   and entry["platform"].get("architecture") == arch]
+        require(len(matches) == 1, "Expected one matching platform descriptor")
         manifest = blob(matches[0]["digest"])
     require(manifest["config"]["digest"] == "sha256:" + code, "Saved image config mismatch")
 
 
-def export_engine(folder, image_id, meta):
+def export_engine(folder, image_id, meta, arch="arm64", output=ENGINE, tag=None):
     # Strip all source tags and alternate manifests. Retain one Docker save
     # manifest, the original config and its verified uncompressed layer bytes.
     raw = folder / "source.tar"
@@ -124,12 +124,12 @@ def export_engine(folder, image_id, meta):
         record = records[0]
         config = stream(record["Config"]).read()
         image = json.loads(config)
-        require((image["os"], image["architecture"]) == ("linux", "arm64"), "Wrong saved platform")
+        require((image["os"], image["architecture"]) == ("linux", arch), "Wrong saved platform")
         ids = image["rootfs"]["diff_ids"]
         require(ids and ids == meta["RootFS"]["Layers"] and len(ids) == len(record["Layers"]),
                 "Saved layer list mismatch")
         code = policy.sha(config)
-        check_config(stream, image_id, code)
+        check_config(stream, image_id, code, arch)
         config_name = code + ".json"
         entries = {config_name: config}
         layers = []
@@ -144,9 +144,11 @@ def export_engine(folder, image_id, meta):
             require(digest(file) == expected[7:], "Layer content mismatch")
             entries[name] = file
             layers.append(name)
-        manifest = [{"Config": config_name, "Layers": layers, "RepoTags": ["seenzus-gateway-panther-stage:" + code]}]
+        manifest = [{"Config": config_name, "Layers": layers,
+                     "RepoTags": [tag or "seenzus-gateway-panther-stage:" + code]}]
         entries["manifest.json"] = json.dumps(manifest, sort_keys=True).encode()
-    pack(folder / ENGINE, entries)
+    pack(folder / output, entries)
+    return code, ids
 
 
 def main():
