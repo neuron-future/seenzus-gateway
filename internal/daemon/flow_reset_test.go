@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,8 +18,9 @@ import (
 )
 
 func TestResetDuringFlowDelete(t *testing.T) {
-	for _, mode := range []string{"late", "abort", "orphans"} {
+	for _, mode := range []string{"late", "abort", "orphans", "register"} {
 		t.Run(mode, func(t *testing.T) {
+			late := mode == "late" || mode == "register"
 			const path = "/api/config/config_entries/flow"
 			root := t.TempDir()
 			posted, reply := make(chan struct{}), make(chan struct{})
@@ -90,12 +93,40 @@ func TestResetDuringFlowDelete(t *testing.T) {
 				result <- err
 			}()
 			wait(posted)
-			if mode == "late" {
+			if late {
 				cancel()
 				if !errors.Is(<-result, context.Canceled) {
 					t.Fatal("initial request did not detach")
 				}
-				respond()
+				if mode == "register" {
+					// Queue a real reset and the late first registration
+					// behind the same lock, including Windows case aliases.
+					if err := config.WritePrivate(root, "flows.json", map[string]any{}); err != nil {
+						t.Fatal(err)
+					}
+					alias := root
+					if runtime.GOOS == "windows" {
+						alias = strings.ToUpper(root)
+					}
+					unlock := config.LockFlowRegistry(alias)
+					reset := make(chan error, 1)
+					go func() { reset <- s.reset() }()
+					respond()
+					select {
+					case err := <-reset:
+						unlock()
+						t.Fatal("reset bypassed the registry lock", err)
+					case <-deleting:
+						t.Error("registration bypassed the registry lock")
+					case <-time.After(100 * time.Millisecond):
+					}
+					unlock()
+					if err := <-reset; err != nil || s.client == old {
+						t.Fatal("reset failed during registration", err)
+					}
+				} else {
+					respond()
+				}
 			} else {
 				respond()
 				form(<-result)
@@ -108,14 +139,16 @@ func TestResetDuringFlowDelete(t *testing.T) {
 				}()
 			}
 			wait(deleting)
-			if err := s.reset(); err != nil || s.client == old {
-				t.Fatal("client was not replaced", err)
+			if mode != "register" {
+				if err := s.reset(); err != nil || s.client == old {
+					t.Fatal("client was not replaced", err)
+				}
 			}
 			args := map[string]any{"domain": "fresh", "request_id": "second"}
 			_, err := s.coreCall(t.Context(), "integration", "connect", args)
 			form(err)
 			ack()
-			if mode != "late" {
+			if !late {
 				if err := <-result; err != nil {
 					t.Fatal(err)
 				}
@@ -127,7 +160,7 @@ func TestResetDuringFlowDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 			first := state["connect/old/first"]
-			if mode == "late" && first != nil || mode != "late" && (first["abandoned"] != true || first["abort_pending"] == true) {
+			if late && first != nil || !late && (first["abandoned"] != true || first["abort_pending"] == true) {
 				t.Fatal("old DELETE was not settled")
 			}
 			// An explicit ID requires the new owner's durable registration.

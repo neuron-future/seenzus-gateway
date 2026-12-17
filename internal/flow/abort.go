@@ -86,7 +86,8 @@ func retryPending(ctx context.Context, c *engine.Client, state sessions, domain 
 // transition to pending, never the HTTP requests or the batch deadline.
 func abandonLocked(ctx context.Context, c *engine.Client, match func(string, session) bool) error {
 	var keys []string
-	state, err := registry(c.Root, func(state sessions) (bool, error) {
+	state, err := registryContext(ctx, c.Root, func(state sessions) (bool, error) {
+		keys = keys[:0]
 		owners := map[string]int{}
 		for _, s := range state {
 			if !s.Abandoned || s.AbortPending {
@@ -180,16 +181,17 @@ func deletePending(ctx context.Context, c *engine.Client, key string, pending se
 	if engine.StatusIs(requestErr, 404) {
 		requestErr = nil
 	}
-	_, err = registry(c.Root, func(state sessions) (bool, error) {
+	_, err = registryContext(ctx, c.Root, func(state sessions) (bool, error) {
 		if !reflect.DeepEqual(state[key], pending) {
 			return false, nil
 		}
+		next := pending
 		if requestErr != nil {
-			if pending.AbortAttempts >= 1<<30 {
+			if next.AbortAttempts >= 1<<30 {
 				return false, nil
 			}
-			pending.AbortAttempts++
-			state[key] = pending
+			next.AbortAttempts++
+			state[key] = next
 			return true, nil
 		}
 		if err := removePrompt(c, pending.FlowID); err != nil {
@@ -198,9 +200,9 @@ func deletePending(ctx context.Context, c *engine.Client, key string, pending se
 		if forget {
 			delete(state, key)
 		} else {
-			pending.AbortPending = false
-			pending.AbortAttempts = 0
-			state[key] = pending
+			next.AbortPending = false
+			next.AbortAttempts = 0
+			state[key] = next
 		}
 		return true, nil
 	})

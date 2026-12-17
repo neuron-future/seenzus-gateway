@@ -5,7 +5,30 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
+	"sync"
 )
+
+var flowRegistryLocks sync.Map // canonical data root -> *sync.Mutex
+
+// LockFlowRegistry serializes local flows.json access across daemon resets.
+// Release it before waiting for a client lock, network I/O or a retry.
+func LockFlowRegistry(root string) (unlock func()) {
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	if runtime.GOOS == "windows" {
+		root = strings.ToLower(root)
+	}
+	value, _ := flowRegistryLocks.LoadOrStore(filepath.Clean(root), new(sync.Mutex))
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 var temporaryPrompt = regexp.MustCompile(`(?i)^private/(seenzus-pairing-[0-9a-f]{64}|flow-(auth|form)-[a-z0-9_-]{1,128})\.json$`)
 
@@ -40,7 +63,10 @@ func DiscardPrompts(root string) error {
 		AbortPending bool   `json:"abort_pending"`
 	}
 	pending := map[string]bool{}
-	if ReadPrivate(root, "flows.json", &flows) == nil {
+	unlock := LockFlowRegistry(root)
+	err = ReadPrivate(root, "flows.json", &flows)
+	unlock()
+	if err == nil {
 		for _, s := range flows {
 			if s.AbortPending {
 				pending["flow-auth-"+s.FlowID+".json"] = true

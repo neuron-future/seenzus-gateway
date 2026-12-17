@@ -2,6 +2,7 @@ package flow
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -68,6 +69,7 @@ func retireLateCreate(c *engine.Client, key, domain, id string) {
 	pending := session{Domain: domain, FlowID: id, Abandoned: true, AbortPending: true}
 	registered := false
 	_, err := registry(c.Root, func(state sessions) (bool, error) {
+		registered = false
 		if _, exists := state[key]; exists {
 			return false, nil
 		}
@@ -80,7 +82,13 @@ func retireLateCreate(c *engine.Client, key, domain, id string) {
 		registered = true
 		return true, nil
 	})
-	if err != nil || !registered {
+	if err != nil {
+		// The original caller has already gone away. Report the failure
+		// without disclosing private paths, flow IDs or response data.
+		slog.Warn("Unable to persist cancelled configuration flow for cleanup")
+		return
+	}
+	if !registered {
 		return
 	}
 	// Prefer normal client ordering after persistence, but a stalled

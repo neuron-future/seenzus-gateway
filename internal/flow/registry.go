@@ -8,35 +8,45 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
+	"syscall"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
-// A daemon reset replaces the engine client, but not its private registry.
-// Never hold this lock over an engine call or acquire FlowMu inside it.
-var registryLocks sync.Map // canonical data root -> *sync.Mutex
-
-func registryLock(root string) *sync.Mutex {
-	if abs, err := filepath.Abs(root); err == nil {
-		root = abs
-	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	if runtime.GOOS == "windows" {
-		root = strings.ToLower(root)
-	}
-	mu, _ := registryLocks.LoadOrStore(filepath.Clean(root), new(sync.Mutex))
-	return mu.(*sync.Mutex)
+func registry(root string, edit func(sessions) (bool, error)) (sessions, error) {
+	return registryContext(context.Background(), root, edit)
 }
 
-// registry returns a private snapshot. An edit runs against the latest disk
-// state and returns true only when that state needs to be written back.
-func registry(root string, edit func(sessions) (bool, error)) (sessions, error) {
-	mu := registryLock(root)
-	mu.Lock()
-	defer mu.Unlock()
+// A Windows reader without delete sharing can temporarily block replacement
+// with ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32). Never retry
+// a failed read, permission setup, or a different file operation.
+func registryBusy(root string, err error) bool {
+	var rename *os.LinkError
+	return runtime.GOOS == "windows" && errors.As(err, &rename) &&
+		rename.Op == "rename" && rename.New == filepath.Join(root, "private", "flows.json") &&
+		(errors.Is(rename, syscall.Errno(5)) || errors.Is(rename, syscall.Errno(32)))
+}
+
+// Each attempt gets a fresh snapshot. Edits must recheck ownership and
+// produce their results from this attempt alone. Never replay an HTTP call.
+func registryContext(ctx context.Context, root string, edit func(sessions) (bool, error)) (sessions, error) {
+	for delay := 5 * time.Millisecond; ; delay *= 2 {
+		state, err := registryOnce(root, edit)
+		if err == nil || delay > 320*time.Millisecond || !registryBusy(root, err) {
+			return state, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(delay):
+		}
+	}
+}
+
+func registryOnce(root string, edit func(sessions) (bool, error)) (sessions, error) {
+	unlock := config.LockFlowRegistry(root)
+	defer unlock()
 	var state sessions
 	if err := config.ReadPrivate(root, "flows.json", &state); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -60,6 +70,8 @@ func registry(root string, edit func(sessions) (bool, error)) (sessions, error) 
 // provided that the request still owns the same record. Recheck any reauth
 // transfer atomically with the claim against the latest set of owners.
 func saveFlow(ctx context.Context, root string, before sessions, key string, next *session) error {
+	// Receipt can win the race with cancellation. Finish the bounded local
+	// commit so the ordinary Abort can still find its owner by request ID.
 	_, err := registry(root, func(current sessions) (bool, error) {
 		old, existed := before[key]
 		live, exists := current[key]
