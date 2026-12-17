@@ -38,14 +38,41 @@ func validLicenseText(data []byte) bool {
 	})
 }
 
-func (c *Catalog) activate(dir *os.Root, plan Plan, first bool) (any, error) {
-	if _, err := regular(dir, pending); err != nil {
-		return nil, invalidPending
-	}
+func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first bool, a approval) (any, error) {
 	if c.Activate == nil {
 		return nil, config.NewError(4, "activation_unavailable", "Start the managed engine before resuming installation.")
 	}
-	if err := c.Activate(Activation{Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first}); err != nil {
+	check := func() error {
+		current, record, err := localInstall(c.root, plan.Domain)
+		if current != nil {
+			defer current.Close()
+		}
+		if err != nil || record == nil || record.recordSHA != plan.recordSHA {
+			return changedTree
+		}
+		held, err := dir.Stat(".")
+		now, e := current.Stat(".")
+		if err != nil || e != nil || !os.SameFile(held, now) {
+			return changedTree
+		}
+		return nil
+	}
+	verify := func(ctx context.Context) error {
+		if err := a.verify(ctx, dir, plan.recordSHA); err != nil {
+			return err
+		}
+		return check()
+	}
+	if err := verify(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.Activate(Activation{Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
 		return nil, err
 	}
 	if err := dir.Remove(pending); err != nil {
@@ -142,8 +169,9 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	}
 	err = layout.extract(ctx, dest)
 	plan.Installed = true
+	var source []byte
+	var proof approval
 	if err == nil {
-		var source []byte
 		source, err = json.Marshal(plan)
 		if err == nil {
 			err = dest.WriteFile(provenance, source, 0600)
@@ -151,6 +179,13 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	}
 	if err == nil && c.Activate != nil {
 		err = dest.WriteFile(pending, nil, 0600)
+		if err == nil {
+			plan.recordSHA = hashBytes(source)
+			proof, err = layout.approval(ctx, dest, source)
+		}
+		if err == nil {
+			err = config.WritePrivate(c.root, receiptName(plan.Domain), proof)
+		}
 	}
 	err = errors.Join(err, dest.Close(), ctx.Err())
 	if err != nil {
@@ -167,7 +202,7 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 		return nil, err
 	}
 	defer dir.Close()
-	return c.activate(dir, plan, true)
+	return c.activate(ctx, dir, plan, true, proof)
 }
 
 func subdir(root *os.Root, name string) (*os.Root, error) {

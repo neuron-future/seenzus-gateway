@@ -49,7 +49,7 @@ seenzus-gateway integration install fixture_light
 
 新建的受管配置随 Go 程序安装 `seenzus_loader`。它只向 HA 管理员提供按域重扫的 WebSocket 命令。新域声明 `config_flow` 时，网关在原子发布后请求刷新自定义集成缓存及该域翻译，并用 `GET /api/config/config_entries/flow_handlers` 核实可见性。不会为探测额外创建配置流。发现成功不保证第三方依赖可安装、配置流代码无误或云端登录成功。
 
-没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后仍需验证可见性。激活失败保留安装记录和 pending 标记，重新预览并确认原提交即可离线重试。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
+没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后仍需验证可见性。激活失败保留安装记录和 pending 标记。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
 
 网关保留既有 `engine/configuration.yaml`。旧受管实例可在获准的维护窗口核对同版本源码，将 [seenzus_loader](../internal/engine/seenzus_loader) 下的两个文件放入空的 `engine/custom_components/seenzus_loader/`，在 YAML 顶层添加 `seenzus_loader:` 并重启一次。避免覆盖同名内容。外部引擎仍由其管理员控制重启，网关不接管其生命周期。
 
@@ -61,6 +61,20 @@ docker run --rm --pull never --network none --read-only --tmpfs /tmp \
   --mount "type=bind,src=$PWD/engine/verify_discovery.py,dst=/check.py,readonly" \
   --entrypoint python seenzus-gateway-engine:2026.12.1 /check.py
 ```
+
+## 待激活安装的离线恢复
+
+受管安装从已核验的 ZIP 计算文件树摘要，将它和目标目录身份保存在控制面 `private/community-<domain>.json`。该文件在引擎挂载范围外，请随数据根保护和备份。摘要覆盖精确相对路径、目录、每个普通文件的全部字节、原始安装记录、许可证副本和空标记。链接、特殊文件、额外文件或目录、缺失和内容变化都会阻止激活。目录身份按卷和文件 ID 或设备和 inode 核对。
+
+正常重试只需对该域重新预览和确认。即使目录已发布下一版，也按原安装记录的仓库、实际提交和整包摘要恢复。不要指定新版本或移动标签。若同一提交的目录摘要与原审批冲突，先核实并纠正可信清单。`pending_integrity_failed` 会保留待激活状态，不能用手工清除标记来跳过检查。
+
+旧版本缺少控制面收据时会提示 `pending_package_required`。在维护窗口按以下步骤离线核对，适用于已有整包摘要但没有文件树收据的旧记录。
+
+1. 备份数据根。管理员独立确认原域、仓库、40 位提交和原始 ZIP 的可信 SHA-256。在 `catalog.json` 为该域提供这些值。即使目录已更新，也要暂时选回原提交。不得从待恢复目录反推摘要或重新打包。
+2. 把独立取得的原始 ZIP 放在受保护的 `private/community-<domain>.zip`。保留原安装目录、记录和标记。若由备份恢复导致目录 ID 改变，先核实原因，经确认将旧控制面收据单独归档，再走此流程。损坏或不匹配的收据不会触发自动降级。
+3. 重新运行该域的预览和安装。网关在预览和确认时分别核对 ZIP、许可证、提交和完整本地树，来源标为 `offline`，要求重新确认整包摘要。成功后可恢复后续目录版本并将临时 ZIP 归档。无法取得可信原包或本地内容不一致时，保持停用并从可信备份恢复后再核对。
+
+此校验只针对网关发起的安装激活，不负责阻止外部进程直接启动 HA 或并发改写挂载目录。维护时须限制数据根写权限，避免同步工具在激活期间修改文件。
 
 ## Python 依赖
 

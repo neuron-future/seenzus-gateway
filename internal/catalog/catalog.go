@@ -218,6 +218,7 @@ func (c *Catalog) community() (map[string]Integration, error) {
 
 type Plan struct {
 	Integration
+	recordSHA      string
 	DownloadSource string `json:"download_source,omitempty"`
 	Integrity      string `json:"integrity,omitempty"`
 	ConfigFlow     bool   `json:"config_flow,omitempty"`
@@ -234,6 +235,8 @@ type Activation struct {
 	Domain       string
 	ConfigFlow   bool
 	FirstInstall bool
+	// Recheck after waiting for the engine lock or the discovery probe.
+	Verify func(context.Context) error
 }
 
 func (c *Catalog) install(ctx context.Context, community map[string]Integration, args map[string]any) (any, error) {
@@ -244,6 +247,17 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	entry, found := community[domain]
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
+	}
+	dir, pendingPlan, err := localInstall(c.root, domain)
+	if err != nil {
+		return nil, err
+	}
+	if pendingPlan != nil {
+		defer dir.Close()
+		return c.resume(ctx, dir, *pendingPlan, entry, args)
+	}
+	if dir != nil {
+		dir.Close()
 	}
 	if raw := arg(args, "repository", "repo"); raw != "" {
 		repo, err := repository(raw)
@@ -272,39 +286,6 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	}
 	entry.Repository = "https://github.com/" + repo
 	dry, _ := args["dry_run"].(bool)
-	dir, pendingPlan, err := localInstall(c.root, domain)
-	if err != nil {
-		return nil, err
-	}
-	if pendingPlan != nil {
-		defer dir.Close()
-		plan := *pendingPlan
-		if plan.Repository != entry.Repository || (entry.ArchiveSHA256 != "" && (plan.ArchiveSHA256 != entry.ArchiveSHA256 || plan.Commit != strings.ToLower(entry.Version))) {
-			return nil, invalidPending
-		}
-		for _, key := range []string{"ref", "version", "commit"} {
-			if value, supplied := args[key]; supplied && value != "" && value != plan.Commit {
-				return nil, config.NewError(3, "approval_changed", "Finish activating the previously approved commit before selecting a different ref.")
-			}
-		}
-		plan.DryRun, plan.Installed = dry, !dry
-		if dry {
-			return plan, nil
-		}
-		if args["yes"] != true {
-			return nil, config.NewError(3, "confirmation_required", "Review and confirm the pending installation.")
-		}
-		if arg(args, "approved_commit") != plan.Commit || arg(args, "approved_license_sha256") != plan.LicenseSHA256 || arg(args, "approved_archive_sha256") != plan.ArchiveSHA256 {
-			return nil, config.NewError(3, "approval_changed", "The approval does not match the pending installation.")
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return c.activate(dir, plan, false)
-	}
-	if dir != nil {
-		dir.Close()
-	}
 	if !validVersion(entry.Version) {
 		return nil, invalid("supply a tag, ref or full commit for this repository")
 	}

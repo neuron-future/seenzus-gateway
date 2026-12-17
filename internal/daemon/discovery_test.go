@@ -73,3 +73,32 @@ func TestDiscoverOrRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyBeforeDiscoveryAndRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		first      bool
+		failAt, ws int
+	}{
+		{"changed while waiting for lock", true, 1, 0},
+		{"changed during probe", true, 2, 1},
+		{"changed before pending restart", false, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &discoveryFixture{t: t}
+			changed := errors.New("changed")
+			checks := 0
+			a := catalog.Activation{Domain: "fixture_light", FirstInstall: tc.first, ConfigFlow: true, Verify: func(context.Context) error {
+				checks++
+				if checks == tc.failAt {
+					return changed
+				}
+				return nil
+			}}
+			err := activatePublished(t.Context(), a, f, func(context.Context) error { t.Fatal("restart after failed verification"); return nil })
+			if !errors.Is(err, changed) || checks != tc.failAt || f.ws != tc.ws {
+				t.Fatal("wrong verification boundary", err, checks, f.ws)
+			}
+		})
+	}
+}

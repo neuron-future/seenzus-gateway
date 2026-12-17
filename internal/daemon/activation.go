@@ -29,6 +29,11 @@ func flowAvailable(ctx context.Context, client discoveryClient, domain string) b
 
 func activatePublished(ctx context.Context, a catalog.Activation, client discoveryClient, restart func(context.Context) error) error {
 	if a.FirstInstall && a.ConfigFlow {
+		if a.Verify != nil {
+			if err := a.Verify(ctx); err != nil {
+				return err
+			}
+		}
 		probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 		reply, err := client.WS(probe, "seenzus_loader/discover", map[string]any{"domain": a.Domain})
 		result, _ := reply.(map[string]any)
@@ -36,6 +41,11 @@ func activatePublished(ctx context.Context, a catalog.Activation, client discove
 		cancel()
 		if ready {
 			return nil
+		}
+	}
+	if a.Verify != nil {
+		if err := a.Verify(ctx); err != nil {
+			return err
 		}
 	}
 	if err := restart(ctx); err != nil {

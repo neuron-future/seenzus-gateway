@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -118,7 +119,48 @@ func readRecord(dir *os.Root, domain string) (Plan, error) {
 	if p.LicenseSHA256 != hex.EncodeToString(digest[:]) {
 		return Plan{}, invalidPending
 	}
+	p.recordSHA = hashBytes(b)
 	return p, nil
+}
+
+func (c *Catalog) resume(ctx context.Context, dir *os.Root, plan Plan, entry Integration, args map[string]any) (any, error) {
+	for _, key := range []string{"repository", "repo"} {
+		if raw := arg(args, key); raw != "" {
+			repo, err := repository(raw)
+			if err != nil || "https://github.com/"+repo != plan.Repository {
+				return nil, invalidPending
+			}
+		}
+	}
+	for _, key := range []string{"ref", "version", "commit"} {
+		if value, supplied := args[key]; supplied && value != "" && value != plan.Commit {
+			return nil, config.NewError(3, "approval_changed", "Finish activating the previously approved commit before selecting a different ref.")
+		}
+	}
+	// A newer catalog version does not supersede a published pending version.
+	// A conflicting pin for this exact version must never be ignored.
+	if entry.ArchiveSHA256 != "" && entry.Version == plan.Commit && (entry.Repository != plan.Repository || (plan.ArchiveSHA256 != "" && plan.ArchiveSHA256 != entry.ArchiveSHA256)) {
+		return nil, changedTree
+	}
+	a, err := c.pendingApproval(ctx, dir, &plan, entry)
+	if err != nil {
+		return nil, err
+	}
+	dry, _ := args["dry_run"].(bool)
+	plan.DryRun, plan.Installed = dry, !dry
+	if dry {
+		if err := a.verify(ctx, dir, plan.recordSHA); err != nil {
+			return nil, err
+		}
+		return plan, nil
+	}
+	if args["yes"] != true {
+		return nil, config.NewError(3, "confirmation_required", "Review and confirm the pending installation.")
+	}
+	if arg(args, "approved_commit") != plan.Commit || arg(args, "approved_license_sha256") != plan.LicenseSHA256 || arg(args, "approved_archive_sha256") != plan.ArchiveSHA256 {
+		return nil, config.NewError(3, "approval_changed", "The approval does not match the pending installation.")
+	}
+	return c.activate(ctx, dir, plan, false, a)
 }
 
 // A nil directory means no manifest. A non-nil plan always comes with

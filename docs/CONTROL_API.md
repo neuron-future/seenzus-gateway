@@ -26,7 +26,7 @@ The local CLI advertises the build version and four additional commands. These a
 
 ## CLI workflows
 
-To install a community integration over HTTP, first send its domain and repository or catalog entry to `POST /v1/integration/install` with `dry_run=true`. Show the operator the returned `license_text`, `license_url`, restriction notice, `download_source`, `integrity` and `archive_sha256`. On confirmation, repeat the request with `yes=true`, `approved_commit`, `approved_license_sha256` and **`approved_archive_sha256`** copied from the preview's `commit`, `license_sha256` and `archive_sha256`. Only legacy pending records without an archive digest may omit the last field. Upgrade direct HTTP clients accordingly. A change requires a fresh preview. The CLI and managed authorization sessions perform this exchange automatically. See [community sources](COMMUNITY.md) for the trust model and restart behavior.
+To install a community integration over HTTP, first send its domain and repository or catalog entry to `POST /v1/integration/install` with `dry_run=true`. Show the operator the returned `license_text`, `license_url`, restriction notice, `download_source`, `integrity` and `archive_sha256`. On confirmation, repeat the request with `yes=true`, `approved_commit`, `approved_license_sha256` and **`approved_archive_sha256`** copied from the preview's `commit`, `license_sha256` and `archive_sha256`. All three approvals are required, including during [offline recovery](COMMUNITY.md#待激活安装的离线恢复). A change requires a fresh preview. The CLI and managed authorization sessions perform this exchange automatically. See [community sources](COMMUNITY.md) for the trust model and restart behavior.
 
 ```sh
 seenzus-gateway integration search mqtt --limit 8

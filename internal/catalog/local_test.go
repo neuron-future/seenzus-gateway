@@ -46,7 +46,7 @@ func pendingFixture(t *testing.T) (*Catalog, string, Plan) {
 func TestPendingInstallCLI(t *testing.T) {
 	for _, scenario := range []string{"offline", "moved_HEAD"} {
 		t.Run(scenario, func(t *testing.T) {
-			c, dir, p := pendingFixture(t)
+			c, dir, p := verifiedPending(t)
 			requests, activations := 0, 0
 			c.client.Transport = transport(func(*http.Request) (*http.Response, error) {
 				requests++
@@ -69,7 +69,8 @@ func TestPendingInstallCLI(t *testing.T) {
 			args["yes"] = true
 			args["approved_commit"] = preview.Commit
 			args["approved_license_sha256"] = preview.LicenseSHA256
-			for _, key := range []string{"approved_commit", "approved_license_sha256", "ref"} {
+			args["approved_archive_sha256"] = preview.ArchiveSHA256
+			for _, key := range []string{"approved_commit", "approved_license_sha256", "approved_archive_sha256", "ref"} {
 				old := args[key]
 				args[key] = strings.Repeat("b", 40)
 				var fault *config.Fault

@@ -6,29 +6,42 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"path/filepath"
 )
 
 //go:embed seenzus_loader/__init__.py seenzus_loader/manifest.json
 var discovery embed.FS
 
+// Open one literal path component at a time. Root.OpenRoot permits in-tree
+// symlinks, so also compare the directory handle with the Lstat result.
+func managedDirectory(parent *os.Root, name string) (*os.Root, error) {
+	if err := parent.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	st, err := parent.Lstat(name)
+	if err != nil || !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, errors.New("unsafe engine configuration directory")
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	held, err := dir.Stat(".")
+	if err != nil || !os.SameFile(st, held) {
+		dir.Close()
+		return nil, errors.New("engine configuration directory changed")
+	}
+	return dir, nil
+}
+
 // Install only alongside a new managed configuration. Never enable an
 // operator-provided module under the reserved name, or overwrite user code.
-func prepareDiscovery(configDir string) error {
-	root, err := os.OpenRoot(configDir)
+func prepareDiscovery(root *os.Root) error {
+	components, err := managedDirectory(root, "custom_components")
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	for _, name := range []string{"custom_components", "custom_components/seenzus_loader"} {
-		if err := root.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		if st, err := root.Lstat(name); err != nil || !st.IsDir() {
-			return errors.New("invalid integration discovery directory")
-		}
-	}
-	dir, err := root.OpenRoot(filepath.Join("custom_components", "seenzus_loader"))
+	defer components.Close()
+	dir, err := managedDirectory(components, "seenzus_loader")
 	if err != nil {
 		return err
 	}
