@@ -161,16 +161,115 @@ func TestMQTTStateFrameQueueExpiry(t *testing.T) {
 		pub.stateGate <- struct{}{}
 		done := make(chan sendDecision, 1)
 		go func() { done <- pub.send(t.Context(), j) }()
-		time.Sleep(20 * time.Second)
-		<-pub.stateGate
-		if <-done != stopped || !j.handoff.IsZero() || len(m.take()) != 0 || pub.queue.large || pub.queue.busy || pub.attempt.row.Trigger != "publish:diff:queue_timeout" {
-			t.Fatal("shorter queue deadline ignored after re-encoding")
+		time.Sleep(21 * time.Second)
+		select {
+		case state := <-done:
+			if state != stopped || !j.handoff.IsZero() || len(m.take()) != 0 || pub.queue.large || pub.queue.busy || pub.attempt.row.Trigger != "publish:diff:queue_timeout" || pub.attempt.row.Queue != 20000 {
+				t.Fatal("wrong small-frame gate deadline", pub.attempt.row)
+			}
+		default:
+			t.Fatal("gate release required to notice queue timeout")
 		}
+		<-pub.stateGate
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		j = boundaryStateJob(t, ctx, pub, "readback", 65537)
 		if pub.send(ctx, j) != admitted || !j.wait(ctx) || j.queueDeadline.Sub(j.queued) != 5*time.Second || j.wireDeadline != j.queueDeadline {
 			t.Fatal("reclassification dropped caller deadline")
+		}
+	})
+}
+
+func TestMQTTStateGrowthAtGate(t *testing.T) {
+	for _, cancelFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m := &syncClient{}
+			pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1)}
+			q := &pub.queue
+			// Model an outstanding catalog and eight consecutive urgent sends.
+			catalog := pub.job(t.Context(), "catalog", "held", true, make([]byte, 70000))
+			q.large, q.urgentRun = true, 8
+			pub.stateGate <- struct{}{}
+			start := func(ctx context.Context, j *mqttJob) <-chan sendDecision {
+				done := make(chan sendDecision, 1)
+				go func() { done <- pub.send(ctx, j) }()
+				synctest.Wait()
+				return done
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := boundaryStateJob(t, ctx, pub, "diff", 65546)
+			a := start(ctx, first)
+			if !q.busy || first.size != 65536 {
+				t.Fatal("small candidate did not reach gate")
+			}
+			second := boundaryStateJob(t, t.Context(), pub, "readback", 65547)
+			second.watch.id = "next"
+			b := start(t.Context(), second)
+			urgent := pub.job(t.Context(), "heartbeat", "urgent", false, nil)
+			u := start(t.Context(), urgent)
+			normal := pub.job(t.Context(), "catalog", "normal", true, nil)
+			n := start(t.Context(), normal)
+			time.Sleep(time.Nanosecond)
+			<-pub.stateGate
+			got := m.take()
+			if len(got) != 2 || got[0].topic != "normal" || got[1].topic != "urgent" || <-n != admitted || <-u != admitted || !normal.wait(t.Context()) || !urgent.wait(t.Context()) {
+				t.Fatal("growth blocked other traffic or lost fairness", got)
+			}
+			if !q.large || q.busy || q.diffs != 0 || len(q.waiting) != 2 || q.waiting[0] != first || q.waiting[1] != second || !first.handoff.IsZero() {
+				t.Fatal("lost queue position or admitted a second large frame")
+			}
+			if cancelFirst {
+				cancel()
+				if <-a != stopped || !first.handoff.IsZero() {
+					t.Fatal("canceled state was admitted")
+				}
+			}
+			time.Sleep(time.Second)
+			q.complete(catalog)
+			if !cancelFirst {
+				if <-a != admitted || !first.wait(ctx) || first.size != 65546 || first.queueDeadline.Sub(first.queued) != 45*time.Second || first.wireDeadline.Sub(first.handoff) != 20*time.Second || first.stamp != time.Now().UTC() {
+					t.Fatal("requeued state lost its budget or send timestamp")
+				}
+			}
+			if <-b != admitted || !second.wait(t.Context()) || q.large || q.busy || q.diffs != 0 || len(q.waiting) != 0 {
+				t.Fatal("unbalanced queue after growth")
+			}
+			got = m.take()
+			if len(got) == 0 || got[len(got)-1].data["correlationMsgId"] != "next" || cancelFirst && len(got) != 1 || !cancelFirst && len(got) != 2 {
+				t.Fatal("wrong publication order or count")
+			}
+		})
+	}
+}
+
+func TestMQTTStateShrinkAfterRevokedGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &syncClient{}
+		pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1)}
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		time.Sleep(time.Nanosecond)
+		j := boundaryStateJob(t, ctx, pub, "readback", 65546)
+		revision := make(chan struct{})
+		j.watch.view.revision = revision
+		close(revision)
+		pub.queue.mu.Lock()
+		state := pub.handoff(ctx, ctx, j)
+		pub.queue.mu.Unlock()
+		if state != queued || !j.handoff.IsZero() || !j.wireDeadline.IsZero() {
+			t.Fatal("revoked attempt took a grant")
+		}
+		j.watch.view.revision = make(chan struct{})
+		pub.queue.large = true
+		time.Sleep(time.Second - time.Nanosecond)
+		if pub.send(ctx, j) != admitted || !j.wait(ctx) {
+			t.Fatal("shorter retry did not bypass large frame")
+		}
+		pub.handoffs.Wait()
+		d, _ := ctx.Deadline()
+		if j.size != 65536 || j.wireTimeout != 12*time.Second || j.wireDeadline != d || j.queueDeadline != d || !pub.queue.large || len(m.take()) != 1 {
+			t.Fatal("retry lost caller deadline, leaked a grant or released another frame")
 		}
 	})
 }

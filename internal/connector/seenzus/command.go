@@ -160,9 +160,9 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 					if changed := str(row["last_changed"]); changed != "" {
 						entity.LastChanged = changed
 					}
-					if updated := str(row["last_updated"]); updated != "" {
-						entity.LastUpdated = updated
-					}
+					// Only the service observation can date this state. The
+					// cached entity may still describe an earlier event.
+					entity.LastUpdated = str(row["last_updated"])
 					entity.Available = entity.State != "unavailable"
 					r.states = append(r.states, entity)
 				}

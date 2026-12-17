@@ -1347,6 +1347,7 @@ func TestMQTTServiceReadbackTimes(t *testing.T) {
 			want = p.observed
 		} else {
 			p.observed.LastChanged, p.observed.LastUpdated = "", ""
+			want.LastUpdated = ""
 		}
 		r := c.dispatch(t.Context(), b, req)
 		if r.Status != 200 || len(r.states) != 1 || r.states[0].State != "on" || r.states[0].LastChanged != want.LastChanged || r.states[0].LastUpdated != want.LastUpdated {

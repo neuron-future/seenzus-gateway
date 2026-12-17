@@ -302,8 +302,8 @@ func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Ent
 func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnapshot, d stateDiff, source, id string) *mqttJob {
 	ts := s.capturedAt
 	if op == "diff" || op == "readback" {
-		// Reserve the largest possible timestamp width when selecting
-		// the large-frame window. Stamp the real send time at handoff.
+		// Measure the invariant part of the payload once. The timestamp
+		// changes width as the job waits, including on a revoked grant.
 		ts = "2006-01-02T15:04:05.000000000Z"
 	}
 	raw, err := json.Marshal(stateAt(p.binding, d.entity, source, id, ts))
@@ -312,6 +312,9 @@ func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnaps
 	}
 	j := p.job(ctx, op, p.topics.path("state/"+d.entity.ID), false, raw)
 	j.watch = &stateWatch{view: s, entity: d.entity, source: source, id: id, stateChanged: d.stateChanged}
+	if j.qos == 1 {
+		j.unstampedBytes = len(raw) - len(ts)
+	}
 	if op == "full" {
 		j.fullSeq = s.sequence
 	}
@@ -569,6 +572,7 @@ type mqttJob struct {
 	queueDeadline, wireDeadline time.Time
 	wireTimeout                 time.Duration
 	size                        int
+	unstampedBytes              int
 	watch                       *stateWatch
 	done                        chan bool
 	ack                         func()
@@ -710,7 +714,7 @@ func (q *sendQueue) release(j *mqttJob, accepted bool) {
 			q.lastFrame = time.Now()
 		}
 	}
-	q.notify()
+	q.remove(j)
 }
 
 func (q *sendQueue) complete(j *mqttJob) {
@@ -830,9 +834,19 @@ func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, 
 	}
 }
 
-func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
+// Only the owner updates the job, under the same lock as next. The UTC
+// timestamp needs no JSON escaping. Recompute MQTT Remaining Length too.
+func (p *sessionPublisher) sizeQueuedState(ctx context.Context, j *mqttJob, now time.Time) {
+	if j.unstampedBytes == 0 {
+		return
+	}
+	n := j.unstampedBytes + len(now.UTC().Format(time.RFC3339Nano))
+	j.size = mqttFrameBytes(j.topic, n, j.qos)
+	p.setBudget(ctx, j)
+}
+
+func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 	q := &p.queue
-	hard := p.hardContext(ctx, j)
 	q.mu.Lock()
 	if len(q.waiting) >= 32 {
 		q.mu.Unlock()
@@ -842,9 +856,39 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 	if j.resultSeq > q.barrier {
 		q.barrier = j.resultSeq
 	}
+	p.sizeQueuedState(ctx, j, time.Now())
 	q.waiting = append(q.waiting, j)
 	q.notify()
 	q.mu.Unlock()
+	for {
+		if state := p.turn(ctx, j); state != queued {
+			return state
+		}
+		state := p.sendTurn(ctx, j)
+		if state != queued {
+			// The gate has already been released and the transport fenced.
+			// Offline cleanup joins outside its one-second send budget.
+			if p.abandoned.Load() && j.op != "offline" {
+				p.handoffs.Wait()
+			}
+			q.release(j, state == admitted)
+			if state == admitted {
+				p.acks.Go(func() { p.confirm(ctx, j) })
+			}
+			return state
+		}
+		// The live timestamp grew across the window boundary. Keep
+		// our original FIFO position and queue clock, but yield the turn.
+		q.mu.Lock()
+		q.busy = false
+		q.notify()
+		q.mu.Unlock()
+	}
+}
+
+func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
+	q := &p.queue
+	hard := p.hardContext(ctx, j)
 	timer := time.NewTimer(time.Until(j.queueDeadline))
 	defer timer.Stop()
 	for {
@@ -858,7 +902,15 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			}
 			return stopped
 		}
-		if !time.Now().Before(j.queueDeadline) {
+		now := time.Now()
+		if !q.busy && now.Before(j.queueDeadline) {
+			wasLarge := j.large()
+			p.sizeQueuedState(ctx, j, now)
+			if q.large && !wasLarge && j.large() {
+				q.notify() // Other producers may have yielded to us.
+			}
+		}
+		if !now.Before(j.queueDeadline) {
 			q.remove(j)
 			q.mu.Unlock()
 			if j.op == "startup" {
@@ -872,7 +924,13 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 		next, pause := q.next()
 		if next == j && pause == 0 {
 			q.busy = true
-			q.remove(j)
+			// Only a live state competing with a large frame can need
+			// its place back. While busy, next never inspects that job.
+			if q.large && j.unstampedBytes != 0 {
+				q.notify()
+			} else {
+				q.remove(j)
+			}
 			q.mu.Unlock()
 			return queued
 		}
@@ -904,23 +962,7 @@ func (q *sendQueue) superseded(j *mqttJob) (bool, <-chan struct{}) {
 	return j.fullSeq < q.barrier, q.changed
 }
 
-func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
-	if state := p.turn(ctx, j); state != queued {
-		return state
-	}
-	accepted := false
-	defer func() {
-		// The gate has already been released and the transport fenced.
-		// While we own this turn no other handoff can start. Offline
-		// cleanup joins separately, outside its one-second send budget.
-		if p.abandoned.Load() && j.op != "offline" {
-			p.handoffs.Wait()
-		}
-		p.queue.release(j, accepted)
-		if accepted {
-			p.acks.Go(func() { p.confirm(ctx, j) })
-		}
-	}()
+func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecision {
 	hard := p.hardContext(ctx, j)
 	if w := j.watch; w != nil && w.entity.ID != "" {
 		timer := time.NewTimer(time.Until(j.queueDeadline))
@@ -979,11 +1021,17 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 				return stopped
 			}
 			j.size = mqttFrameBytes(j.topic, len(j.raw), 1)
-			// turn reserved the maximum width. While busy we can safely
-			// reclassify before release and complete use the final size.
 			p.setBudget(ctx, j)
 			if !time.Now().Before(j.queueDeadline) {
 				continue // Enforce the shorter deadline before another attempt.
+			}
+			if j.large() {
+				p.queue.mu.Lock()
+				blocked := p.queue.large
+				p.queue.mu.Unlock()
+				if blocked {
+					return queued
+				}
 			}
 		}
 		state := p.handoff(ctx, hard, j)
@@ -993,7 +1041,6 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 		if state != admitted {
 			return state
 		}
-		accepted = true
 		if w := j.watch; w != nil && w.entity.ID != "" && j.qos == 1 {
 			if p.committed == nil {
 				p.committed = make(map[string]committedState)
