@@ -1,95 +1,178 @@
 package seenzus
 
 import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/gorilla/websocket"
 )
 
-// Paho serializes WebSocket writes, but its publisher sets and clears the
-// Gorilla writer's deadline concurrently with keepalive writes. Gorilla also
-// reapplies that field to the socket on every fragment. Leave the field alone
-// and enforce one absolute net.Conn deadline across pending and future writes.
-// A ping neither consumes nor restarts the publisher's budget.
-type mqttWebsocket struct {
-	net.Conn
-	mu       sync.Mutex // never held during I/O or while waiting for Paho's writer
-	deadline time.Time
-	timer    *time.Timer
-	pending  int
-	timedOut bool
+// Match Paho's NewWebsocket dialer and binary stream, but install a deadline
+// adapter below TLS. NewWebsocket doesn't expose Gorilla's NetDialContext.
+func dialMQTTWebsocket(endpoint string, cfg *tls.Config, timeout time.Duration, headers http.Header, opts mqtt.WebsocketOptions) (net.Conn, error) {
+	if opts.Proxy == nil {
+		opts.Proxy = http.ProxyFromEnvironment
+	}
+	var socket *websocketSocket
+	d := websocket.Dialer{
+		Proxy:            opts.Proxy,
+		HandshakeTimeout: timeout,
+		TLSClientConfig:  cfg,
+		Subprotocols:     []string{"mqtt"},
+		ReadBufferSize:   opts.ReadBufferSize,
+		WriteBufferSize:  opts.WriteBufferSize,
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := new(net.Dialer).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			socket = &websocketSocket{Conn: raw}
+			return socket, nil
+		},
+	}
+	ws, _, err := d.Dial(endpoint, headers)
+	if err != nil {
+		return nil, err
+	}
+	return &mqttWebsocket{Conn: ws, socket: socket}, nil
 }
 
-func (c *mqttWebsocket) UnderlyingConn() net.Conn {
-	return c.Conn.(interface{ UnderlyingConn() net.Conn }).UnderlyingConn()
+// The MQTT publisher and keepalive share one absolute socket deadline.
+// Gorilla resets its own deadline before every fragment (including control
+// frames). Never let that reset extend the publisher's budget. Serialize only
+// deadline changes, not I/O: a blocked Write must remain interruptible.
+type websocketSocket struct {
+	net.Conn
+	attempt     *mqttAttempt
+	mu          sync.Mutex
+	mqtt, frame time.Time
+	stopped     error
 }
+
+func (s *websocketSocket) SetWriteDeadline(d time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frame = d
+	return s.applyLocked()
+}
+
+func (s *websocketSocket) setMQTTDeadline(d time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mqtt = d
+	return s.applyLocked()
+}
+
+func (s *websocketSocket) deadlineLocked() time.Time {
+	if s.frame.IsZero() || !s.mqtt.IsZero() && s.mqtt.Before(s.frame) {
+		return s.mqtt
+	}
+	return s.frame
+}
+
+func (s *websocketSocket) applyLocked() error {
+	if s.stopped != nil {
+		return s.stopped
+	}
+	return s.Conn.SetWriteDeadline(s.deadlineLocked())
+}
+
+func (s *websocketSocket) interrupt(reason error) error {
+	s.mu.Lock()
+	if s.stopped == nil {
+		s.stopped = reason
+		// A fence also forces a past deadline. Don't report that as the
+		// publisher's timeout, or let a close wake the reader before observe.
+		if reason == os.ErrDeadlineExceeded {
+			s.attempt.observe("write", reason)
+		}
+		_ = s.Conn.SetWriteDeadline(time.Now())
+	}
+	reason = s.stopped
+	s.mu.Unlock()
+	_ = s.Conn.Close()
+	return reason
+}
+
+func (s *websocketSocket) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	stopped, d := s.stopped, s.deadlineLocked()
+	expired := !d.IsZero() && !time.Now().Before(d)
+	s.mu.Unlock()
+	if stopped != nil {
+		return 0, stopped
+	}
+	if expired {
+		return 0, s.interrupt(os.ErrDeadlineExceeded)
+	}
+	// A successful write remains successful even if the caller resumes late.
+	n, err := s.Conn.Write(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = s.interrupt(os.ErrDeadlineExceeded)
+	}
+	return n, err
+}
+
+type mqttWebsocket struct {
+	*websocket.Conn
+	socket          *websocketSocket
+	readMu, writeMu sync.Mutex
+	reader          io.Reader
+}
+
+func (c *mqttWebsocket) UnderlyingConn() net.Conn { return c.socket.Conn }
 
 func (c *mqttWebsocket) SetDeadline(d time.Time) error {
-	if err := c.Conn.SetReadDeadline(d); err != nil {
+	if err := c.SetReadDeadline(d); err != nil {
 		return err
 	}
 	return c.SetWriteDeadline(d)
 }
 
 func (c *mqttWebsocket) SetWriteDeadline(d time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.deadline = d
-	c.armLocked()
-	return nil
-}
-
-func (c *mqttWebsocket) armLocked() {
-	if c.pending == 0 || c.deadline.IsZero() || c.timedOut {
-		if c.timer != nil {
-			c.timer.Stop()
-		}
-		return
-	}
-	if c.timer == nil {
-		c.timer = time.AfterFunc(time.Until(c.deadline), c.expire)
-	} else {
-		c.timer.Reset(time.Until(c.deadline))
-	}
-}
-
-func (c *mqttWebsocket) expire() {
-	c.mu.Lock()
-	// Stop/Reset may race an already scheduled callback.
-	if c.pending == 0 || c.deadline.IsZero() || time.Now().Before(c.deadline) || c.timedOut {
-		c.mu.Unlock()
-		return
-	}
-	c.timedOut = true
-	c.mu.Unlock()
-	// A timed-out WebSocket write is terminal. Interrupt even a stalled TLS
-	// write without acquiring a writer lock or attempting a close handshake.
-	_ = transportSocket(c).Close()
+	return c.socket.setMQTTDeadline(d)
 }
 
 func (c *mqttWebsocket) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	if c.timedOut || !c.deadline.IsZero() && !time.Now().Before(c.deadline) {
-		c.mu.Unlock()
-		return 0, os.ErrDeadlineExceeded
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.WriteMessage(websocket.BinaryMessage, p); err != nil {
+		// Gorilla hides temporary net.Errors, including the socket's timeout.
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return 0, os.ErrDeadlineExceeded
+		}
+		return 0, err
 	}
-	c.pending++
-	if c.pending == 1 {
-		c.armLocked()
-	}
-	c.mu.Unlock()
+	return len(p), nil
+}
 
-	n, err := c.Conn.Write(p)
-
-	c.mu.Lock()
-	c.pending--
-	if c.pending == 0 && c.timer != nil {
-		c.timer.Stop()
+func (c *mqttWebsocket) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	for {
+		if c.reader == nil {
+			_, r, err := c.NextReader()
+			if err != nil {
+				return 0, err
+			}
+			c.reader = r
+		}
+		n, err := c.reader.Read(p)
+		if err != io.EOF {
+			return n, err
+		}
+		c.reader = nil
+		if n != 0 {
+			return n, nil
+		}
 	}
-	if c.timedOut {
-		err = os.ErrDeadlineExceeded
-	}
-	c.mu.Unlock()
-	return n, err
 }

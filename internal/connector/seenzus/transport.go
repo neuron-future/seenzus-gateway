@@ -59,6 +59,10 @@ func (c *fencedConn) Read(data []byte) (int, error) {
 func (c *fencedConn) fence() {
 	c.fenced.Store(true)
 	c.closeOnce.Do(func() {
+		if ws, ok := c.Conn.(*mqttWebsocket); ok {
+			ws.socket.interrupt(net.ErrClosed)
+			return
+		}
 		// Gorilla's write deadline is writer-local. Interrupt the actual socket
 		// without racing that field or waiting for a TLS close-notify exchange.
 		socket := transportSocket(c.Conn)
@@ -116,6 +120,9 @@ func attachTransportFence(opts *mqtt.ClientOptions) *transportFence {
 			f.attempt.observe("dial", err)
 			return nil, err
 		}
+		if ws, ok := conn.(*mqttWebsocket); ok {
+			ws.socket.attempt = f.attempt
+		}
 		c := &fencedConn{Conn: conn, owner: f}
 		f.mu.Lock()
 		if f.fenced {
@@ -149,11 +156,7 @@ func openMQTTConn(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
 		if opts.WebsocketOptions != nil {
 			ws = *opts.WebsocketOptions
 		}
-		conn, err := mqtt.NewWebsocket(endpoint.String(), cfg, timeout, opts.HTTPHeaders, &ws)
-		if err != nil {
-			return nil, err
-		}
-		return &mqttWebsocket{Conn: conn}, nil
+		return dialMQTTWebsocket(endpoint.String(), cfg, timeout, opts.HTTPHeaders, ws)
 	case "tcp", "mqtt", "ssl", "tls", "mqtts", "mqtt+ssl", "tcps":
 	default:
 		return nil, errors.New("unsupported MQTT transport")

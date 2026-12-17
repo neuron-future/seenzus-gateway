@@ -51,9 +51,10 @@ func dialWSLoopback(t *testing.T, scheme string) (net.Conn, *transportFence, *we
 	t.Helper()
 	peer := make(chan *websocket.Conn, 1)
 	done := make(chan struct{})
-	_, opts := wsLoopback(t, scheme, func(ws *websocket.Conn) { peer <- ws; <-done })
+	b, opts := wsLoopback(t, scheme, func(ws *websocket.Conn) { peer <- ws; <-done })
 	t.Cleanup(func() { close(done) })
 	f := attachTransportFence(opts)
+	f.attempt = newAttempt(b)
 	t.Cleanup(f.Fence)
 	conn, err := opts.CustomOpenConnectionFn(opts.Servers[0], *opts)
 	if err != nil {
@@ -183,10 +184,6 @@ func TestMQTTWebsocketBlockedWriter(t *testing.T) {
 	}
 }
 
-type websocketPipe struct{ net.Conn }
-
-func (p websocketPipe) UnderlyingConn() net.Conn { return p.Conn }
-
 // Advance beyond a superseded deadline and a cleared one, then check that
 // intervening writes cannot consume or renew a connection-wide deadline.
 func TestMQTTWebsocketDeadlineLifetime(t *testing.T) {
@@ -194,7 +191,7 @@ func TestMQTTWebsocketDeadlineLifetime(t *testing.T) {
 		a, b := net.Pipe()
 		defer a.Close()
 		defer b.Close()
-		c := &mqttWebsocket{Conn: websocketPipe{a}}
+		c, _ := boundaryClient(t, a, &boundaryFrames{})
 		start := time.Now()
 		result := make(chan error, 1)
 		send := func() {
@@ -325,5 +322,102 @@ func TestMQTTWebsocketRetirementFallback(t *testing.T) {
 	b.Retiring = true
 	if !new(Connector).retireWithOptions(t.Context(), b, opts, mqtt.NewClient) || opens.Load() != 2 || clears.Load() != 2 {
 		t.Fatal("retirement did not negotiate and clear both retained messages")
+	}
+}
+
+// Pause after TCP accepted the first write, while the caller still owns
+// Gorilla's writer. Count actual socket calls, including any late fragments.
+type heldSocketResult struct {
+	net.Conn
+	accepted, release chan struct{}
+	calls             atomic.Int32
+}
+
+func (s *heldSocketResult) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	if s.calls.Add(1) == 1 {
+		close(s.accepted)
+		<-s.release
+	}
+	return n, err
+}
+
+func TestMQTTWebsocketSocketCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		scheme, stage string
+		size          int
+	}{
+		{"ws", "queued", 1}, {"wss", "queued", 1}, {"ws", "fragment", 16 << 10}, {"wss", "fragment", 16 << 10},
+	} {
+		t.Run(tc.scheme+"/"+tc.stage, func(t *testing.T) {
+			c, f, peer := dialWSLoopback(t, tc.scheme)
+			socket := f.conn.Conn.(*mqttWebsocket).socket
+			raw := &heldSocketResult{Conn: socket.Conn, accepted: make(chan struct{}), release: make(chan struct{})}
+			socket.Conn = raw
+			defer func() {
+				select {
+				case <-raw.release:
+				default:
+					close(raw.release)
+				}
+			}()
+			until := time.Now().Add(5 * time.Second)
+			if peer.SetReadDeadline(until) != nil || c.SetWriteDeadline(until) != nil {
+				t.Fatal("set deadline")
+			}
+			type outcome struct {
+				n   int
+				err error
+			}
+			sent := make(chan outcome, 1)
+			go func() { n, err := c.Write(make([]byte, tc.size)); sent <- outcome{n, err} }()
+			select {
+			case <-raw.accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no socket write")
+			}
+			ping := make(chan error, 1)
+			go func() { ping <- packets.NewControlPacket(packets.Pingreq).Write(c) }()
+			if err := c.SetWriteDeadline(time.Now()); err != nil {
+				t.Fatal("deadline update")
+			}
+			close(raw.release)
+			first := <-sent
+			if tc.stage == "queued" {
+				if first.n != tc.size || first.err != nil {
+					t.Fatal("completed write retroactively failed")
+				}
+				kind, msg, err := peer.ReadMessage()
+				if kind != websocket.BinaryMessage || err != nil || len(msg) != tc.size {
+					t.Fatal("missing completed message")
+				}
+			} else if !errors.Is(first.err, os.ErrDeadlineExceeded) {
+				t.Fatal("fragment not interrupted")
+			}
+			if err := <-ping; !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("queued ping not interrupted")
+			}
+			if raw.calls.Load() != 1 {
+				t.Fatal("late socket write")
+			}
+			if _, _, err := peer.ReadMessage(); err == nil {
+				t.Fatal("late complete message")
+			}
+			if r := f.attempt.row; r.IO != "write" || r.Class != "timeout" {
+				t.Fatalf("wrong cause %s/%s", r.IO, r.Class)
+			}
+			if _, err := c.Write(nil); err == nil {
+				t.Fatal("timed-out stream reused")
+			}
+
+			// A new dial must not inherit the terminal error or deadline.
+			next, other, peer2 := dialWSLoopback(t, tc.scheme)
+			if peer2.SetReadDeadline(time.Now().Add(5*time.Second)) != nil || packets.NewControlPacket(packets.Pingreq).Write(next) != nil || readWSPacket(peer2) == nil {
+				t.Fatal("fresh connection failed")
+			}
+			if err := next.Close(); err != nil || other.attempt.row.IO != "none" {
+				t.Fatal("unexpected close diagnostic")
+			}
+		})
 	}
 }
