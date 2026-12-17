@@ -12,7 +12,7 @@ import check_compliance as policy
 import ota_release as ota
 import engine_packages
 
-BASE = "https://neuron-future.github.io/seenzus-gateway-ota/ota"
+BASE = "https://neuron-future.github.io/seenzus-gateway-releases/ota"
 CHANNEL = "stable"
 
 

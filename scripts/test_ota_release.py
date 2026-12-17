@@ -303,6 +303,30 @@ class DistributionChecks(unittest.TestCase):
             self.assertNotIn(engine_packages.NAME.encode(), archive.extractfile(kit.SUMS).read())
             self.assertTrue(set(policy.LEGAL) <= set(archive.getnames()))
 
+    def test_local_engine_notices(self):
+        import engine_archive
+        import tarfile
+        layer = self.root / "layer.tar"
+        for error in ("", "missing", "changed", "duplicate"):
+            with tarfile.open(layer, "w") as output:
+                for name in policy.LEGAL:
+                    repeats = 1
+                    data = (policy.ROOT / name).read_bytes()
+                    if name == "NOTICE":
+                        if error == "missing":
+                            continue
+                        if error == "changed":
+                            data = b"x" + data[1:]
+                        if error == "duplicate":
+                            repeats = 2
+                    for _ in range(repeats):
+                        engine_archive.kit.add(output, "usr/local/share/licenses/seenzus-gateway/" + name, data)
+            if error:
+                with self.assertRaisesRegex(ValueError, "engine notice"):
+                    engine_archive.check_notices(layer)
+            else:
+                engine_archive.check_notices(layer)
+
     def test_notice_stub_and_workflow_order(self):
         from unittest.mock import patch
         original = policy.read
@@ -385,12 +409,12 @@ class Signing(unittest.TestCase):
             ota.verify(self.folder, self.release)
 
     def test_public_channel(self):
-        base = "https://neuron-future.github.io/seenzus-gateway-ota/ota"
+        base = "https://neuron-future.github.io/seenzus-gateway-releases/ota"
         ota.sign(self.folder, self.release, base, "stable", self.key)
         pin = ota.public_hex(self.key).encode()
         self.assertEqual(ota.verify(self.folder, self.release), pin)
         doc = json.loads((self.folder / ota.MANIFEST).read_bytes())
-        self.assertEqual(doc["notes_url"], "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v1.2.3")
+        self.assertEqual(doc["notes_url"], "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v1.2.3")
         for target, info in self.release["targets"].items():
             self.assertEqual(doc["targets"][target]["url"],
                              f"{base}/stable/v1.2.3/{info['sha256']}/{info['binary']}")

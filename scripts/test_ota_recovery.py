@@ -114,7 +114,7 @@ def rehearse(root):
                RUNNER_TEMP=".", GITHUB_OUTPUT="result", PYTHON=sys.executable.replace("\\", "/"))
 
     def step(script, fault, **extra):
-        script = script.replace("git@github.com:neuron-future/seenzus-gateway-ota.git", '"$BARE"')
+        script = script.replace("git@github.com:neuron-future/seenzus-gateway-releases.git", '"$BARE"')
         script = script.replace("/usr/bin/python3 -B scripts/ota_pages.py", '"$PYTHON" -B "$HARNESS" cli')
         assert " push " not in script and "git@" not in script and "gh " not in script
         (case / "result").write_text("")

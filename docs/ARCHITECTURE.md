@@ -64,7 +64,7 @@ Linux NAS 运行 `docker compose -f deploy/compose.full.yml up -d`。Compose 管
 
 `seenzus-gateway update status` 读取本地状态。仪表盘沿用网关状态轮询，MCP 的 `seenzus_gateway_get_status` 通过 `update` 或 `all` 分区读取摘要。检查、配置、隐藏提示、安装与回滚都需要管理员权限。运行中的网关需能写入专用数据目录。
 
-`seenzus-gateway update config` 默认启用稳定通道和自动下载，关闭自动安装。检查间隔默认 360 分钟并加入随机抖动，可配置为 15 至 10080 分钟。默认清单地址为 `https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json`，测试通道使用 `beta` 子目录。自建源只允许管理员在本机 `config.json` 的 `update.manifest_url` 中指定可信 HTTPS 地址。更换来源不会更换内置验签公钥。
+`seenzus-gateway update config` 默认启用稳定通道和自动下载，关闭自动安装。检查间隔默认 360 分钟并加入随机抖动，可配置为 15 至 10080 分钟。默认清单地址为 `https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json`，测试通道使用 `beta` 子目录。自建源只允许管理员在本机 `config.json` 的 `update.manifest_url` 中指定可信 HTTPS 地址。更换来源不会更换内置验签公钥。
 
 `seenzus-gateway update check` 主动检查，`--download` 请求预下载。已绑定的 seenzus 连接器只响应轻量 `update_check` 唤醒，同一网关至少间隔 60 秒才接受下一次。网关不从消息中读取下载地址、版本或摘要。仅管理员明确同时开启自动下载和自动安装时，定时检查才可触发无人值守安装。MQTT 唤醒不触发安装。`seenzus-gateway update dismiss X.Y.Z` 只影响该版的通知。
 
@@ -83,7 +83,7 @@ Windows 计划任务（task）、Linux systemd 和 macOS launchd 支持一键原
 签名和签名包验收需 Python 的 `cryptography` 40 或更高版本。签名任务通过受保护的二进制标准输入管道提供恰好 32 字节 Ed25519 种子，写完立即关闭管道。以下命令由签名任务调用，不在交互终端输入密钥。
 
 ```sh
-python -B scripts/release.py --ota-sign-stdin --ota-channel stable --ota-base-url https://neuron-future.github.io/seenzus-gateway-ota/ota
+python -B scripts/release.py --ota-sign-stdin --ota-channel stable --ota-base-url https://neuron-future.github.io/seenzus-gateway-releases/ota
 python -B scripts/check_compliance.py
 ```
 
@@ -91,7 +91,7 @@ python -B scripts/check_compliance.py
 
 本地打包脚本不发布文件。开发仓 `neuron-future/seenzus-gateway` 的发布工作流将与程序版本一致的 `vX.Y.Z` 标签映射到 `stable`。工作流要求同时配置 `SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64` 和仅对公开仓有写权限的 `SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY`。构建后核对内置公钥、签名、镜像摘要和四个平台的文件路径与字节，再使用固定 GitHub 主机公钥的 SSH 连接发布。
 
-公开仓 `neuron-future/seenzus-gateway-ota` 的 Pages 包括通道签名、清单、公钥、版本目录程序、三份许可、引擎包清单和对应源码校验和。公开分支和版本标签原子推送。四平台 ZIP 保存在开发仓 Release，Debian 对应源码在公开仓 Release 提供。发行说明仅允许 [公开版本页](https://github.com/neuron-future/seenzus-gateway-ota/releases) 或其 `/tag/vX.Y.Z` 链接。发布后核对 Pages 清单、签名与二进制均可通过 HTTPS 直达，原始字节保持不变。可用 `python -B -m unittest scripts/test_ota_release.py` 做离线回归，测试只使用内存中的一次性密钥。
+公开仓 `neuron-future/seenzus-gateway-releases` 的 Pages 包括通道签名、清单、公钥、版本目录程序、三份许可、引擎包清单和对应源码校验和。公开分支和版本标签原子推送。四平台 ZIP 保存在开发仓 Release，Debian 对应源码在公开仓 Release 提供。发行说明仅允许 [公开版本页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 或其 `/tag/vX.Y.Z` 链接。发布后核对 Pages 清单、签名与二进制均可通过 HTTPS 直达，原始字节保持不变。可用 `python -B -m unittest scripts/test_ota_release.py` 做离线回归，测试只使用内存中的一次性密钥。
 
 发布时按引擎索引摘要读取两种架构的镜像，导出 `engine-debian-packages.tsv`。清单随发版附件、ZIP、OTA 版本及通道目录交付。发布方须按 [书面要约](../NOTICE) 保留各版本的完整对应源码和构建材料。通过 `seenzus-gateway notices` 可查看随程序嵌入的许可全文。
 
@@ -105,4 +105,4 @@ python -B scripts/check_compliance.py
 
 工作流把两架构引擎导出为本地 OCI，验证索引、各架构配置和层摘要。容器内按精确版本下载 Debian 源码，必要时查询 Snapshot。校验每个 .dsc 的完整 SHA-256 列表后，归档源码、补丁、构建文件、两架构元数据及镜像摘要清单，并读回校验。单文件大于 1900 MiB 时按 part-aa、part-ab 顺序分卷。任何缺包或摘要不符都会停止发布。公开仓草稿中的每个附件在镜像推送前先核对摘要。使用 skopeo 保留已审计 OCI 摘要推送，并读取注册表核对。原子发布 Pages 和标签后，以版本目录中的校验清单重新验证并公开源码附件。中断后可重跑工作流恢复未完成的发布。
 
-从 [公开 Release](https://github.com/neuron-future/seenzus-gateway-ota/releases) 选择对应版本，按索引或架构摘要匹配 `engine-debian-packages.tsv`，下载全部附件并运行 `sha256sum -c engine-debian-sources.SHA256SUMS.txt`。分卷按文件名字典序拼接为 tar.gz 后解压。无需开发仓权限。
+从 [公开 Release](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择对应版本，按索引或架构摘要匹配 `engine-debian-packages.tsv`，下载全部附件并运行 `sha256sum -c engine-debian-sources.SHA256SUMS.txt`。分卷按文件名字典序拼接为 tar.gz 后解压。无需开发仓权限。

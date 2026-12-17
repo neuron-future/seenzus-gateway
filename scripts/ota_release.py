@@ -78,7 +78,7 @@ def encode(release, base, channel):
     doc = {
         "version": version,
         "channel": channel,
-        "notes_url": f"https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v{version}",
+        "notes_url": f"https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v{version}",
         "targets": {},
     }
     if "engine_image" in release:

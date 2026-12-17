@@ -50,6 +50,23 @@ seenzus-gateway uses the Apache-2.0 licensed Home Assistant Core as its device e
 
 ### 引擎对应源码
 
-在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-ota/releases) 选择版本，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
+在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择版本，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
 
 签发公钥的核对与轮换见 [发布审批与对应源码](ARCHITECTURE.md#发布审批与对应源码)。
+
+## Local installation kits
+
+Use Python 3.11+ and build the dashboard first. On a builder with native or emulated Linux support for both architectures, choose a new output directory outside this checkout. The commands below do not publish anything.
+
+```sh
+out=$(mktemp -d "$HOME/gateway-kit.XXXXXXXX")
+for arch in arm64 amd64; do
+  docker buildx build --platform "linux/$arch" --provenance=false --load \
+    -t "seenzus-gateway-engine:2026.12.1-$arch" -f engine/Dockerfile . || exit 1
+  python3 -B scripts/engine_archive.py "$out" --arch "$arch" || exit 1
+done
+python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
+  cp -R output/m3/release "$out/"
+```
+
+Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The release workflow separately verifies a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).

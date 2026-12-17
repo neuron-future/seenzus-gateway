@@ -75,7 +75,7 @@ func signed(doc manifest, key ed25519.PrivateKey) proof {
 	return proof{raw, ed25519.Sign(key, raw)}
 }
 func document(url string, payload []byte) manifest {
-	return manifest{Version: "2.0.0", Channel: "stable", Targets: map[string]artifact{target: {URL: url, Size: int64(len(payload)), SHA: sum(payload)}}, NotesURL: "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v2.0.0", NotesSummary: "Release"}
+	return manifest{Version: "2.0.0", Channel: "stable", Targets: map[string]artifact{target: {URL: url, Size: int64(len(payload)), SHA: sum(payload)}}, NotesURL: "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v2.0.0", NotesSummary: "Release"}
 }
 func TestSignedCheck(t *testing.T) {
 	for _, mode := range []string{"good", "blocked", "replaced", "wrong-key", "signature", "downgrade", "equal", "invalid", "redirect", "too-large", "hash", "magic", "channel", "missing", "size", "bad-url", "notify", "manual", "tamper", "state-link", "stage-link", "pending-link", "receipt-link"} {
@@ -255,7 +255,7 @@ func TestExistingInstallManifestRequests(t *testing.T) {
 	const mirror = "https://mirror.example.com/ota/stable/ota-manifest.json"
 	for _, tc := range []struct{ source, channel, want string }{
 		{config.DefaultManifest, "stable", config.DefaultManifest},
-		{config.DefaultManifest, "beta", "https://neuron-future.github.io/seenzus-gateway-ota/ota/beta/ota-manifest.json"},
+		{config.DefaultManifest, "beta", "https://neuron-future.github.io/seenzus-gateway-releases/ota/beta/ota-manifest.json"},
 		{mirror, "stable", mirror},
 		{mirror, "beta", mirror},
 	} {
@@ -296,10 +296,10 @@ type manifestTransport func(*http.Request) (*http.Response, error)
 func (f manifestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestPublicDistribution(t *testing.T) {
-	if config.DefaultUpdate().ManifestURL != "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json" {
+	if config.DefaultUpdate().ManifestURL != "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json" {
 		t.Fatal("unexpected distribution origin")
 	}
-	const releases = "https://github.com/neuron-future/seenzus-gateway-ota/releases"
+	const releases = "https://github.com/neuron-future/seenzus-gateway-releases/releases"
 	for _, url := range []string{releases, releases + "/tag/v0.3.0"} {
 		if safeNotes(url) != url {
 			t.Fatal(url)
@@ -323,7 +323,7 @@ func TestPolicy(t *testing.T) {
 	if !newer("1.10.0", "1.9.9999") {
 		t.Fatal("numeric order")
 	}
-	for _, s := range []string{"javascript:alert(1)", "https://github.com@x.invalid/", "https://github.com/neuron-future/seenzus-gateway-ota/releases/../x", "https://github.com/neuron-future/seenzus-gateway-ota/releases/\n"} {
+	for _, s := range []string{"javascript:alert(1)", "https://github.com@x.invalid/", "https://github.com/neuron-future/seenzus-gateway-releases/releases/../x", "https://github.com/neuron-future/seenzus-gateway-releases/releases/\n"} {
 		if safeNotes(s) != "" {
 			t.Fatal(s)
 		}

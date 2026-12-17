@@ -85,7 +85,7 @@ func newer(a, b string) bool {
 	return false
 }
 func safeNotes(s string) string {
-	const releases = "https://github.com/neuron-future/seenzus-gateway-ota/releases"
+	const releases = "https://github.com/neuron-future/seenzus-gateway-releases/releases"
 	if s == releases {
 		return s
 	}

@@ -17,7 +17,7 @@ import { CopyButton } from "./ui";
 // manifest string (including a redirect URL) into a navigation target.
 function releaseLink(raw?: string) {
   if (typeof raw !== "string") return;
-  const releases = "https://github.com/neuron-future/seenzus-gateway-ota/releases";
+  const releases = "https://github.com/neuron-future/seenzus-gateway-releases/releases";
   if (raw === releases) return raw;
   const prefix = releases + "/tag/v";
   if (!raw.startsWith(prefix)) return;
