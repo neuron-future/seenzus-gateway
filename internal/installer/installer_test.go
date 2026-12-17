@@ -111,6 +111,39 @@ func TestSandboxRoundTrip(t *testing.T) {
 	absent(t, p.data)
 }
 
+func TestRetainedLegacyUpdateSettings(t *testing.T) {
+	p := sandbox(t)
+	run := func(opts Options) {
+		t.Helper()
+		if _, err := Run(t.Context(), opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(p.Options)
+	u := config.DefaultUpdate()
+	u.ManifestURL = "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json"
+	u.AutoApply = true
+	u.Channel = "beta"
+	u.DismissedVersion = "1.2.3"
+	if err := config.Update(p.data, func(s *config.Settings) { s.Update = u }); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := config.Load(p.data)
+	remove := p.Options
+	remove.Uninstall = true
+	for range 2 {
+		run(remove)
+		run(p.Options)
+		cfg, err := config.Load(p.data)
+		if err != nil || cfg.Update != u || cfg.InstallID != old.InstallID || cfg.Update.ManifestEndpoint() != strings.Replace(config.DefaultManifest, "/stable/", "/beta/", 1) {
+			t.Fatal("retained update preferences", err)
+		}
+		if !strings.Contains(readFixture(t, filepath.Join(p.data, "config.json")), u.ManifestURL) {
+			t.Fatal("rollback address lost")
+		}
+	}
+}
+
 func TestRejectUnmanagedAndRollback(t *testing.T) {
 	p := sandbox(t)
 	writeFixture(t, p.unit, "unrelated")

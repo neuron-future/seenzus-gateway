@@ -132,13 +132,75 @@ def publish(tag, folder, expected, oid, notes, *, source):
         live = release(tag)
         check(live and live["id"] == rid and live["draft"] and ref(tag) == oid, "Draft changed")
         result = json.loads(gh("-X", "PATCH", f"{RELEASES}/{rid}", "-F", "draft=false",
-                               "-f", "make_latest=" + ("false" if source else "true")))
+                               "-f", "make_latest=false"))
         check(result["id"] == rid and result["tag_name"] == tag and result["draft"] is False,
               "Public promotion failed")
     validate_release(tag, oid, expected)
+    if not source:
+        current = latest()
+        if current is not None and version(current) >= version(tag):
+            check(current != tag or ref(tag) == oid, "Latest tag changed")
+            return
+        # Only promote the current stable, never an older repair.
+        if stable_tag() != tag:
+            return
+        live = release(tag)
+        check(live and not live["draft"] and live["id"] == record["id"] and ref(tag) == oid,
+              "Installer changed after anonymous verification")
+        gh("-X", "PATCH", f"{RELEASES}/{live['id']}", "-f", "make_latest=true")
+        check(latest() == tag and ref(tag) == oid, "Latest promotion not confirmed")
 
 
-def stage(tag, folder, commit, proofs, image):
+def version(tag):
+    sources.archive_name(tag)
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def latest():
+    # A first release has no latest. Do not confuse transport errors with HTTP 404.
+    r = subprocess.run(["gh", "api", "-i", RELEASES + "/latest"], capture_output=True)
+    status, _, body = r.stdout.replace(b"\r\n", b"\n").partition(b"\n\n")
+    if r.returncode and re.match(rb"HTTP/[0-9.]+ 404(?:\s|$)", status):
+        return None
+    check(r.returncode == 0, "Unable to read latest")
+    item = json.loads(body)
+    check(not item["draft"] and not item["prerelease"], "Latest is not stable")
+    return item["tag_name"]
+
+
+def stable_tag():
+    path = API + "/contents/ota/stable/" + ota.MANIFEST + "?ref=main"
+    manifest = json.loads(gh("-H", "Accept: application/vnd.github.raw+json", path))
+    return "v" + manifest["version"]
+
+
+def check_previous(previous):
+    if not previous:
+        check(latest() is None, "Untracked prior release")
+        return
+    tag = previous["tag"]
+    check(latest() == tag and stable_tag() == tag, "Previous stable transaction unfinished")
+    validate_release(tag, previous["oid"], previous["assets"])
+    check(latest() == tag, "Previous latest changed")
+
+
+def check_fresh(tag):
+    for name in (tag, "engine-sources-" + tag):
+        refs = json.loads(gh(f"{API}/git/matching-refs/tags/{name}"))
+        check(not any(r["ref"] == "refs/tags/" + name for r in refs) and not release(name),
+              "Public side effects exist without the sealed private batch")
+
+
+def source_base(tag, head, expected):
+    base = ref(tag)
+    check(base == expected, "Unexpected source tag object")
+    if base != head:
+        check(json.loads(gh(f"{API}/compare/{base}...{head}"))["status"] == "ahead",
+              "Source tag is outside the verified public history")
+    return base
+
+
+def stage(tag, folder, commit, proofs, image, base):
     sources.verify_assets(folder, tag)
     check((folder / sources.SUMS).read_bytes() == proofs[sources.SUMS], "Source sums differ")
     expected = dist.source_files(tag, proofs[sources.SUMS])
@@ -146,16 +208,19 @@ def stage(tag, folder, commit, proofs, image):
     check(re.fullmatch("[0-9a-f]{40}", commit) and
           json.loads(gh(API + "/git/ref/heads/main"))["object"]["sha"] == commit,
           "Public main changed since stable preflight")
+    if commit != base:
+        check(json.loads(gh(f"{API}/compare/{base}...{commit}"))["status"] == "ahead",
+              "Original public base no longer in main")
     matches = json.loads(gh(f"{API}/git/matching-refs/tags/{source_tag}"))
     if not any(item["ref"] == "refs/tags/" + source_tag for item in matches):
         check(release(source_tag) is None, "Existing release lacks source tag")
-        gh("-X", "POST", API + "/git/refs", "-f", "ref=refs/tags/" + source_tag, "-f", "sha=" + commit)
-    publish(source_tag, folder, expected, commit,
+        gh("-X", "POST", API + "/git/refs", "-f", "ref=refs/tags/" + source_tag, "-f", "sha=" + base)
+    publish(source_tag, folder, expected, source_base(source_tag, commit, base),
             f"Corresponding Debian sources for {image}. Verify {sources.SUMS} before joining parts in order.",
             source=True)
 
 
-def promote(tag, root, pin):
+def promote(tag, root, pin, base):
     proofs = {name: (root / name).read_bytes() for name in dist.PROOFS}
     manifest = (root / ota.MANIFEST).read_bytes()
     dist.verify(tag, manifest, (root / sources.packages.NAME).read_bytes(), proofs, pin)
@@ -169,11 +234,10 @@ def promote(tag, root, pin):
     oid = (root / "public-tag").read_text("ascii")
     check(re.fullmatch("[0-9a-f]{40}", oid), "Missing verified public tag")
     current = json.loads(gh(f"{API}/git/tags/{oid}"))["object"]
-    check(current["type"] == "commit" and current["sha"] == json.loads(
-        gh(API + "/git/ref/heads/main"))["object"]["sha"], "Installer tag no longer current")
+    check(current["type"] == "commit" and ref(tag) == oid, "Installer tag changed")
     parents = json.loads(gh(API + "/git/commits/" + current["sha"]))["parents"]
     check(len(parents) == 1, "Unexpected public commit ancestry")
-    validate_release(source, parents[0]["sha"], dist.source_files(tag, proofs[sources.SUMS]))
+    validate_release(source, source_base(source, parents[0]["sha"], base), dist.source_files(tag, proofs[sources.SUMS]))
     notes = (f"Verify your ZIP against {dist.SUMS} before extraction. Docker and Compose required. "
              f"Engine: {json.loads(manifest)['engine_image']}. "
              f"Corresponding sources: https://github.com/{REPO}/releases/tag/{source}")
@@ -186,21 +250,29 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage", type=Path)
     mode.add_argument("--promote", type=Path)
+    mode.add_argument("--fresh", action="store_true")
+    parser.add_argument("--previous", type=Path)
     parser.add_argument("--proof-dir", type=Path)
     parser.add_argument("--public-commit")
+    parser.add_argument("--source-base")
     args = parser.parse_args()
     sources.archive_name(args.tag)
     pin = ota.expected_pin()
     repo = json.loads(gh(API))
     check(repo["visibility"] == "public" and repo["has_issues"] and repo["full_name"] == REPO,
           "Require public source and support access")
+    if args.fresh:
+        check_fresh(args.tag)
+        return
+    check(args.source_base and re.fullmatch("[0-9a-f]{40}", args.source_base), "Missing verified public base")
     if args.stage:
+        check_previous(json.loads(args.previous.read_bytes()))
         folder = dist.policy.OUTPUT / "release"
         proofs = dist.validate_local(folder, args.tag, args.proof_dir, pin)
         image = json.loads((folder / ota.MANIFEST).read_bytes())["engine_image"]
-        stage(args.tag, args.stage, args.public_commit, proofs, image)
+        stage(args.tag, args.stage, args.public_commit, proofs, image, args.source_base)
     else:
-        promote(args.tag, args.promote, pin)
+        promote(args.tag, args.promote, pin, args.source_base)
 
 
 if __name__ == "__main__":

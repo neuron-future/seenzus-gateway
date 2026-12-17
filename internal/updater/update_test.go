@@ -295,6 +295,26 @@ type manifestTransport func(*http.Request) (*http.Response, error)
 
 func (f manifestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestLegacyManifestRequests(t *testing.T) {
+	const old = "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json"
+	for _, tc := range []struct{ url, channel, want string }{
+		{old, "stable", config.DefaultManifest},
+		{old, "beta", strings.Replace(config.DefaultManifest, "/stable/", "/beta/", 1)},
+		{old + ".custom", "beta", old + ".custom"},
+		{"https://updates.example.org/stable/channel", "beta", "https://updates.example.org/stable/channel"},
+	} {
+		var got []string
+		m := Manager{transport: &http.Transport{}}
+		m.transport.RegisterProtocol("https", manifestTransport(func(r *http.Request) (*http.Response, error) {
+			got = append(got, r.URL.String())
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data"))}, nil
+		}))
+		if _, err := m.fetch(t.Context(), config.UpdateSettings{ManifestURL: tc.url, Channel: tc.channel}); err != nil || len(got) != 2 || got[0] != tc.want || got[1] != tc.want+".sig" {
+			t.Fatal(got, err)
+		}
+	}
+}
+
 func TestPublicDistribution(t *testing.T) {
 	if config.DefaultUpdate().ManifestURL != "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json" {
 		t.Fatal("unexpected distribution origin")

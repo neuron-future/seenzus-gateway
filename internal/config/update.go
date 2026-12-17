@@ -8,6 +8,20 @@ import (
 )
 
 const DefaultManifest = "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json"
+
+// Resolve only the exact serialized legacy default. Leave the on-disk value
+// untouched so rolling back to the prior binary also restores its default.
+func (u UpdateSettings) ManifestEndpoint() string {
+	url := u.ManifestURL
+	if url == strings.Replace(DefaultManifest, "-releases/", "-ota/", 1) {
+		url = DefaultManifest
+	}
+	if url == DefaultManifest && u.Channel == "beta" {
+		return strings.Replace(url, "/stable/", "/beta/", 1)
+	}
+	return url
+}
+
 const BuiltinEngine = "seenzus-gateway-engine:2026.12.1"
 const EngineRepository = "ghcr.io/neuron-future/seenzus-gateway-engine"
 

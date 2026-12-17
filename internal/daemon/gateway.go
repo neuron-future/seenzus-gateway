@@ -289,9 +289,8 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 		}
 		ctx = s.pairingContext(ctx, p, source, base)
 	}
-	if source == "web" && group == "device" {
-		ctx = pool.ByPerson(ctx)
-	}
+	// Browser sessions authenticate the session, not an operator's presence
+	// or consent for this action. Only a verified connector can attest that.
 	result, e := s.coreCall(ctx, group, action, args)
 	if cmd.Writes && !pairingRead(cmd, args, result) {
 		s.audit.record(source, group, action, e)

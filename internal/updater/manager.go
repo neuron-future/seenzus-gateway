@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -96,6 +97,9 @@ func (m *Manager) init() {
 	}
 	m.cfg = settings.Update
 	m.image = settings.EngineImage
+	if engine.ReleaseEngine != "" {
+		m.image = engine.ReleaseEngine
+	}
 	if m.image == "" {
 		m.image = config.BuiltinEngine
 	}

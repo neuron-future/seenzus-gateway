@@ -35,6 +35,8 @@ def build(folder, version, engine_image=None, *, key=None, base=None, channel="s
         output = folder / executable
         flags = (f"-s -w -buildid=seenzus-gateway-v{version}-{target} "
                  f"-X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion={version}")
+        if engine_image:
+            flags += " -X github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + engine_image
         if key is not None:
             flags += " -X github.com/neuron-future/seenzus-gateway/internal/updater.publicKeyHex=" + ota_release.public_hex(key)
         env = dict(os.environ, CGO_ENABLED="0", GOOS=system, GOARCH=arch, GOFLAGS="")

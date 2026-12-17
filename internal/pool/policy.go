@@ -18,7 +18,7 @@ func manualOnly() error { return config.NewError(3, ManualCode, ManualMessage) }
 
 type personKey struct{}
 
-// ByPerson marks a request that a person made on the gateway's own web page.
+// ByPerson is an internal policy fixture. No local session proves a direct press.
 // Everything else counts as an agent, including the CLI and the HTTP API,
 // because an agent can run the same commands. Never derive this mark from
 // request arguments.

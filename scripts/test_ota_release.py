@@ -27,25 +27,27 @@ def embedded(key):
     return b"".join((policy.ROOT / n).read_bytes() for n in policy.LEGAL) + ota.public_hex(key).encode() + b"\0"
 
 
-def synthetic_release(folder, key, digit="1"):
+def synthetic_release(folder, key, digit="1", *, index=None):
     """Use the real archive/signing code with tiny, non-executable platform fixtures."""
     import release
     from unittest.mock import patch
 
     folder.mkdir(parents=True)
-    image = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + digit * 64
+    image = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + (index or digit * 64)
     version = policy.version()
     run = subprocess.run
 
     def fixture(cmd, **kwargs):
         if cmd[:2] != ["go", "build"]:
             return run(cmd, **kwargs)
+        flags = cmd[cmd.index("-ldflags") + 1].split()
+        assert "github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + image in flags
         platform, arch = kwargs["env"]["GOOS"], kwargs["env"]["GOARCH"]
         magic = {"linux": b"\x7fELF", "windows": b"MZ", "darwin": b"\xcf\xfa\xed\xfe"}[platform]
         machine = 62 if arch == "amd64" else 183
         data = magic.ljust(18, b"\0") + machine.to_bytes(2, "little")
         data += f"seenzus-gateway-v{version}-{platform}-{arch} GOOS={platform} GOARCH={arch}".encode()
-        Path(cmd[cmd.index("-o") + 1]).write_bytes(data + embedded(key))
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(data + embedded(key) + image.encode() + b"\0")
 
     with patch.object(subprocess, "run", fixture):
         release.build(folder, version, image, key=key, base=pages.BASE, inventory=inventory(image))
@@ -338,7 +340,9 @@ class DistributionChecks(unittest.TestCase):
         workflow = original(".github/workflows/release.yml")
         policy.check_release_order(workflow)
         for marker in ["--check-channel", "scripts/engine_sources.py verify", "scripts/engine_sources.py build",
-                       "scripts/ota_release.py", "--expected-public-key", "--stage", "--proof-dir", "--public-commit", "--source-sums"]:
+                       "scripts/ota_release.py", "--expected-public-key", "--stage", "--proof-dir", "--public-commit", "--source-sums",
+                       "scripts/release_batch.py restore", "--fresh", "--previous", "--source-base",
+                       "scripts/release_batch.py seal", "scripts/release_batch.py store", "scripts/release_batch.py compare"]:
             with self.assertRaises(ValueError):
                 policy.check_release_order(workflow.replace(marker, "") + "\n" + marker)
         with self.assertRaises(ValueError):

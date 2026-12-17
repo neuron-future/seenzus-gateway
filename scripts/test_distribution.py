@@ -15,42 +15,34 @@ import engine_source_release as public
 import engine_sources as sources
 
 
-class Distribution(unittest.TestCase):
-    def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
-        self.tag = "v" + policy.version()
-        for image in (None, "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a"*64):
-            paths = policy.inputs(image)
-            self.assertFalse(set(paths) & {"docs/INSTALL_TEST.md", "docs/DEVELOPMENT.md",
-                                           "deploy/templates.go", "deploy/Dockerfile.seenzus-gateway"})
-            self.assertFalse(any(name.endswith(".go") for name in paths))
-            self.assertTrue(set(policy.WRAPPERS + policy.LEGAL) <= set(paths))
-        self.release = self.root / "release"
-        key = ota.signer(io.BytesIO(os.urandom(32)))
-        self.pin = ota.public_hex(key).encode()
-        synthetic_release(self.release, key)
-        self.source = self.root / "source"
-        self.source.mkdir()
-        self.proof = self.root / "proof"
-        inventory = sources.packages.NAME
-        (self.source / inventory).write_bytes((self.release / inventory).read_bytes())
-        archive = self.source / sources.archive_name(self.tag)
-        archive.write_bytes(b"synthetic source parts")
-        paths = [self.source / inventory, *sources.split_archive(archive, 10)]
-        (self.source / sources.SUMS).write_bytes("".join(
-            f"{sources.digest(p)}  {p.name}\n" for p in paths).encode())
-        dist.sign(self.release, self.tag, self.source, self.proof, key)
-        self.proofs = dist.validate_local(self.release, self.tag, self.proof, self.pin)
-        self.image = json.loads((self.release / ota.MANIFEST).read_bytes())["engine_image"]
+class LatestReadback(unittest.TestCase):
+    def test_first_release_or_transport_error(self):
+        for response in (b"HTTP/2 404\r\nX-Request: test\r\n\r\n{}", b"HTTP/1.1 404 Not Found\n\n{}"):
+            with patch.object(public.subprocess, "run") as run:
+                run.return_value.returncode = 1
+                run.return_value.stdout = response
+                self.assertIsNone(public.latest())
+        with patch.object(public.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = b"HTTP/2 403\n\n{}"
+            with self.assertRaisesRegex(ValueError, "Unable to read latest"):
+                public.latest()
+            run.return_value.returncode = 0
+            run.return_value.stdout = b'HTTP/2 200\n\n{"draft":false,"prerelease":false,"tag_name":"v0.3.2"}'
+            self.assertEqual(public.latest(), "v0.3.2")
+
+
+class PublicFixture:
+    def install_public_api(self):
         self.main = "a" * 40
         self.tag_oid = "b" * 40
         self.tags, self.records, self.assets, self.writes = {}, {}, {}, []
         self.fail_after = None
         self.latest = None
+        self.stable = self.tag
         self.downloads = []
-        for name, fn in (("gh", self.api), ("listing", self.listing), ("build_opener", lambda *a: self)):
+        for name, fn in (("gh", self.api), ("listing", self.listing), ("latest", lambda: self.latest),
+                         ("stable_tag", lambda: self.stable), ("build_opener", lambda *a: self)):
             replacement = patch.object(public, name, fn)
             replacement.start()
             self.addCleanup(replacement.stop)
@@ -100,10 +92,14 @@ class Distribution(unittest.TestCase):
         else:
             self.assertEqual(args[1], "PATCH")
             record = list(self.records.values())[int(args[2].split("/")[-1])-1]
-            self.assertTrue(record["draft"])
-            record["draft"] = False
             if fields["make_latest"] == "true":
+                self.assertFalse(record["draft"])
+                self.assertTrue({(record["tag_name"], n) for n in self.assets[record["id"]]} <= set(self.downloads))
                 self.latest = record["tag_name"]
+            else:
+                self.assertTrue(record["draft"])
+                self.assertEqual(fields["make_latest"], "false")
+                record["draft"] = False
             return json.dumps(record)
 
     def open(self, url, timeout):
@@ -116,7 +112,7 @@ class Distribution(unittest.TestCase):
         return stream
 
     def stage(self):
-        public.stage(self.tag, self.source, self.main, self.proofs, self.image)
+        public.stage(self.tag, self.source, self.main, self.proofs, self.image, "a"*40)
 
     def atomic(self):
         self.tags[self.tag] = self.tag_oid
@@ -127,7 +123,39 @@ class Distribution(unittest.TestCase):
         dist.export(self.release, self.tag, self.proof / "installers")
 
     def promote(self):
-        public.promote(self.tag, self.proof, self.pin)
+        public.promote(self.tag, self.proof, self.pin, "a"*40)
+
+
+class Distribution(PublicFixture, unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.tag = "v" + policy.version()
+        for image in (None, "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a"*64):
+            paths = policy.inputs(image)
+            self.assertFalse(set(paths) & {"docs/INSTALL_TEST.md", "docs/DEVELOPMENT.md",
+                                           "deploy/templates.go", "deploy/Dockerfile.seenzus-gateway"})
+            self.assertFalse(any(name.endswith(".go") for name in paths))
+            self.assertTrue(set(policy.WRAPPERS + policy.LEGAL) <= set(paths))
+        self.release = self.root / "release"
+        key = ota.signer(io.BytesIO(os.urandom(32)))
+        self.pin = ota.public_hex(key).encode()
+        synthetic_release(self.release, key)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.proof = self.root / "proof"
+        inventory = sources.packages.NAME
+        (self.source / inventory).write_bytes((self.release / inventory).read_bytes())
+        archive = self.source / sources.archive_name(self.tag)
+        archive.write_bytes(b"synthetic source parts")
+        paths = [self.source / inventory, *sources.split_archive(archive, 10)]
+        (self.source / sources.SUMS).write_bytes("".join(
+            f"{sources.digest(p)}  {p.name}\n" for p in paths).encode())
+        dist.sign(self.release, self.tag, self.source, self.proof, key)
+        self.proofs = dist.validate_local(self.release, self.tag, self.proof, self.pin)
+        self.image = json.loads((self.release / ota.MANIFEST).read_bytes())["engine_image"]
+        self.install_public_api()
 
     def test_initial_release_and_restart_before_registry(self):
         self.stage()
@@ -187,6 +215,33 @@ class Distribution(unittest.TestCase):
                 dist.verify(self.tag, (self.release / ota.MANIFEST).read_bytes(),
                             (self.release / sources.packages.NAME).read_bytes(), bad, self.pin)
         self.assertEqual(writes, self.writes)
+
+    def test_anonymous_failure_before_latest_and_next_stable(self):
+        public.check_previous(None)
+        public.check_fresh(self.tag)
+        self.stage()
+        with self.assertRaisesRegex(ValueError, "without the sealed"):
+            public.check_fresh(self.tag)
+        self.atomic()
+        original = self.open
+        def fail(url, timeout):
+            if "/download/" + self.tag + "/" in url:
+                raise OSError("CDN down")
+            return original(url, timeout)
+        with patch.object(self, "open", side_effect=fail), self.assertRaisesRegex(ValueError, "Anonymous"):
+            self.promote()
+        self.assertIsNone(self.latest)
+        previous = dict(tag=self.tag, oid=self.tag_oid,
+                        assets={name: policy.sha(data) for name, data in self.assets[2].items()})
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            public.check_previous(previous)
+        self.promote()
+        public.check_previous(previous)
+        self.stable = self.latest = "v0.3.3"
+        writes = self.writes.copy()
+        self.promote()
+        self.assertEqual(self.latest, "v0.3.3")
+        self.assertEqual(self.writes, writes)
 
     def test_existing_source_tag_must_match(self):
         self.tags["engine-sources-" + self.tag] = "f" * 40

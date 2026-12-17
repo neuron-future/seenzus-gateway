@@ -168,7 +168,7 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	web := func(args map[string]any) string {
 		return entryResponse(s, reader("command", map[string]any{"group": "device", "action": "call", "args": args})).Body.String()
 	}
-	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio} {
+	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
 		for _, args := range []map[string]any{
 			{"id": "door", "service": "lock.unlock"},
 			{"id": "lock.door", "service": "unlock"},
@@ -215,10 +215,20 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	if got := fake.sent(); got != "" {
 		t.Fatal("refused actions reached the engine: ", got)
 	}
-	if body := web(map[string]any{"id": "door", "service": "lock.unlock"}); !strings.Contains(body, `"confirmed":true`) {
-		t.Error("web page could not unlock", body)
+	s.publicURL = ""
+	login := entryResponse(s, entryReq(localOrigin, "/api/web/local-bootstrap", map[string]any{}, true))
+	proof := entryData(t, login)["proof"]
+	for _, dry := range []bool{true, false} {
+		req := entryReq(localOrigin, "/api/web/command", map[string]any{"group": "device", "action": "call",
+			"args": map[string]any{"id": "door", "service": "lock.unlock", "dry_run": dry}}, true)
+		req.AddCookie(login.Result().Cookies()[0])
+		req.Header.Set("X-seenzus-gateway-Session-Proof", proof)
+		if res := entryResponse(s, req); !strings.Contains(res.Body.String(), pool.ManualCode) || fake.sent() != "" {
+			t.Fatal("automatic session obtained personal exception", res.Code)
+		}
 	}
-	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio} {
+	s.publicURL = endpoint.URL
+	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
 		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
 			service, id, _ := strings.Cut(action, " ")
 			if body := call(map[string]any{"id": id, "service": service}); !strings.Contains(body, "confirmed") || strings.Contains(body, pool.ManualCode) {
@@ -226,7 +236,7 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 			}
 		}
 	}
-	if got := fake.sent(); strings.Count(got, "lock/unlock") != 1 || strings.Count(got, "lock/lock") != 3 {
+	if got := fake.sent(); strings.Count(got, "lock/unlock") != 0 || strings.Count(got, "lock/lock") != 4 {
 		t.Error("unexpected commands: ", got)
 	}
 }
@@ -265,7 +275,7 @@ func TestSinglePressWebNoSelectorFallback(t *testing.T) {
 			t.Fatalf("ambiguous command %s: %d calls=%s", raw, w.Code, fake.sent())
 		}
 	}
-	if w := call(map[string]any{"id": "gas", "entity_id": "switch.gas", "service": "switch.turn_on"}); w.Code != 200 || fake.sent() != "switch/turn_on" {
+	if w := call(map[string]any{"id": "gas", "entity_id": "switch.gas", "service": "switch.turn_on"}); !strings.Contains(w.Body.String(), pool.ManualCode) || fake.sent() != "" {
 		t.Fatalf("single direct press: %d %s", w.Code, w.Body)
 	}
 }

@@ -12,6 +12,9 @@ import (
 // Resolve a signed, explicitly selected engine tag to the immutable repository
 // digest returned by the local Docker daemon. Never persist a floating tag.
 func (c *Client) UpgradeImage(ctx context.Context, image string) error {
+	if ReleaseEngine != "" && image != ReleaseEngine {
+		return errors.New("switch to the matching signed gateway before changing engine")
+	}
 	if !config.ValidEngineImage(image) || config.ExternalEngine(c.Root) || !strings.HasPrefix(image, config.EngineRepository) {
 		return errors.New("invalid engine update")
 	}
@@ -20,6 +23,11 @@ func (c *Client) UpgradeImage(ctx context.Context, image string) error {
 	running, e := c.Running(ctx)
 	if e != nil || !running {
 		return errors.New("managed engine must be running")
+	}
+	if ReleaseEngine != "" {
+		// A hosted engine cannot change independently. Recheck it without
+		// pulling or replacing any image, tag or operator configuration.
+		return VerifyReleaseEngine(ctx, c.Root, image, config.MachineGateway(c.Root))
 	}
 	bin, e := DockerPath()
 	if e != nil {

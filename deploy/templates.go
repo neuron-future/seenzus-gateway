@@ -18,6 +18,30 @@ var templates embed.FS
 func VerifyMachine(dir string) error {
 	return verifyFiles(dir, "compose.machine.yml", "engine_guard.py")
 }
+
+// Check existing managed templates before installation. Missing templates
+// are supplied by Materialize, never substituted for an edited file.
+func CheckReleaseTemplates(dir string) error {
+	if info, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("unsafe deployment directory")
+	}
+	names, err := fs.Glob(templates, "*.yml")
+	if err != nil {
+		return err
+	}
+	for _, name := range append(names, "engine_guard.py") {
+		if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err := verifyFiles(dir, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func VerifyUpdate(dir string) error { return verifyFiles(dir, "compose.update.yml") }
 func verifyFiles(dir string, names ...string) error {
 	for _, name := range names {

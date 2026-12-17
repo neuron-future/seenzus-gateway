@@ -67,12 +67,12 @@ def inputs(engine_image=None):
                       "engine/prepare_image.py", "engine/trim_arm64.py", f"engine/constraints-{ENGINE}.txt"])
     else:
         require(isinstance(engine_image, str) and
-                re.fullmatch(r"ghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}", engine_image),
+                re.fullmatch(r"ghcr\.io/neuron-future/seenzus-gateway-engine@sha256:[a-f0-9]{64}", engine_image),
                 "Expected the immutable GHCR engine image reference")
     # Only runtime deployment data. No source files for building the private control plane.
     files.extend(["deploy/engine_guard.py", "deploy/mosquitto/mosquitto.conf"])
     files.extend(f"deploy/compose.{name}.yml" for name in (
-        "base", "full", "machine", "matter", "mosquitto", "owner-engine", "owner-mosquitto", "update", "zigbee2mqtt"))
+        "base", "full", "machine", "matter", "mosquitto", "owner-engine", "owner-mosquitto", "pinned", "pinned-init", "update", "zigbee2mqtt"))
     committed = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"))
     require(set(files) <= committed, "Untracked installer inputs")
     for name in files:
@@ -162,15 +162,19 @@ def check_release_order(workflow):
     first = publish.index("skopeo copy")
     before = publish[:first]
     pos = -1
-    for step in ("scripts/ota_release.py", "--check-channel", "type=oci,", "scripts/engine_oci.py",
+    for step in ("scripts/ota_release.py", "scripts/release_batch.py restore", "--fresh", "--check-channel",
+                 "private --recover", "--proof-dir", "type=oci,", "scripts/engine_oci.py",
                  "scripts/engine_sources.py download", "scripts/engine_sources.py build",
                  "scripts/engine_sources.py verify", "--ota-sign-stdin", "--build-arg OTA_PUBLIC_KEY_HEX=",
-                 "--check-channel", "--source-sums", "--proof-dir", "PUBLIC_COMMIT=",
-                 "scripts/engine_source_release.py", "--stage", "--public-commit"):
+                 "--check-channel", "--source-sums", "--proof-dir", "--previous", "PUBLIC_COMMIT=", "scripts/release_batch.py seal",
+                 "scripts/release_batch.py store", "scripts/engine_source_release.py", "--stage", "--public-commit",
+                 "--source-base", "--previous"):
         pos = before.find(step, pos + 1)
         require(pos >= 0, "Missing or misordered pre-publication check: " + step)
     require("skopeo copy --all --preserve-digests" in publish and "engine-debian-packages.tsv" in publish and
-            publish.count("--export") == 2 and publish.index("--promote") > publish.index("push --atomic"), "Missing source publication checks")
+            publish.count("--export") == 2 and publish.count('private --recover "$repo" --proof-dir') == 2 and
+            publish.index("push --atomic") < publish.index("scripts/release_batch.py compare") < publish.index("--promote"),
+            "Missing source publication or original batch checks")
 
 
 def check_legal():
@@ -323,7 +327,7 @@ def check_contract(names):
         guide = read(name)
         for command in COMMANDS:
             require(re.search(r"\bseenzus-gateway " + command + r"\b", guide), f"Missing seenzus-gateway {command} in {name}")
-        require("deploy/compose.full.yml" in guide, f"Missing NAS instructions: {name}")
+        require("deploy/compose.full.yml" in guide, f"Missing deferred NAS template notice: {name}")
         for tag in re.findall(r"\bseenzus-gateway-engine:([0-9.]+)", guide):
             require(tag == ENGINE, f"Engine version mismatch: {name}")
     require(set(TARGETS) == {"windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64"},
@@ -356,6 +360,8 @@ def check_artifacts(release, v):
         check_embedded(data)
         if pin is not None:
             ota_release.check_pin(data, pin)
+        if image:
+            require(image.encode() + b"\0" in data, "Missing embedded engine reference")
         require(record == {"binary": exe, "archive": archive, "sha256": sha(data), "bytes": len(data)},
                 f"Binary manifest mismatch: {target}")
         magic = {"windows": b"MZ", "linux": b"\x7fELF", "darwin": b"\xcf\xfa\xed\xfe"}[target.split("-")[0]]

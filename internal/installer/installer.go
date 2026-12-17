@@ -146,6 +146,15 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.Mode == "service" {
 		report["autostart"] = "SeenzusGateway"
 	}
+	if !p.Uninstall && engine.ReleaseEngine != "" {
+		if ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE"); p.Mode == "service" && ref != "" && ref != engine.ReleaseEngine {
+			return nil, errors.New("service engine conflicts with release")
+		}
+		if err := engine.VerifyReleaseEngine(ctx, p.data, os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE"), p.Mode == "service" || p.Scope == "system"); err != nil {
+			return nil, err
+		}
+		report["engine_image"] = engine.ReleaseEngine
+	}
 	if p.DryRun {
 		return report, nil
 	}

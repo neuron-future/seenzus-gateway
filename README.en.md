@@ -7,7 +7,7 @@
 Every brand of device comes with its own app. seenzus Gateway connects them to a machine you own and hands them to your AI. You say what you want, and it checks and controls the devices. Support varies by model, region and service provider.
 
 - **You connect, you authorize.** You choose which accounts to connect and can remove them at any time.
-- **Runs on your machine.** Use a computer, NAS or mini PC. Device history stays on that machine for 7 days by default.
+- **Runs on your machine.** Use a computer or mini PC. Device history stays on that machine for 7 days by default.
 - **Use your own AI assistant.** Compatible MCP clients can connect.
 - **Free to use.** Basic local use needs no seenzus account. Device makers or AI services may ask you to sign in.
 
@@ -20,7 +20,7 @@ The gateway cannot set timers, link devices or give control while you are away. 
 
 | You need | Details |
 |---|---|
-| System | Windows (x64), macOS (Apple silicon) or Linux (x64 or ARM64). A NAS must run Linux and support Docker Compose. |
+| System | Windows (x64), macOS (Apple silicon) or Linux (x64 or ARM64). NAS deployment is deferred. |
 | Docker | Docker Desktop works on a computer. On Linux, Docker Engine with the Compose plugin works. |
 | Network | The first installation downloads components. |
 | AI agent | It must be able to run commands on this machine and support MCP. |
@@ -53,7 +53,7 @@ The gateway does not include an AI model. Your own AI agent handles the conversa
 ## FAQ
 
 **What does the installation change?**
-It installs a gateway program that starts when you log in, creates a data directory, downloads or builds a Docker image, and keeps one engine container running. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
+It installs a gateway program that starts when you log in, creates a data directory, uses the verified, preloaded Docker image, and keeps one engine container running. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
 
 **Which brands are supported?**
 Ask your AI to search for your device. If it shows up, you can try connecting it. Results vary by model and region, and we cannot promise that every device works.
@@ -83,13 +83,13 @@ The gateway is free to use. Your AI agent may have its own costs.
 Yes. Basic local use needs no seenzus account, and viewing and basic control keep working. Device makers or AI services may ask you to sign in.
 
 **What if the computer is off?**
-The gateway stops. To keep it running, install it on something that stays on, such as a NAS or mini PC.
+The gateway stops. To keep it running, install it on something that stays on, such as a mini PC.
 
 ## Documentation
 
 | To do this | Read |
 |---|---|
-| Install, run as a service, use a NAS, update, uninstall | [Installation and updates](docs/INSTALL.md) (mostly Chinese) |
+| Install, replace an unsigned installation of the same version, update, uninstall | [Installation and updates](docs/INSTALL.md) (mostly Chinese) |
 | Connect accounts, reauthorize, run companion services | [Integrations and companion services](docs/INTEGRATIONS.md) (Chinese) |
 | Instructions for AI agents | [SKILL.md](SKILL.md) |
 | Commands, HTTP API and MCP tools | [Control API](docs/CONTROL_API.md) |

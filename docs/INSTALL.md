@@ -1,6 +1,6 @@
 # 安装与更新
 
-这里是完整的安装、系统服务、NAS 和更新说明。[返回首页](../README.md) · [Home page (English)](../README.en.md)
+本次提供原生安装与更新，NAS 延期。[返回首页](../README.md) · [Home page (English)](../README.en.md)
 
 ## 安装前准备
 
@@ -29,7 +29,7 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 以后由你开启的功能会再增加内容：启用伴随服务会拉取对应镜像、运行新的容器，并可能开放局域网端口；连接 seenzus 后，满足条件的机器会在局域网地址上监听 TCP 45827，供 App 直连。网关还会定期联网检查更新，可以关闭。
 
-安装脚本加 `-DryRun` 或 `--dry-run` 可以先预览。系统服务和 NAS 用的是另外的路径，见下文。
+安装脚本加 `-DryRun` 或 `--dry-run` 可以先预览。系统服务见下文。
 
 ## 让 AI 控制设备之前
 
@@ -42,7 +42,7 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 ## 从发布包安装
 
-先对照可信渠道的 `SHA256SUMS.txt` 核对 0.3.2 ZIP，再解压。安装脚本要求 Docker 和 Compose，优先复用本机 `seenzus-gateway-engine:2026.12.1`。缺镜像时，正式发布包按 `engine-image.txt` 中的多架构摘要拉取，未发布的本地 ZIP 则从包内 engine 目录构建。已有同名本地镜像时，脚本不会重新拉取。安装前请核对镜像来源及其 RepoDigests 与包内引用是否一致，无法确认时停止安装。首次构建和引擎首次初始化可能需要联网安装依赖。Windows 请在普通用户 PowerShell 执行，先预览，再安装。下面以 Codex 为例。
+先核验同版 ZIP 和清单并完整解压。正式包的 `engine-image.txt` 必须是 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写摘要。Windows x64、Linux x64 选择 `linux/amd64`，Apple 芯片、Linux ARM64 选择 `linux/arm64`。使用安装账户和目标 Docker，预览发现缺镜像时，经确认后执行 `docker pull --platform linux/amd64 <完整引用>`（ARM64 改用 `linux/arm64`），再重新预览。不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.1` 指向不同内容或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
 
 ```powershell
 .\scripts\install.ps1 -DryRun -Client codex
@@ -69,7 +69,7 @@ sh scripts/install.sh --scope user --client codex
 
 ## 系统服务
 
-Windows 的 `-Mode service` 需要管理员终端和位于 Program Files 的受保护发布包。请预先为虚拟账户 `NT SERVICE\SeenzusGateway` 授予系统 Docker 管道访问权限。服务只用 `%ProgramFiles%\Docker` 下受保护的 Docker CLI 和独立 Compose，包括 Docker Desktop 的标准 resources 子目录。服务账户自检镜像。请预先载入引擎镜像或提供可信的 `-EngineImage` 摘要。个人安装仍用普通用户终端。
+Windows 的 `-Mode service` 需要管理员终端和位于 Program Files 的受保护发布包。请预先为虚拟账户 `NT SERVICE\SeenzusGateway` 授予系统 Docker 管道访问权限。服务只用 `%ProgramFiles%\Docker` 下受保护的 Docker CLI 和独立 Compose，包括 Docker Desktop 的标准 resources 子目录。服务账户自检镜像。须预先载入包内固定镜像，显式参数不得覆盖包内引用。个人安装仍用普通用户终端。
 
 Windows 服务在安装和启动前检查整个数据目录。只有管理员组、SYSTEM 和 seenzus-gateway 服务账户可以拥有文件或获得访问授权。既有子文件的显式授权也会被检查。若被拒绝，请先停机，在新的受保护目录离线迁移并核查凭据。
 
@@ -77,21 +77,26 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 两种系统服务都先在无网络容器内创建引擎管理员，核验落盘后才启动常驻引擎。系统服务关闭回环免登录。在管理员终端将 `SEENZUS_GATEWAY_HOME` 指向 `%ProgramFiles%\seenzus-gateway\data` 或 `/var/lib/seenzus-gateway`，用对应安装目录的 `seenzus-gateway ui` 生成短时链接，仅在本人浏览器中打开。
 
+## 同版本保留数据换包
+
+即使都显示 0.3.2，未内置批准公钥的测试程序也要手动换正式包。旧程序仍在登记时，新程序不能覆盖旧收据。整个过程使用原系统账户和安装模式。
+
+1. 核对 `seenzus-gateway status --json`、`seenzus-gateway update status --json`、原模式及收据，保留已验证的旧 ZIP、程序 SHA-256 和镜像。记录客户端、只读和 hosts 选项。确认备份可恢复，安排停机，暂停客户端及写入。先做新包预检及旧包卸载预演。预检失败时保持旧版运行。
+2. 从旧解压目录执行卸载，必须保留数据，禁止 `--purge-data` 或 `-PurgeData`。确认原任务退出、引擎已停后，对完整数据目录和客户端配置做受保护的离线备份，包含私有凭据和引擎目录，切勿上传。确认备份完整才安装新版。
+3. 下表分别在旧、新包目录运行。先执行两项预演。确认后卸载时把 `-DryRun` 换成 `-Yes` 或把 `--dry-run` 换成 `--yes`，安装时去掉预演选项。每步必须成功。原先跳过 hosts 的 Windows 安装在两步均加 `-NoHosts`。新旧程序路径相同时可保留客户端注册，若需迁移，单独确认，沿用原客户端和只读选项。
+
+| 个人模式与备份目录 | 旧包卸载预演 | 新包安装预检 |
+|---|---|---|
+| Windows 计划任务 `%APPDATA%\seenzus-gateway` | `.\scripts\uninstall.ps1 -Mode task -DryRun` | `.\scripts\install.ps1 -Mode task -DryRun` |
+| macOS launchd `$HOME/Library/Application Support/seenzus-gateway` | `sh scripts/uninstall.sh --scope user --dry-run` | `sh scripts/install.sh --scope user --dry-run` |
+| Linux systemd 用户服务 `$HOME/.config/seenzus-gateway` | `sh scripts/uninstall.sh --scope user --dry-run` | `sh scripts/install.sh --scope user --dry-run` |
+
+4. 核对已安装程序 SHA-256 等于新包内同名清单，重新打开终端，运行 `seenzus-gateway status --json`、`seenzus-gateway doctor --json`、`seenzus-gateway update status --json`。确认版本、原数据和绑定、启动方式、引擎与原权限正常，正式版须显示 `signing_key_configured=true`。有旧默认地址时，运行时按原通道转向新发行仓，磁盘原值保留以便回退。自定义地址不变。
+5. 若换装失败，停止重试并核对登记状态。有新版收据时先用对应新版包预演并保数据卸载。确认无运行进程、收据一致后再用旧包按原模式预演、恢复并复核。只有确认数据被修改且需要恢复时才在停机后另行授权恢复离线备份。状态不明、备份不全或镜像冲突时请停下，不要手改收据。手动换包不能依赖 OTA 自动回滚。
+
 ## Docker / NAS
 
-请保留发布包中整个 deploy 目录，包括 `engine_guard.py`。首次认领在无网络的 `seenzus-gateway-init` 中完成。常驻引擎接入 Compose 网络，不向宿主发布 8123。控制面通过私有 Unix 套接字访问引擎。初次安装和升级时请一起启动整套服务。
-
-原生 Linux NAS 可直接用 `deploy/compose.full.yml`。准备上述引擎和控制面镜像（或通过 SEENZUS_GATEWAY_IMAGE、SEENZUS_GATEWAY_ENGINE_IMAGE 指向可信镜像）。源码构建需先运行 `npm --prefix web ci` 与 `npm --prefix web run build`。请用全新的、仅管理员可访问的持久目录，避免与本机版共用端口和数据。
-
-```sh
-docker build -f deploy/Dockerfile.seenzus-gateway -t seenzus-gateway:0.3.2 .
-export SEENZUS_GATEWAY_DATA_DIR=/volume1/seenzus-gateway
-docker compose -f deploy/compose.full.yml up -d
-docker compose -f deploy/compose.full.yml exec seenzus-gateway seenzus-gateway status --json
-docker compose -f deploy/compose.full.yml down
-```
-
-控制面用宿主网络，只监听回环 9792，关闭免登录。远程操作可用 `ssh -L 9792:127.0.0.1:9792 user@nas`，栈运行期间在 NAS 的项目目录执行 `docker compose -f deploy/compose.full.yml exec seenzus-gateway seenzus-gateway ui`，在本人浏览器中打开短时链接。不要分享链接或公网转发。容器没有 Docker socket，伴随服务使用下文 profiles，停机后备份整个数据目录。需要回调的登录在原授权页粘贴网址。
+NAS 本次延期。`deploy/compose.full.yml` 仅保留供后续验证，请勿据此部署。
 
 ## Gateway updates / 网关更新
 
@@ -106,10 +111,10 @@ seenzus-gateway update apply --dry-run
 原生托管安装显示 `ready` 后，在适合短暂中断的时间运行 `seenzus-gateway update apply --version X.Y.Z --yes`，将 `X.Y.Z` 替换成已核对的版本。重启后再查一次状态。若新版本在健康确认前退出或超时，网关会自动恢复原程序和安装收据，显示 `rolled_back`。如需撤回最近一次已确认的更新，请先用 `seenzus-gateway update rollback --dry-run` 检查可用备份，再确认执行 `seenzus-gateway update rollback --yes`。回滚范围限于网关程序与收据。引擎镜像需另行确认，设备配置与集成数据保留。
 
 - `seenzus-gateway update dismiss X.Y.Z` 只隐藏该版本的通知。
-- `seenzus-gateway update config --channel stable --auto-download true --auto-apply false --check-interval-minutes 360` 恢复默认通道与检查策略。只有愿意接受无人值守重启时，才同时开启自动下载和自动安装。
+- `seenzus-gateway update config --channel stable --auto-download true --auto-apply false --check-interval-minutes 360` 恢复默认通道与检查策略，不会改写自定义源。只有愿意接受无人值守重启时，才同时开启自动下载和自动安装。
 - Windows 系统服务（service）只检查签名清单，仪表盘与 `seenzus-gateway update status` 显示 `notify_only` 和升级命令。服务不预下载程序，也不执行原生升级或回滚。请先核验新版 Windows ZIP，将完整发行包解压至 Program Files 下独立的受保护目录。备份数据并安排停机时间。在该目录打开管理员 PowerShell，运行以下命令。它先预演校验，再保留数据卸载旧服务，仅在卸载成功后安装新版。命令为  `& { $ErrorActionPreference='Stop'; .\scripts\install.ps1 -Mode service -DryRun; .\seenzus-gateway.exe uninstall --mode service --yes; if ($LASTEXITCODE -eq 0) { .\scripts\install.ps1 -Mode service } }`。完成后在仪表盘确认版本。
 - Windows 个人计划任务若在换名时中断，下次启动会从同目录的 `seenzus-gateway.exe.prev` 校验并恢复。也可使用相同版本的可信安装包运行本地安装或卸载，先恢复中断的事务。
-- Docker、NAS 和不能安全写入安装目录的网关使用 `notify_only`。使用 Compose 时，先核对镜像版本，并将 `SEENZUS_GATEWAY_IMAGE` 指向已发布的目标镜像。在原项目目录保留相同的数据目录和服务选项，依次运行 `docker compose -f deploy/compose.full.yml pull` 与 `docker compose -f deploy/compose.full.yml up -d`。原生只读安装请由管理员使用可信的新版安装包。
+- 只读安装仅提示更新。NAS 版延期。新旧版本引擎摘要不同时，请先按上文使用新 ZIP 预检。
 
 首次部署须使用已核对更新公钥的正式构建。源码默认不内置 Ed25519 信任公钥。未配置时守护进程正常启动，更新检查、下载和安装均关闭，状态显示 `signing_key_configured=false`。正式发版由 CI 派生新仓公钥，通过 `-ldflags` 和镜像参数 `OTA_PUBLIC_KEY_HEX` 注入。正式版默认从 [seenzus-gateway-releases](https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json) 检查稳定版，发行说明见[公开版本页](https://github.com/neuron-future/seenzus-gateway-releases/releases)。未配置公钥的测试版需手动更新到可信首版。签名与发布步骤见[架构说明](ARCHITECTURE.md#8-签名更新)。
 
@@ -123,13 +128,6 @@ The supplied engine template selects the API, onboarding and recorder integratio
 | Zigbee2MQTT | On Linux set `SEENZUS_GATEWAY_ZIGBEE_DEVICE` to the stable `/dev/serial/by-id/…` path. Open its local setup at port 8080, select the adapter and enter broker credentials. The full-file Zigbee profile also starts Mosquitto. |
 | Matter Server | The template targets native Linux with working IPv6 and multicast. Host networking serves discovery, while the WebSocket API binds to the Docker host-gateway address (`SEENZUS_GATEWAY_MATTER_BIND`, default `172.17.0.1`). Set this to the actual host-gateway IP and connect the engine to `ws://host.docker.internal:5580/ws`. Fabric data persists under `matter/`. Local Bluetooth commissioning requires a host-specific BlueZ setup. |
 
-使用 CLI 时，`seenzus-gateway service enable mosquitto` 自动配置本地账号并连接引擎。直接部署 Compose 的管理员可用下面的命令创建或更新独立数据卷中的 `devices` 用户，密码由终端提示输入。串口和组播是否可用，请在原生 Linux 实机上确认。
-
-```sh
-docker compose -f deploy/compose.full.yml run --rm --no-deps mosquitto sh -ec 'umask 077; touch /mosquitto/data/passwords; mosquitto_passwd /mosquitto/data/passwords devices; chown mosquitto:mosquitto /mosquitto/data/passwords'
-docker compose -f deploy/compose.base.yml -f deploy/compose.mosquitto.yml up -d
-# Single-file alternative, same project and data paths
-docker compose -f deploy/compose.full.yml --profile zigbee2mqtt up -d
-```
+使用 CLI 时，`seenzus-gateway service enable mosquitto` 自动配置本地账号并连接引擎。串口和组播是否可用，请在原生 Linux 实机上确认。正式包须通过网关管理伴随服务，避免绕过已核验的镜像选择。
 
 For adapter setup and host networking requirements, see [Zigbee2MQTT Docker installation](https://www.zigbee2mqtt.io/guide/installation/02_docker.html) and [Matter Server Docker installation](https://github.com/matter-js/python-matter-server/blob/main/docs/docker.md).

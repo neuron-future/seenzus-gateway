@@ -72,3 +72,26 @@ python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
 ```
 
 Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The release workflow separately verifies a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).
+
+## Stable recovery prerequisites
+
+Before public writes, the private source repository must retain an unpublished
+`private-batch-vX.Y.Z` draft. Keep repository write access limited to trusted
+release operators. The workflow uses the existing job token, writes unique
+parts once and signs the inventory with the approved key. This is not WORM
+storage. Confirm access controls, independent restricted backups, retention
+and available capacity before release. Keep original sets for the supported
+recovery lifetime and meet the longer source retention obligations in NOTICE.
+The workflow does not expire or delete sets. Never promote these drafts or
+copy their contents into Pages or public release assets.
+
+The local policy allows 32 GiB per batch, at most 999 parts of 1900 MiB
+and a signed header of at most 2 MiB. Check the actual repository limits,
+runner free space (original set plus a part, build and verification scratch),
+transfer time and job timeout independently. A new runner needs access to the
+same private repository and approved public key. It validates the original
+commit, version, public base and every hash before reusing OCI, source,
+legal, proof and installer bytes. No signing credentials are in the set.
+If a draft is incomplete, missing after publication, or inconsistent, stop.
+Recover the exact original from restricted backup under separate approval.
+Never rebuild to fill holes or delete an existing draft or tag.

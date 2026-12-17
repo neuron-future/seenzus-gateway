@@ -229,6 +229,37 @@ func TestMQTTStateWindowClockWake(t *testing.T) {
 	}
 }
 
+func TestMQTTLateWakeBound(t *testing.T) {
+	for _, release := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			m := &syncClient{}
+			pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1), attempt: newAttempt(Binding{Broker: "wss://localhost/mqtt"})}
+			pub.queue.large = true
+			time.Sleep(time.Second - 2*time.Nanosecond)
+			j := boundaryStateJob(t, t.Context(), pub, "diff", 65546)
+			// Model descheduling until just after the last usable boundary.
+			// No synthetic earlier send stamp can take the occupied large slot.
+			time.Sleep(19*time.Second + 123*time.Nanosecond)
+			done := make(chan sendDecision, 1)
+			go func() { done <- pub.send(t.Context(), j) }()
+			synctest.Wait()
+			if len(m.take()) != 0 || !j.handoff.IsZero() || j.admitBy().Sub(j.queued) != 20*time.Second {
+				t.Fatal("large slot bypassed or budget grew")
+			}
+			if release {
+				pub.queue.complete(pub.job(t.Context(), "catalog", "old", true, make([]byte, 70000)))
+				if <-done != admitted || !j.wait(t.Context()) || j.stamp != time.Now().UTC() || j.size <= 65536 || j.wireTimeout != 20*time.Second {
+					t.Fatal("late ACK lost actual wire budget")
+				}
+				return
+			}
+			if <-done != stopped || time.Since(j.queued) != 20*time.Second || !j.handoff.IsZero() || !pub.queue.large || pub.attempt.row.Trigger != "publish:diff:queue_timeout" {
+				t.Fatal("late wake escaped deadline")
+			}
+		})
+	}
+}
+
 func TestMQTTStateWidthWaitDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

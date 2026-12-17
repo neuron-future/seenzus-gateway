@@ -102,7 +102,17 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		}
 	}
 	image := config.BuiltinEngine
-	if settings, err := config.Load(c.Root); err == nil && settings.EngineImage != "" {
+	settings, loadErr := config.Load(c.Root)
+	if ReleaseEngine != "" {
+		if loadErr != nil || settings.EngineImage != "" && settings.EngineImage != ReleaseEngine {
+			return "", errors.New("configured engine differs from signed build")
+		}
+		if err := deploy.CheckReleaseTemplates(c.Deploy); err != nil {
+			return "", err
+		}
+		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))
+		image = ReleaseEngine
+	} else if loadErr == nil && settings.EngineImage != "" {
 		if e := deploy.VerifyUpdate(c.Deploy); e != nil {
 			return "", e
 		}
@@ -126,6 +136,12 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 	}
 	if owner != "" {
 		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
+	}
+	if ReleaseEngine != "" {
+		cmd.Env = append(cmd.Env, platformEnv())
+		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root)); err != nil {
+			return "", err
+		}
 	}
 	cmd.Stdin = input
 	var stdout bytes.Buffer

@@ -176,7 +176,13 @@ type serviceHandler struct{ data string }
 
 var serviceImage = regexp.MustCompile(`^ghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}$`)
 
-func prepareServiceEngine(ctx context.Context, args []string) error {
+func prepareServiceEngine(ctx context.Context, root string, args []string) error {
+	if engine.ReleaseEngine != "" {
+		if len(args) > 2 || len(args) == 2 && args[1] != engine.ReleaseEngine {
+			return errors.New("service engine conflict")
+		}
+		return engine.VerifyReleaseEngine(ctx, root, engine.ReleaseEngine, true)
+	}
 	const image = "seenzus-gateway-engine:2026.12.1"
 	docker, err := engine.DockerPath()
 	if err != nil {
@@ -239,7 +245,7 @@ func (h serviceHandler) Execute(args []string, requests <-chan svc.ChangeRequest
 	}
 	probe, stop := context.WithTimeout(ctx, 5*time.Minute)
 	defer stop()
-	if prepareServiceEngine(probe, args) != nil {
+	if prepareServiceEngine(probe, h.data, args) != nil {
 		return true, 1
 	}
 	stop()

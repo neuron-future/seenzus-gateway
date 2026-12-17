@@ -120,12 +120,23 @@ jobs:
           unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
           [[ "$pin" == "$SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX" ]]
           echo "OTA_PUBLIC_KEY_HEX=$pin" >> "$GITHUB_ENV"
+      - name: Restore the sealed private batch before considering a rebuild
+        id: batch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -B scripts/release_batch.py restore
+      - name: Refuse missing batch after any public side effect
+        if: steps.batch.outputs.restored != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
+        run: /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --fresh
       # Recheck even when only the failed publish job was rerun.
       - name: Check the public tag or recover an existing release
         id: pages
         shell: bash
         env:
           BUILD_ALLOWED: ${{ needs.inspect.outputs.build }}
+          RESTORED: ${{ steps.batch.outputs.restored }}
           GH_TOKEN: ${{ github.token }}
           SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY }}
         run: |
@@ -154,34 +165,35 @@ jobs:
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
           current=$(git ls-remote --refs "$remote" "$tag")
           if [[ -n "$current" ]]; then
+            [[ "$RESTORED" == true ]]
             git init -q "$repo"
             git -C "$repo" remote add origin "$remote"
             git -C "$repo" fetch --depth=1 --no-tags origin "$tag:$tag"
             [[ "$(git -C "$repo" rev-parse "$tag")" == "${current%%$'\t'*}" ]]
-            private --recover "$repo" --export "$RUNNER_TEMP/verified/installers"
+            private --recover "$repo" --proof-dir "$RUNNER_TEMP/proofs" --export "$RUNNER_TEMP/verified/installers"
           else
             [[ "$BUILD_ALLOWED" == true ]]
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Build and verify the tagged release
         run: |
           /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py
           npm --prefix web ci
           npm --prefix web run build
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         uses: docker/setup-qemu-action@v3
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         uses: docker/setup-buildx-action@v3
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Export the exact local engine OCI index and both inventories
         run: |
           set -euo pipefail
@@ -195,7 +207,7 @@ jobs:
           digest=$(python3 -B scripts/engine_oci.py "$RUNNER_TEMP/oci" "$RUNNER_TEMP/metadata")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "ENGINE_REF=ghcr.io/neuron-future/seenzus-gateway-engine@$digest" >> "$GITHUB_ENV"
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Download and verify every Debian source before publishing
         run: |
           set -euo pipefail
@@ -205,7 +217,7 @@ jobs:
           python3 -B scripts/engine_sources.py build "$RUNNER_TEMP/metadata" "$RUNNER_TEMP/spool" \
             "$RUNNER_TEMP/sources" "$GITHUB_REF_NAME"
           python3 -B scripts/engine_sources.py verify "$RUNNER_TEMP/sources" "$GITHUB_REF_NAME"
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Sign and verify all four binaries against the approved pin and OCI index
         shell: bash
         env:
@@ -222,7 +234,7 @@ jobs:
           /usr/bin/python3 -B scripts/check_compliance.py
           (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --expected-public-key "$OTA_PUBLIC_KEY_HEX"
-      - if: steps.pages.outputs.build == 'true'
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Verify the control image pin on both architectures
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --output "type=oci,dest=$RUNNER_TEMP/control.tar" \
@@ -255,21 +267,39 @@ jobs:
           [[ -z "$(git ls-remote --refs "$remote" "$tag")" ]]
           # Stage locally to reject non-increasing stable versions before ANY new public write.
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "$tmp/channel" "${pins[@]}" \
-            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt" --proof-dir "$RUNNER_TEMP/proofs"
+            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt" --proof-dir "$RUNNER_TEMP/proofs" --previous "$RUNNER_TEMP/previous.json"
           echo "PUBLIC_COMMIT=$(git -C "$tmp/channel" rev-parse HEAD)" >> "$GITHUB_ENV"
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
+        name: Bind the private commit and all original bytes to the approved key
+        shell: bash
+        env:
+          SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | base64 -d |
+            /usr/bin/python3 -B scripts/release_batch.py seal
+          unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
+        name: Preserve and read back the private batch before any public write
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -B scripts/release_batch.py store
       - if: steps.pages.outputs.build == 'true'
         name: Publish non-latest sources and verify all anonymous downloads
         env:
           GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
         run: |
           /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --stage "$RUNNER_TEMP/sources" \
-            --proof-dir "$RUNNER_TEMP/proofs" --public-commit "$PUBLIC_COMMIT"
+            --proof-dir "$RUNNER_TEMP/proofs" --public-commit "$PUBLIC_COMMIT" --source-base "$SOURCE_BASE" --previous "$RUNNER_TEMP/previous.json"
       - if: steps.pages.outputs.build == 'true'
         name: Publish only the validated engine index and pinned gateway
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           engine=$(jq -er .engine output/m3/release/manifest.json)
@@ -343,9 +373,13 @@ jobs:
           # No published private assets are changed before both refs advance.
           release_id=$(private --prepare "$repo")
           git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"
-          private --recover "$repo" --export "$RUNNER_TEMP/verified/installers" --release-id "$release_id"
+          private --recover "$repo" --proof-dir "$RUNNER_TEMP/proofs" --export "$RUNNER_TEMP/verified/installers" --release-id "$release_id"
+      - name: Compare recovered private bytes with the original sealed set
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -B scripts/release_batch.py compare
       - name: Publish the five verified installer assets, including recovery
         env:
           GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
         run: |
-          /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --promote "$RUNNER_TEMP/verified"
+          /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --promote "$RUNNER_TEMP/verified" --source-base "$SOURCE_BASE"

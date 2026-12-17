@@ -60,12 +60,18 @@ def fake_gh(self, *args, output=None):
         return json.dumps([items[:4], items[4:]])
     if args[:3] == ("api", "-H", "Accept: application/octet-stream"):
         assert args[3].startswith(API + "/assets/")
-        output.write(bytes.fromhex(list(assets.values())[int(args[3].split("/")[-1]) - 1]))
+        data = bytes.fromhex(list(assets.values())[int(args[3].split("/")[-1]) - 1])
+        if output is None:
+            return data
+        output.write(data)
         return
     assert record["draft"]
-    if args == ("api", "-X", "DELETE", url):
-        event("delete")
-        state.update(record=None, assets={})
+    if args[:3] == ("api", "-X", "POST"):
+        path = Path(args[args.index("--input") + 1])
+        assert path.name not in assets and args[-1].endswith(url + "/assets?name=" + path.name)
+        if len(assets) == 1:
+            event("resume")
+        assets[path.name] = path.read_bytes().hex()
     elif args == ("api", "-X", "PATCH", url, "-F", "draft=false"):
         event("promote")
         if fault == "patch":
@@ -90,7 +96,10 @@ def rehearse(root):
     steps = jobs["publish"]["steps"]
     check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
     assert jobs["verify"]["if"] == "needs.inspect.outputs.build == 'true'"
-    assert all(s["if"] == "steps.pages.outputs.build == 'true'" for s in steps[check+1:-1])
+    assert all(s["if"] in ("steps.pages.outputs.build == 'true'",
+                           "steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'")
+               for s in steps[check+1:-2])
+    assert "release_batch.py compare" in steps[-2]["run"]
     # Extract only the registry helper. Replace skopeo with local bytes, including errors.
     registry = next(s["run"] for s in steps if "publish_index()" in s.get("run", ""))
     helper = registry[registry.index("publish_index()"):registry.index('publish_index "oci:')]
@@ -128,7 +137,7 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
         assert (log.read_text().split() if log.exists() else []) == ["copy"] * writes
     print("PASS registry initial, same, changed, offline and bad readback", flush=True)
     inspect = steps[check]["run"]
-    publish = steps[-2]["run"]
+    publish = steps[-3]["run"]
     atomic = 'git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"'
     assert publish.count(atomic) == 1
     publish = publish.replace(atomic, r'''
@@ -162,7 +171,7 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
     rival_proofs = signed_sources("other")
     git(root, "init", "-q", "-b", "main", "base")
     git(root / "base", "commit", "-qm", "base", "--allow-empty")
-    env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, ROTATION_TO="",
+    env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, ROTATION_TO="", RESTORED="true",
                GITHUB_REF_NAME=TAG, GH_TOKEN="fixture", SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY="fixture",
                PUBLIC_COMMIT=git(root / "base", "rev-parse", "HEAD").decode().strip(),
                RUNNER_TEMP=".", GITHUB_OUTPUT="result", PYTHON=sys.executable.replace("\\", "/"))
@@ -221,12 +230,17 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
             partial = run("upload", "build draft", "interrupted upload")
             assert partial["record"]["draft"] and len(partial["assets"]) == 1
             assert REF.encode() not in git(bare, "show-ref")
-            state = run("", "build delete draft atomic promote")
-            assert state["record"]["id"] != partial["record"]["id"]
+            state = run("", "build resume atomic promote")
+            assert state["record"]["id"] == partial["record"]["id"]
         elif name == "patch":
             draft = run("patch", "build draft atomic promote", "interrupted promotion")
             assert draft["record"]["draft"]
             snapshot = git(bare, "show-ref")
+            proof = root / "release-proofs" / dist.ZIP_SUMS
+            original = proof.read_bytes()
+            proof.write_bytes(original + b"changed")
+            assert run("", "", "Published mapping differs") == draft
+            proof.write_bytes(original)
             state = run("", "promote")
             assert git(bare, "show-ref") == snapshot and state["assets"] == draft["assets"]
         else:
@@ -234,8 +248,16 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
         assert not state["record"]["draft"] and set(state["assets"]) == pages.asset_names(TAG)
         assert git(bare, "rev-parse", REF + "^{commit}") == git(bare, "rev-parse", "main")
         if name == "published":
+            docs = case / "docs"
+            git(case, "clone", "-q", str(bare), "docs")
+            git(docs, "commit", "-qm", "public documentation", "--allow-empty")
+            git(bare, "fetch", "--no-tags", str(docs), "HEAD:refs/heads/main")
             snapshot = git(bare, "show-ref")
             assert run("", "") == state and git(bare, "show-ref") == snapshot
+            git(case, "clone", "--depth=1", "--no-checkout", "--no-tags", bare.as_uri(), "next")
+            previous = pages.previous_release(case / "next")
+            assert previous["oid"] == git(bare, "rev-parse", REF).decode().strip()
+            assert previous["tag"] == TAG and len(previous["assets"]) == 5
 
 
 if __name__ == "__main__":

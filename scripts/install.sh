@@ -11,6 +11,7 @@ binary=
 url=
 digest=
 engine_image=
+pinned=
 package=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
 dry=
 while [ "$#" -gt 0 ]; do
@@ -48,6 +49,12 @@ case "$client" in
     '') [ -z "$mode" ] || fail "--read-only requires --client." ;;
     *) fail "Unknown MCP client." ;;
 esac
+if [ -e "$package/engine-image.txt" ] || [ -L "$package/engine-image.txt" ] || [ -e "$package/engine-debian-packages.tsv" ]; then
+    [ -z "$url$binary" ] || fail "Use only the binary in the verified package."
+    inner=$(awk 'NR == 1 && NF == 2 && $2 == "seenzus-gateway" { print $1 } END { if (NR != 1) exit 1 }' "$package/SHA256SUMS.txt")
+    [ -n "$inner" ] && { [ -z "$digest" ] || [ "$(printf %s "$digest" | tr A-F a-f)" = "$inner" ]; } || fail "Conflicting binary checksum."
+    digest=$inner
+fi
 if [ -n "$url" ]; then
     [ -z "$binary" ] && [ -n "$digest" ] || fail "Specify only --release-url and a trusted --sha256."
     case "$url" in *[!A-Za-z0-9_./:-]*) fail "Invalid release URL." ;; esac
@@ -92,16 +99,27 @@ if [ -n "$digest" ]; then
 fi
 [ -x "$binary" ] || fail "Set executable permissions on the trusted local binary first."
 
-if [ -z "$dry" ]; then
+# The signed executable also compares this selection to its embedded pin
+# and resolves the effective configuration before any installation writes.
+if [ -e "$package/engine-image.txt" ] || [ -L "$package/engine-image.txt" ]; then
+    file="$package/engine-image.txt"
+    [ -f "$file" ] && [ ! -L "$file" ] || fail "Invalid engine reference file."
+    pinned=$(cat "$file")
+    printf '%s\n' "$pinned" | grep -Eq '^ghcr[.]io/neuron-future/seenzus-gateway-engine@sha256:[a-f0-9]{64}$' &&
+        printf '%s\n' "$pinned" | cmp -s - "$file" && [ "$(printf '%s' "$pinned" | wc -l)" -eq 0 ] || fail "Invalid engine pin."
+    [ -z "$engine_image" ] || [ "$engine_image" = "$pinned" ] || fail "Explicit engine conflicts with package."
+    engine_image=$pinned
+elif [ -f "$package/engine-debian-packages.tsv" ]; then
+    fail "Missing engine pin. Restore the verified ZIP."
+fi
+export SEENZUS_GATEWAY_INSTALL_ENGINE="${pinned:-}"
+if [ -z "$dry" ] && [ -z "$pinned" ]; then
+    "$binary" install --scope "$scope" --yes --dry-run >/dev/null
     docker info --format '{{.ServerVersion}}' >/dev/null || fail "Start Docker first."
     docker compose version >/dev/null || fail "Install Docker Compose first."
     engine=seenzus-gateway-engine:2026.12.1
     local_image=$(docker image ls --quiet "$engine")
     if [ -z "$local_image" ]; then
-        if [ -z "$engine_image" ] && [ -f "$package/engine-image.txt" ]; then
-            engine_image=$(cat "$package/engine-image.txt")
-            [ -n "$engine_image" ] || fail "Empty engine reference."
-        fi
         if [ -n "$engine_image" ]; then
             case "$engine_image" in *[!a-z0-9_./:@-]*) fail "Invalid engine reference." ;; esac
             printf '%s\n' "$engine_image" | grep -Eq '^ghcr[.]io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}$' || fail "Use a pinned GHCR engine digest."

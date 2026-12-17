@@ -22,7 +22,7 @@ The local CLI advertises the build version and four additional commands. These a
 
 * `seenzus-gateway install` supports Windows `--mode auto|task|service` and `--no-hosts`, Linux systemd `--scope user|system` and macOS launchd user scope. `seenzus-gateway uninstall` takes the same selection. Only an explicit `--purge-data` requests deletion of installer-owned data.
 * `seenzus-gateway agent install --client codex|claude|agy|cursor|all` installs the shared skill and the stdio `seenzus-gateway mcp serve` command. Add `--read-only` to restrict tool access. Run `seenzus-gateway agent uninstall` with the same client selection before binary removal. Existing configuration is backed up locally. Protect backups like the originals.
-* With `deploy/compose.full.yml` on a Linux NAS, use Compose up/down, profiles and offline volume snapshots. The loopback control endpoint remains on 9792. Use `seenzus-gateway auth wait ID --json` to wait for user input or completion after browser handoff.
+* NAS deployment (`deploy/compose.full.yml`) is deferred. Use `seenzus-gateway auth wait ID --json` to wait for user input or completion after browser handoff.
 
 ## CLI workflows
 
@@ -95,7 +95,7 @@ For light control, `color_temp` is measured in mireds. seenzus-gateway sends `co
 
 The gateway refuses an agent's request to unlock or open a lock, to open gas equipment, or to control air conditioners, thermostats and other heating equipment. Locking, switching off and reading states remain available. The check runs on the server for every target, also with `dry_run`. Type, name, model and the other entities on the same device decide whether a switch, fan, cover, number or select belongs to such equipment. **A gas or heating appliance behind an ordinary socket or switch is not recognized.**
 
-`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. A signed-in dashboard user can perform a restricted action on one directly selected control. A batch containing a restricted action is refused in full, including repeated targets. A personal press cannot authorize scenes or groups. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
+`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. Local dashboard sessions, including loopback bootstrap and administrator sessions, cannot authorize a restricted action. Only the verified official channel can attest a direct single-target press. A batch containing a restricted action is refused in full, including repeated targets. A personal press cannot authorize scenes or groups. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
 
 ```json
 {"ok": false, "error": {"code": "manual_action_required", "message": "这个操作请在设备上或原来的 App 里完成。", "suggestion": "Tell the user to do this on the device or in its original app. Do not retry or use another command."}}
