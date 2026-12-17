@@ -1407,9 +1407,22 @@ func TestMQTTBackloggedDiffAfterReadback(t *testing.T) {
 
 func TestMQTTUpdatedOrder(t *testing.T) {
 	const stamp = "2026-12-16T17:01:02.000000001Z"
-	if !olderUpdated("2026-12-17T01:01:02+08:00", stamp) ||
-		olderUpdated(stamp, stamp) || olderUpdated("", stamp) || olderUpdated("invalid", stamp) || olderUpdated(stamp, "invalid") {
-		t.Fatal("expected strict order only for parseable instants")
+	for _, tc := range []struct {
+		a, b  string
+		order int
+		valid bool
+	}{
+		{"2026-12-17T01:01:02+08:00", stamp, -1, true},
+		{stamp, "2026-12-17T01:01:02+08:00", 1, true},
+		{stamp, stamp, 0, true},
+		{stamp, "2026-12-17T01:01:02.000000001+08:00", 0, true},
+		{"", stamp, 0, false},
+		{"invalid", stamp, 0, false},
+		{stamp, "invalid", 0, false},
+	} {
+		if cmp, valid := compareUpdated(tc.a, tc.b); cmp != tc.order || valid != tc.valid {
+			t.Errorf("compareUpdated(%q, %q) = %d, %v", tc.a, tc.b, cmp, valid)
+		}
 	}
 	e := pool.Entity{ID: "test", State: "21", LastUpdated: stamp}
 	pub := &sessionPublisher{committed: map[string]committedState{e.ID: {entity: e, source: "ha_state_changed", tsMilli: 1}}}

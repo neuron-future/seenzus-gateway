@@ -92,20 +92,6 @@ type response struct {
 	catalogSnapshot   poolView
 }
 
-// A result PUBACK can straddle a pool rebuild. Pin command states to the
-// ready generation at readback, before recording or publishing the result.
-func (r *response) pinReadbacks(p devicePool) {
-	if len(r.states) == 0 {
-		return
-	}
-	v, _ := p.View()
-	if !v.Ready {
-		r.states = nil
-		return
-	}
-	r.stateGeneration = v.Generation
-}
-
 func denied(status int, reason string) response {
 	return response{outcome: outcome{Status: status, Data: object{"message": reason}}}
 }
@@ -159,10 +145,16 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 			r = denied(503, "Service execution could not be confirmed")
 		} else {
 			r = response{outcome: outcome{Status: 200, Data: []any{}}}
+			// A service can finish across a rebuild. Keep the confirmed
+			// result, but never project its rows onto a replacement pool.
+			v, _ := c.pool.View()
 			rows, _ := obj(value)["states"].([]map[string]any)
+			if !v.Ready || v.Generation != s.Generation {
+				rows = nil
+			}
+			r.stateGeneration = v.Generation
 			for _, row := range rows {
-				raw, err := c.pool.Do(ctx, "get", object{"id": str(row["entity_id"])})
-				if entity, ok := raw.(pool.Entity); ok && err == nil {
+				if entity, ok := snapshotMember(v, str(row["entity_id"])); ok {
 					entity.State = str(row["state"])
 					entity.Attributes = obj(row["attributes"])
 					if changed := str(row["last_changed"]); changed != "" {
@@ -176,7 +168,6 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 				}
 			}
 		}
-		r.pinReadbacks(c.pool)
 		if !c.complete(key, r.outcome) {
 			return response{outcome: outcome{Status: 409, Error: "control_outcome_unknown"}}
 		}
@@ -213,15 +204,12 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		if !strings.HasPrefix(path, "/api/states/") {
 			return denied(404, "Endpoint unavailable")
 		}
-		raw, err := c.pool.Do(ctx, "get", object{"id": strings.TrimPrefix(path, "/api/states/")})
-		e, ok := raw.(pool.Entity)
-		if err != nil || !ok {
+		e, ok := snapshotMember(s.Snapshot, strings.TrimPrefix(path, "/api/states/"))
+		if !ok {
 			return denied(404, "Entity not found")
 		}
 		data = e.WireState()
 		touched = []pool.Entity{e}
 	}
-	r := response{outcome: outcome{Status: 200, Data: data}, states: touched}
-	r.pinReadbacks(c.pool)
-	return r
+	return response{outcome: outcome{Status: 200, Data: data}, states: touched, stateGeneration: s.Generation}
 }

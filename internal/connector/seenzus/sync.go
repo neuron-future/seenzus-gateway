@@ -178,7 +178,11 @@ func (p *sessionPublisher) syncPool(ctx context.Context) {
 		if !ok {
 			return
 		}
-		if !v.Ready || (previous != nil && v.Generation != lastGeneration) {
+		// The first catalog can follow a command commit. Check the sequence
+		// after PUBACK: with no commits, do not block revision handling on
+		// an empty map. Earlier generations can no longer enter the sender.
+		firstWithCommits := previous == nil && p.stateSeq.Load() != 0
+		if !v.Ready || firstWithCommits || (previous != nil && v.Generation != lastGeneration) {
 			previous = nil
 			// The tombstone or replacement catalog is already confirmed. Do not
 			// delay invalidation behind another state publisher.
@@ -314,16 +318,19 @@ func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnaps
 	return j
 }
 
-func olderUpdated(candidate, committed string) bool {
+func compareUpdated(candidate, committed string) (int, bool) {
 	if candidate == "" || committed == "" {
-		return false
+		return 0, false
 	}
 	c, err := time.Parse(time.RFC3339Nano, candidate)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	prev, err := time.Parse(time.RFC3339Nano, committed)
-	return err == nil && c.Before(prev)
+	if err != nil {
+		return 0, false
+	}
+	return c.Compare(prev), true
 }
 
 // A REST readback may precede its WebSocket event. The consumer compares
@@ -333,8 +340,12 @@ func (p *sessionPublisher) superseded(s *stateSnapshot, d stateDiff, diff bool) 
 	if !ok || reflect.DeepEqual(prev.entity, d.entity) {
 		return false
 	}
-	// The pool may have queued an older event before this view was captured.
-	if olderUpdated(d.entity.LastUpdated, prev.entity.LastUpdated) || (s.hasSeq && prev.seq > s.capturedSeq) {
+	// REST and WebSocket observations can arrive in either order. Prefer
+	// HA's clock whenever it establishes a strict ordering.
+	if cmp, valid := compareUpdated(d.entity.LastUpdated, prev.entity.LastUpdated); valid && cmp != 0 {
+		return cmp < 0
+	}
+	if s.hasSeq && prev.seq > s.capturedSeq {
 		return true
 	}
 	if diff {
@@ -728,12 +739,17 @@ func (p *sessionPublisher) job(ctx context.Context, op, topic string, retained b
 		qos = 0
 	}
 	j := &mqttJob{op: op, topic: topic, retained: retained, raw: raw, qos: qos, queued: now, size: mqttFrameBytes(topic, len(raw), qos), done: make(chan bool, 1)}
+	p.setBudget(ctx, j)
+	return j
+}
+
+func (p *sessionPublisher) setBudget(ctx context.Context, j *mqttJob) {
 	// A zero wireTimeout keeps one absolute budget for snapshots and shutdown.
 	var queueTimeout time.Duration
 	switch {
-	case op == "offline":
+	case j.op == "offline":
 		queueTimeout = time.Second
-	case qos == 0:
+	case j.qos == 0:
 		queueTimeout = publishTimeout
 		if p.ws {
 			queueTimeout = 12 * time.Second
@@ -745,11 +761,10 @@ func (p *sessionPublisher) job(ctx context.Context, op, topic string, retained b
 	default:
 		queueTimeout, j.wireTimeout = 20*time.Second, 12*time.Second
 	}
-	j.queueDeadline = now.Add(queueTimeout)
+	j.queueDeadline = j.queued.Add(queueTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(j.queueDeadline) {
 		j.queueDeadline = d
 	}
-	return j
 }
 
 func (p *sessionPublisher) hardContext(ctx context.Context, j *mqttJob) context.Context {
@@ -934,7 +949,13 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 			}
 		}
 		defer func() { <-p.stateGate }()
-		if j.op != "readback" && p.superseded(&w.view, stateDiff{w.entity, w.stateChanged}, j.op == "diff") {
+		if j.op == "readback" {
+			if prev, ok := p.committed[w.entity.ID]; ok && prev.generation == w.view.generation {
+				if cmp, valid := compareUpdated(w.entity.LastUpdated, prev.entity.LastUpdated); valid && cmp < 0 {
+					return skipped
+				}
+			}
+		} else if p.superseded(&w.view, stateDiff{w.entity, w.stateChanged}, j.op == "diff") {
 			return skipped
 		}
 	}
@@ -958,10 +979,15 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 				return stopped
 			}
 			j.size = mqttFrameBytes(j.topic, len(j.raw), 1)
+			// turn reserved the maximum width. While busy we can safely
+			// reclassify before release and complete use the final size.
+			p.setBudget(ctx, j)
+			if !time.Now().Before(j.queueDeadline) {
+				continue // Enforce the shorter deadline before another attempt.
+			}
 		}
 		state := p.handoff(ctx, hard, j)
 		if state == queued {
-			j.handoff = time.Time{}
 			continue
 		}
 		if state != admitted {
@@ -983,20 +1009,9 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	// already inside Paho. The latter has its own bounded write timeout.
 	var phase atomic.Uint32
 	result := make(chan mqtt.Token, 1)
-	j.handoff = time.Now()
-	j.wireDeadline = j.queueDeadline
-	if j.wireTimeout != 0 {
-		// Paho admission and the PUBACK share this budget. Waiting for a
-		// previous large packet's PUBACK must not consume any of it.
-		j.wireDeadline = j.handoff.Add(j.wireTimeout)
-		if d, ok := ctx.Deadline(); ok && d.Before(j.wireDeadline) {
-			j.wireDeadline = d
-		}
-	}
+	decided := make(chan struct{})
 	grantBy := j.queueDeadline
-	if j.wireDeadline.Before(grantBy) {
-		grantBy = j.wireDeadline
-	}
+	callerDeadline, bounded := ctx.Deadline()
 	revision := j.revision()
 	p.handoffs.Go(func() {
 		// Linearize the last revocable point with the result sequence barrier.
@@ -1004,14 +1019,26 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 		select {
 		case <-revision:
 			p.queue.mu.Unlock()
-			result <- nil
+			close(decided)
 			return
 		default:
 		}
-		granted := (j.op != "full" || j.fullSeq >= p.queue.barrier) && ctx.Err() == nil && hard.Err() == nil && !p.abandoned.Load() && time.Now().Before(grantBy) && phase.CompareAndSwap(uint32(queued), uint32(handingOff))
+		eligible := (j.op != "full" || j.fullSeq >= p.queue.barrier) && ctx.Err() == nil && hard.Err() == nil && !p.abandoned.Load()
+		now := time.Now()
+		granted := eligible && now.Before(grantBy) && phase.CompareAndSwap(uint32(queued), uint32(handingOff))
+		if granted {
+			j.handoff = now
+			j.wireDeadline = grantBy
+			if j.wireTimeout != 0 {
+				j.wireDeadline = now.Add(j.wireTimeout)
+				if bounded && callerDeadline.Before(j.wireDeadline) {
+					j.wireDeadline = callerDeadline
+				}
+			}
+		}
 		p.queue.mu.Unlock()
+		close(decided)
 		if !granted {
-			result <- nil
 			return
 		}
 		token := p.client.Publish(j.topic, j.qos, j.retained, j.raw)
@@ -1020,34 +1047,31 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	})
 	timer := time.NewTimer(time.Until(grantBy))
 	defer timer.Stop()
+	// Only the winner of the grant can write the timestamps. A revoked
+	// attempt leaves both untouched, even if it is still waiting for mu.
+	select {
+	case <-decided:
+	case <-revision:
+	case <-timer.C:
+	case <-hard.Done():
+	case <-ctx.Done():
+	}
+	if phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
+		return queued
+	}
+	<-decided
+	timer.Reset(time.Until(j.wireDeadline))
 	soft := ctx.Done()
 	for {
 		var reason string
 		select {
 		case tok := <-result:
-			if tok == nil && phase.Load() == uint32(queued) {
-				return queued
-			}
 			return p.admissionResult(j, tok)
 		case <-j.revision():
-			if phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
-				return queued
-			}
 		case <-timer.C:
-			// Only the atomic grant retires the queue deadline. A late
-			// grant still gets the remainder of the full wire budget.
-			if phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
-				return queued
-			}
-			if remaining := time.Until(j.wireDeadline); remaining > 0 {
-				timer.Reset(remaining)
-			}
 		case <-hard.Done():
 		case <-soft:
 			soft = nil
-		}
-		if ctx.Err() != nil && phase.CompareAndSwap(uint32(queued), uint32(stopped)) {
-			return stopped
 		}
 		if _, reason = j.recheck(p, handingOff); reason == "" {
 			if hard.Err() != nil || (j.qos == 1 && ctx.Err() != nil) {
@@ -1059,14 +1083,6 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 			}
 		}
 		switch sendDecision(phase.Swap(uint32(stopped))) {
-		case queued:
-			if reason == "pool_generation" || reason == "pool_unready" {
-				return invalidated
-			}
-			if hard.Err() == nil {
-				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
-			}
-			return stopped
 		case admitted:
 			j.hardReason = reason
 			return p.admissionResult(j, <-result)
