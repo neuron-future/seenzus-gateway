@@ -75,7 +75,7 @@ func TestResumePendingAuthorization(t *testing.T) {
 						return []object{}, nil
 					case "integration/search", "integration/install":
 						c := catalog.New(root)
-						c.Activate = func() error {
+						c.Activate = func(catalog.Activation) error {
 							activations++
 							if activations == 1 {
 								return errors.New("engine restart interrupted")

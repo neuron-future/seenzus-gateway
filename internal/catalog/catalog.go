@@ -33,6 +33,7 @@ type Integration struct {
 	Source            string   `json:"source"`
 	Repository        string   `json:"repository,omitempty"`
 	Version           string   `json:"version,omitempty"`
+	ArchiveSHA256     string   `json:"archive_sha256,omitempty"`
 	License           string   `json:"license,omitempty"`
 	Noncommercial     bool     `json:"noncommercial,omitempty"`
 	CompanionServices []string `json:"companion_services,omitempty"`
@@ -42,6 +43,12 @@ var domainPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 var repoPart = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$`)
 var versionPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$`)
 var commitPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func reserved(domain string) bool {
+	_, builtin := builtins()[domain]
+	return builtin || domain == "seenzus_bridge" || domain == "seenzus_loader"
+}
 
 var builtins = sync.OnceValue(func() map[string]Integration {
 	var pairs [][2]string
@@ -57,7 +64,7 @@ var builtins = sync.OnceValue(func() map[string]Integration {
 
 type Catalog struct {
 	// Activate runs after atomic publication for a running, managed engine.
-	Activate func() error
+	Activate func(Activation) error
 	root     string
 	client   *http.Client
 	mu       sync.Mutex
@@ -171,18 +178,30 @@ func (c *Catalog) community() (map[string]Integration, error) {
 		return nil, errors.New("community catalog exceeds size limit")
 	}
 	var index struct {
-		Integrations []Integration `json:"integrations"`
+		Integrations []struct {
+			Integration
+			Digest json.RawMessage `json:"archive_sha256"`
+		} `json:"integrations"`
 	}
 	if json.Unmarshal(b, &index) != nil || index.Integrations == nil {
 		return nil, errors.New("invalid community catalog")
 	}
-	for _, item := range index.Integrations {
+	seen := make(map[string]bool)
+	for _, row := range index.Integrations {
+		item := row.Integration
 		repo, err := repository(item.Repository)
 		if err != nil || !domainPattern.MatchString(item.Domain) || !validVersion(item.Version) || len(item.License) > 128 || len(item.Name) > 200 {
 			return nil, errors.New("invalid community catalog entry")
 		}
-		if _, builtin := builtins()[item.Domain]; builtin || item.Domain == "seenzus_bridge" {
+		if reserved(item.Domain) || seen[item.Domain] {
 			return nil, errors.New("community entry conflicts with a reserved domain")
+		}
+		seen[item.Domain] = true
+		if row.Digest != nil {
+			if json.Unmarshal(row.Digest, &item.ArchiveSHA256) != nil || !digestPattern.MatchString(item.ArchiveSHA256) || !commitPattern.MatchString(item.Version) {
+				return nil, invalid("archive_sha256 requires a lowercase SHA-256 and a full commit version")
+			}
+			item.Version = strings.ToLower(item.Version)
 		}
 		item.Source = "community"
 		item.Repository = "https://github.com/" + repo
@@ -199,34 +218,52 @@ func (c *Catalog) community() (map[string]Integration, error) {
 
 type Plan struct {
 	Integration
-	Commit        string `json:"commit,omitempty"`
-	LicenseURL    string `json:"license_url"`
-	LicenseText   string `json:"license_text"`
-	LicenseSHA256 string `json:"license_sha256"`
-	Notice        string `json:"notice"`
-	DryRun        bool   `json:"dry_run,omitempty"`
-	Installed     bool   `json:"installed,omitempty"`
+	DownloadSource string `json:"download_source,omitempty"`
+	Integrity      string `json:"integrity,omitempty"`
+	ConfigFlow     bool   `json:"config_flow,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	LicenseURL     string `json:"license_url"`
+	LicenseText    string `json:"license_text"`
+	LicenseSHA256  string `json:"license_sha256"`
+	Notice         string `json:"notice"`
+	DryRun         bool   `json:"dry_run,omitempty"`
+	Installed      bool   `json:"installed,omitempty"`
+}
+
+type Activation struct {
+	Domain       string
+	ConfigFlow   bool
+	FirstInstall bool
 }
 
 func (c *Catalog) install(ctx context.Context, community map[string]Integration, args map[string]any) (any, error) {
 	domain := arg(args, "domain", "id")
-	if !domainPattern.MatchString(domain) || domain == "seenzus_bridge" {
+	if !domainPattern.MatchString(domain) || reserved(domain) {
 		return nil, invalid("choose an installable integration domain")
-	}
-	if _, ok := builtins()[domain]; ok {
-		return nil, invalid("this integration is already built into the engine")
 	}
 	entry, found := community[domain]
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
 	}
-	if repo := arg(args, "repository", "repo"); repo != "" && repo != entry.Repository {
-		entry.Repository = repo
-		entry.Version = ""
-		entry.License = "Upstream repository license"
+	if raw := arg(args, "repository", "repo"); raw != "" {
+		repo, err := repository(raw)
+		if err != nil {
+			return nil, err
+		}
+		if canonical := "https://github.com/" + repo; canonical != entry.Repository {
+			if entry.ArchiveSHA256 != "" {
+				return nil, invalid("repository conflicts with catalog archive pin")
+			}
+			entry.Repository = canonical
+			entry.Version = ""
+			entry.License = "Upstream repository license"
+		}
 	}
 	ref := arg(args, "ref", "version", "commit")
 	if ref != "" {
+		if entry.ArchiveSHA256 != "" && !strings.EqualFold(ref, entry.Version) {
+			return nil, invalid("ref conflicts with catalog archive pin")
+		}
 		entry.Version = ref
 	}
 	repo, err := repository(entry.Repository)
@@ -242,7 +279,7 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	if pendingPlan != nil {
 		defer dir.Close()
 		plan := *pendingPlan
-		if plan.Repository != entry.Repository {
+		if plan.Repository != entry.Repository || (entry.ArchiveSHA256 != "" && (plan.ArchiveSHA256 != entry.ArchiveSHA256 || plan.Commit != strings.ToLower(entry.Version))) {
 			return nil, invalidPending
 		}
 		for _, key := range []string{"ref", "version", "commit"} {
@@ -257,13 +294,13 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 		if args["yes"] != true {
 			return nil, config.NewError(3, "confirmation_required", "Review and confirm the pending installation.")
 		}
-		if arg(args, "approved_commit") != plan.Commit || arg(args, "approved_license_sha256") != plan.LicenseSHA256 {
+		if arg(args, "approved_commit") != plan.Commit || arg(args, "approved_license_sha256") != plan.LicenseSHA256 || arg(args, "approved_archive_sha256") != plan.ArchiveSHA256 {
 			return nil, config.NewError(3, "approval_changed", "The approval does not match the pending installation.")
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return c.activate(dir, plan)
+		return c.activate(dir, plan, false)
 	}
 	if dir != nil {
 		dir.Close()
@@ -271,21 +308,26 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	if !validVersion(entry.Version) {
 		return nil, invalid("supply a tag, ref or full commit for this repository")
 	}
-	if yes, _ := args["yes"].(bool); !dry && (!yes || arg(args, "approved_commit") == "" || arg(args, "approved_license_sha256") == "") {
-		return nil, config.NewError(3, "confirmation_required", "Preview the pinned upstream license, then confirm its commit and license digest.")
+	approved := arg(args, "approved_archive_sha256")
+	if !dry && (args["yes"] != true || arg(args, "approved_commit") == "" || arg(args, "approved_license_sha256") == "" || !digestPattern.MatchString(approved)) {
+		return nil, config.NewError(3, "confirmation_required", "Preview and confirm the commit, license and archive digests.")
+	}
+	sources, err := archiveSources(entry.ArchiveSHA256 != "")
+	if err != nil {
+		return nil, err
 	}
 	commit, err := c.resolve(ctx, repo, entry.Version)
 	if err != nil {
-		return nil, err
+		return nil, config.NewError(4, "ref_failed", "GitHub ref lookup failed: "+err.Error())
 	}
 	if !dry && arg(args, "approved_commit") != commit {
 		return nil, config.NewError(3, "approval_changed", "The upstream commit changed. Review the updated license before installation.")
 	}
 	plan := Plan{Integration: entry, DryRun: dry, Commit: commit}
-	return c.download(ctx, repo, commit, plan, arg(args, "approved_license_sha256"))
+	return c.download(ctx, sources, repo, plan, arg(args, "approved_license_sha256"), approved)
 }
 
-func (c *Catalog) get(ctx context.Context, url string) (io.ReadCloser, error) {
+func (c *Catalog) get(ctx context.Context, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, errors.New("invalid upstream location")
@@ -293,13 +335,9 @@ func (c *Catalog) get(ctx context.Context, url string) (io.ReadCloser, error) {
 	req.Header.Set("User-Agent", "seenzus-gateway")
 	res, err := c.client.Do(req)
 	if err != nil {
-		return nil, errors.New("cannot reach the public integration repository")
+		return nil, errors.New("network error or timeout")
 	}
-	if res.StatusCode != http.StatusOK {
-		res.Body.Close()
-		return nil, errors.New("upstream repository or version unavailable")
-	}
-	return res.Body, nil
+	return res, nil
 }
 func (c *Catalog) resolve(ctx context.Context, repo, ref string) (string, error) {
 	owner, name, ok := strings.Cut(repo, "/")
@@ -315,9 +353,12 @@ func (c *Catalog) resolve(ctx context.Context, repo, ref string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	defer r.Close()
+	defer r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		return "", errors.New(http.StatusText(r.StatusCode))
+	}
 	const limit = 4 << 20
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil || len(data) > limit {
 		return "", errors.New("invalid or oversized upstream refs")
 	}

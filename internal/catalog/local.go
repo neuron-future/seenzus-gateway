@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -18,6 +19,7 @@ import (
 )
 
 var invalidPending = config.NewError(4, "invalid_pending_install", "The pending integration or its local approval record is missing, unsafe or inconsistent.")
+var mirrorLabel = regexp.MustCompile(`^mirror-[1-4]-[0-9a-f]{12}$`)
 
 // Open each directory relative to its parent. Root alone permits in-tree
 // links, so also check the entry type and identity of the opened directory.
@@ -99,6 +101,14 @@ func readRecord(dir *os.Root, domain string) (Plan, error) {
 	repo, err := repository(p.Repository)
 	if err != nil || p.Repository != "https://github.com/"+repo || !validLicenseURL(p) {
 		return Plan{}, invalidPending
+	}
+	// Records predating archive verification have none of these fields.
+	if p.ArchiveSHA256 != "" || p.DownloadSource != "" || p.Integrity != "" {
+		if !digestPattern.MatchString(p.ArchiveSHA256) ||
+			(p.DownloadSource != "github" && !mirrorLabel.MatchString(p.DownloadSource)) ||
+			(p.Integrity != "catalog" && !(p.Integrity == "github-preview" && p.DownloadSource == "github")) {
+			return Plan{}, invalidPending
+		}
 	}
 	diskLicense, err := readLocalFile(dir, ".seenzus-gateway-license", maxLicense)
 	if err != nil || !validLicenseText(diskLicense) || strings.TrimSpace(p.LicenseText) == "" || string(diskLicense) != p.LicenseText {

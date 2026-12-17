@@ -55,7 +55,7 @@ func TestPendingInstallCLI(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(advertisement(strings.Repeat("b", 40) + " HEAD")))}, nil
 			})
-			c.Activate = func() error { activations++; return nil }
+			c.Activate = func(Activation) error { activations++; return nil }
 			args := map[string]any{"domain": p.Domain, "repository": p.Repository, "dry_run": true}
 			raw, err := c.Do(t.Context(), "install", args)
 			if err != nil {
@@ -100,7 +100,7 @@ func TestInvalidPendingInstall(t *testing.T) {
 	for _, name := range []string{"domain", "repo", "commit", "uppercase", "url", "license", "digest", "missing", "broken", "marker_dir", "manifest_dir", "manifest_missing", "wrong_request"} {
 		t.Run(name, func(t *testing.T) {
 			c, dir, p := pendingFixture(t)
-			c.Activate = func() error { t.Fatal("activated invalid installation"); return nil }
+			c.Activate = func(Activation) error { t.Fatal("activated invalid installation"); return nil }
 			args := map[string]any{"domain": p.Domain, "repository": p.Repository, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256, "yes": true}
 			switch name {
 			case "domain":
@@ -171,7 +171,7 @@ func rejectPendingLicense(t *testing.T, c *Catalog, dir string, p Plan) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Activate = func() error { t.Fatal("activated inconsistent installation"); return nil }
+	c.Activate = func(Activation) error { t.Fatal("activated inconsistent installation"); return nil }
 	for _, args := range []map[string]any{
 		{"domain": p.Domain, "repository": p.Repository, "dry_run": true},
 		{"domain": p.Domain, "repository": p.Repository, "yes": true, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256},

@@ -18,6 +18,7 @@ import (
 )
 
 type License struct {
+	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
 	SHA           string `json:"license_sha256,omitempty"`
 	Repository    string `json:"repository"`
 	Commit        string `json:"commit"`
@@ -242,6 +243,7 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		a["approved_commit"] = s.view.License.Commit
 		a["ref"] = s.view.License.Commit
 		a["approved_license_sha256"] = s.licenseHash
+		a["approved_archive_sha256"] = s.view.License.ArchiveSHA256
 	}
 	raw, e := m.call(ctx, "integration", "install", a)
 	if ctx.Err() != nil {
@@ -264,7 +266,8 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		return m.flow(ctx, s, nil)
 	}
 	license := &License{
-		Repository: stringAt(plan, "repository"), Commit: stringAt(plan, "commit"),
+		ArchiveSHA256: stringAt(plan, "archive_sha256"),
+		Repository:    stringAt(plan, "repository"), Commit: stringAt(plan, "commit"),
 		License: stringAt(plan, "license"), URL: stringAt(plan, "license_url"),
 		Text: stringAt(plan, "license_text"), Notice: stringAt(plan, "notice"),
 		Noncommercial: plan["noncommercial"] == true,

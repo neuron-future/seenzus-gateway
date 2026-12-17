@@ -38,14 +38,14 @@ func validLicenseText(data []byte) bool {
 	})
 }
 
-func (c *Catalog) activate(dir *os.Root, plan Plan) (any, error) {
+func (c *Catalog) activate(dir *os.Root, plan Plan, first bool) (any, error) {
 	if _, err := regular(dir, pending); err != nil {
 		return nil, invalidPending
 	}
 	if c.Activate == nil {
 		return nil, config.NewError(4, "activation_unavailable", "Start the managed engine before resuming installation.")
 	}
-	if err := c.Activate(); err != nil {
+	if err := c.Activate(Activation{Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first}); err != nil {
 		return nil, err
 	}
 	if err := dir.Remove(pending); err != nil {
@@ -54,13 +54,9 @@ func (c *Catalog) activate(dir *os.Root, plan Plan) (any, error) {
 	return plan, nil
 }
 
-func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, approvedLicense string) (any, error) {
-	r, err := c.get(ctx, "https://codeload.github.com/"+repo+"/zip/"+commit)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	if err = os.MkdirAll(c.root, 0700); err != nil {
+func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo string, plan Plan, approvedLicense, approvedArchive string) (any, error) {
+	commit := plan.Commit
+	if err := os.MkdirAll(c.root, 0700); err != nil {
 		return nil, err
 	}
 	tmp, err := os.CreateTemp(c.root, ".plugin-download-")
@@ -68,18 +64,19 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 		return nil, err
 	}
 	defer func() { tmp.Close(); os.Remove(tmp.Name()) }()
-	n, err := io.Copy(tmp, io.LimitReader(r, maxDownload+1))
-	if err != nil || n > maxDownload {
-		return nil, errors.New("integration download failed or exceeds size limit")
-	}
-	zr, err := zip.NewReader(tmp, n)
-	if err != nil {
-		return nil, errors.New("invalid upstream ZIP")
-	}
-	layout, err := inspectZIP(zr, plan.Domain, commit)
+	n, err := c.fetchArchive(ctx, sources, repo, &plan, tmp, approvedArchive)
 	if err != nil {
 		return nil, err
 	}
+	zr, err := zip.NewReader(tmp, n)
+	if err != nil {
+		return nil, config.NewError(4, "archive_invalid", plan.DownloadSource+": invalid ZIP")
+	}
+	layout, err := inspectZIP(zr, plan.Domain, commit)
+	if err != nil {
+		return nil, config.NewError(4, "archive_invalid", plan.DownloadSource+": "+err.Error())
+	}
+	plan.ConfigFlow = layout.configFlow
 	plan.LicenseURL = plan.Repository + "/blob/" + commit + "/" + layout.licenseName
 	plan.LicenseText = string(layout.license)
 	digest := sha256.Sum256(layout.license)
@@ -122,9 +119,9 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 			return nil, invalidPending
 		}
 		old, err := readRecord(existing, plan.Domain)
-		if err == nil && old.Repository == plan.Repository && old.Commit == commit {
-			plan.Installed = true
-			return plan, nil
+		if err == nil && old.Repository == plan.Repository && old.Commit == commit && old.LicenseSHA256 == plan.LicenseSHA256 &&
+			(old.ArchiveSHA256 == plan.ArchiveSHA256 || (old.ArchiveSHA256 == "" && plan.Integrity == "github-preview")) {
+			return old, nil
 		}
 		return nil, errors.New("integration destination already exists with different or unmanaged contents")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -170,7 +167,7 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 		return nil, err
 	}
 	defer dir.Close()
-	return c.activate(dir, plan)
+	return c.activate(dir, plan, true)
 }
 
 func subdir(root *os.Root, name string) (*os.Root, error) {
@@ -187,6 +184,7 @@ type zipLayout struct {
 	license       []byte
 	licenseName   string
 	noncommercial bool
+	configFlow    bool
 }
 
 func readEntry(f *zip.File, max int64) ([]byte, error) {
@@ -250,13 +248,18 @@ func inspectZIP(zr *zip.Reader, domain, commit string) (zipLayout, error) {
 		return l, err
 	}
 	var declared struct {
-		Domain  string `json:"domain"`
-		Version string `json:"version"`
+		Domain     string `json:"domain"`
+		Version    string `json:"version"`
+		ConfigFlow bool   `json:"config_flow"`
 	}
 	if json.Unmarshal(b, &declared) != nil || declared.Domain != domain || declared.Version == "" {
 		return l, errors.New("invalid or mismatched custom integration manifest")
 	}
 	inner := strings.TrimSuffix(manifest, "manifest.json")
+	l.configFlow = declared.ConfigFlow
+	if l.configFlow && files[inner+"config_flow.py"] == nil && files[inner+"config_flow/__init__.py"] == nil {
+		return l, errors.New("declared config flow module is missing")
+	}
 	l.prefix = wrapper + "/" + inner
 	// An integration inside a monorepo may have more specific terms.
 	byLower := make(map[string]*zip.File, len(files))

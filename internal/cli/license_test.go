@@ -28,10 +28,10 @@ func TestInstallUsesReviewedCommitAndLicense(t *testing.T) {
 		}
 		result := control.Envelope{OK: true}
 		if control.Bool(a, "dry_run") {
-			result.Data = map[string]string{"commit": commit, "license_text": license, "license_url": "https://example.invalid/license", "license_sha256": "test-digest", "notice": "Non-commercial use"}
+			result.Data = map[string]string{"commit": commit, "license_text": license, "license_url": "https://example.invalid/license", "license_sha256": "test-digest", "notice": "Non-commercial use", "archive_sha256": "test-archive", "download_source": "mirror-1"}
 		} else {
 			writes.Add(1)
-			if !control.Bool(a, "yes") || a["approved_commit"] != commit || a["approved_license_sha256"] != "test-digest" {
+			if !control.Bool(a, "yes") || a["approved_commit"] != commit || a["approved_license_sha256"] != "test-digest" || a["approved_archive_sha256"] != "test-archive" {
 				t.Error("write was not bound to reviewed terms")
 			}
 		}
@@ -61,7 +61,7 @@ func TestInstallUsesReviewedCommitAndLicense(t *testing.T) {
 		}
 		var stderr bytes.Buffer
 		_, exit := execute(context.Background(), v, strings.NewReader(""), &stderr, false)
-		if !strings.Contains(stderr.String(), license) || !strings.Contains(stderr.String(), "example.invalid/license") {
+		if !strings.Contains(stderr.String(), license) || !strings.Contains(stderr.String(), "example.invalid/license") || !strings.Contains(stderr.String(), "mirror-1") {
 			t.Fatal("missing original terms")
 		}
 		if approved && (exit != 0 || writes.Load() != 1) || !approved && (exit != 3 || writes.Load() != 0) {

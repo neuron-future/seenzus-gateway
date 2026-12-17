@@ -1,0 +1,67 @@
+# 社区集成镜像与首次安装
+
+## 受信任的目录
+
+网关离线搜索内置索引和数据根目录的 `catalog.json`。镜像管理员应先独立核对 GitHub 仓库、提交和许可证，从可信渠道获取该提交的原始 codeload ZIP，审查内容后计算整个 ZIP 的 SHA-256，再通过受控配置渠道分发目录。下载端不会相信镜像自行返回的摘要。掌握目录写权限的人可以选择要执行的代码，请保护目录和备份。
+
+以下均为占位值。一个域对应一个当前版本。发布新版本时同时更换 `version` 和 `archive_sha256`，保留旧清单供核对。已有安装不能原地覆盖。
+
+```json
+{
+  "integrations": [{
+    "domain": "fixture_light",
+    "name": "Fixture Light",
+    "repository": "https://github.com/example/fixture",
+    "version": "0123456789abcdef0123456789abcdef01234567",
+    "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "license": "Review upstream LICENSE",
+    "noncommercial": true
+  }]
+}
+```
+
+- 配置 `archive_sha256` 时，必须填写 64 位小写十六进制摘要和完整的 40 位提交。不能用请求覆盖此域的仓库或提交。镜像按原始字节保存 ZIP，重新压缩、修改文件顺序或重新生成归档都可能改变摘要。遇到变化应重新审查，不能自动更新摘要。
+- 旧目录、未锁包的内置社区条目和自定义 `--repository https://github.com/owner/repo --ref <ref>` 仍可直连 GitHub。首次预览只信任官方 HTTPS 响应，确认时重验整个预览包。这种模式标为 `github-preview`，没有独立的发布方校验。需要独立信任锚时，使用锁包目录和仅镜像模式。原有小米、美的 HEAD 条目须用可信目录覆盖后才会走镜像。
+- 内置域、`seenzus_bridge`、`seenzus_loader` 保留。安装只解压目标集成，保留许可证原文、单独的许可证摘要与非商用提示。小米的限制标记不能被目录关闭。网关不分发第三方集成，镜像运营方还需单独确认再分发许可。
+
+## 下载源与确认
+
+在守护进程环境中设置 `SEENZUS_GATEWAY_COMMUNITY_SOURCES`。独立 Compose 的 `compose.full.yml` 也把该变量传给控制面。运行中的守护进程不会继承其他终端刚设置的环境变量。
+
+| 值 | 行为 |
+| --- | --- |
+| 未设置、空值或 `github` | 官方 GitHub，非提交引用通过 Git Smart HTTP 解析 |
+| `https://mirror.example.invalid/community,github` | 锁包条目优先镜像，可用性故障时再尝试 GitHub。无锁包的条目只用 GitHub |
+| `https://mirror.example.invalid/community` | 只用该镜像，无锁包则在联网前拒绝 |
+
+最多四个逗号分隔的来源，按顺序尝试。自建镜像和显式配置的其他服务使用相同契约，必须支持 `GET <base>/<owner>/<repo>/zip/<commit>`，以 HTTP 200 直接返回原始 ZIP。只接受无凭据、查询参数和片段的 HTTPS 基址。不要在路径里放秘密。仓库名和提交会发往选定的服务。
+
+连接失败、收到响应头前超时、404、408、429 和 5xx 可尝试下一来源。禁止重定向。收到 200 后，HTML、读包中断、包超过 64 MiB、摘要不符、ZIP 路径或提交非法等都会停止安装。单次请求上限 90 秒，引用解析上限 25 秒。解压目标上限 192 MiB，仓库最多 30000 项。
+
+```sh
+seenzus-gateway integration install fixture_light --dry-run --json
+seenzus-gateway integration install fixture_light
+```
+
+命令行会显示预览来源、包摘要及原始条款。确认时再次下载并验证提交、整包和许可证。HTTP 客户端需遵循[确认协议](CONTROL_API.md)。安装记录位于 `engine/custom_components/<domain>/.seenzus-gateway-install.json`。其中 `download_source` 为 `github` 或 `mirror-序号-指纹`，指纹取去尾斜杠的 HTTPS 基址 SHA-256 前 12 位。记录的 `integrity` 为 `catalog` 或 `github-preview`。镜像和官方源使用同一可信摘要。
+
+## 何时重启
+
+新建的受管配置随 Go 程序安装 `seenzus_loader`。它只向 HA 管理员提供按域重扫的 WebSocket 命令。新域声明 `config_flow` 时，网关在原子发布后请求刷新自定义集成缓存及该域翻译，并用 `GET /api/config/config_entries/flow_handlers` 核实可见性。不会为探测额外创建配置流。发现成功不保证第三方依赖可安装、配置流代码无误或云端登录成功。
+
+没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后仍需验证可见性。激活失败保留安装记录和 pending 标记，重新预览并确认原提交即可离线重试。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
+
+网关保留既有 `engine/configuration.yaml`。旧受管实例可在获准的维护窗口核对同版本源码，将 [seenzus_loader](../internal/engine/seenzus_loader) 下的两个文件放入空的 `engine/custom_components/seenzus_loader/`，在 YAML 顶层添加 `seenzus_loader:` 并重启一次。避免覆盖同名内容。外部引擎仍由其管理员控制重启，网关不接管其生命周期。
+
+实现参考 HA Core [2026.12.1](https://github.com/home-assistant/core/blob/2026.12.1/homeassistant/components/marketplace/repositories/integration.py) 和 [2026.12.2](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/marketplace/repositories/integration.py) 的 Marketplace。重扫依赖进程内 Python 接口，升级引擎时需重新验证。可从仓库根目录执行以下隔离夹具，使用本地引擎、临时目录和合成域。
+
+```sh
+docker run --rm --pull never --network none --read-only --tmpfs /tmp \
+  --mount "type=bind,src=$PWD/internal/engine/seenzus_loader,dst=/loader,readonly" \
+  --mount "type=bind,src=$PWD/engine/verify_discovery.py,dst=/check.py,readonly" \
+  --entrypoint python seenzus-gateway-engine:2026.12.1 /check.py
+```
+
+## Python 依赖
+
+受管启动可设置 `SEENZUS_GATEWAY_UV_INDEX_URL=https://packages.example.invalid/simple`。Go 在 Compose 的 up 和 run 中把它作为 `UV_INDEX_URL` 传入，优先于继承值。自行运行 Compose 时直接设置 `UV_INDEX_URL`。默认仍为 `https://pypi.org/simple`。选用经审核、无凭据的国内 HTTPS 索引，在下次创建或重建容器时生效。只切换索引，不增加备用索引、跳过 TLS 或改变上游依赖约束和现有包校验。社区 ZIP 的摘要不覆盖 Python 依赖。

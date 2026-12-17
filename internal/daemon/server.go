@@ -137,11 +137,15 @@ func (s *Server) start(ctx context.Context) error {
 
 // CLI and web confirmations already hold gate exclusively. Once published,
 // finish activation even if the browser disconnects, bounded by daemon lifetime.
-func (s *Server) activateIntegration() error {
+func (s *Server) activateIntegration(a catalog.Activation) error {
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Minute)
 	defer cancel()
 	s.client.ServiceMu.Lock()
 	defer s.client.ServiceMu.Unlock()
+	return activatePublished(ctx, a, s.client, s.restartIntegrationEngine)
+}
+
+func (s *Server) restartIntegrationEngine(ctx context.Context) error {
 	resync := s.pool.RestartBarrier()
 	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
 		return err

@@ -118,6 +118,12 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		cmd.Dir = c.Deploy
 	}
 	cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_MANAGED_ENGINE="+image, "SEENZUS_GATEWAY_DATA_DIR="+filepath.ToSlash(c.Root), "SEENZUS_GATEWAY_PORT="+strconv.Itoa(c.EnginePort), "SEENZUS_GATEWAY_MQTT_PORT="+strconv.Itoa(c.BrokerPort))
+	if index := os.Getenv("SEENZUS_GATEWAY_UV_INDEX_URL"); index != "" && len(args) != 0 && (args[0] == "up" || args[0] == "run") {
+		if !config.PublicBaseURL(index) {
+			return "", config.NewError(2, "invalid_index", "SEENZUS_GATEWAY_UV_INDEX_URL must be a credential-free HTTPS index.")
+		}
+		cmd.Env = append(cmd.Env, "UV_INDEX_URL="+index)
+	}
 	if owner != "" {
 		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
 	}
@@ -259,12 +265,15 @@ func (c *Client) prepareTemplate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := prepareDiscovery(filepath.Dir(path)); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".seenzus-gateway-template-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = io.WriteString(tmp, source+"\nhistory:\n")
+	_, err = io.WriteString(tmp, source+"\nhistory:\nseenzus_loader:\n")
 	if err == nil {
 		err = tmp.Sync()
 	}
