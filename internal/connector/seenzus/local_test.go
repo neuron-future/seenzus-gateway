@@ -29,7 +29,7 @@ type localPool struct {
 func (p *localPool) View() (pool.Snapshot, <-chan struct{}) {
 	return pool.Snapshot{Ready: true, Devices: []pool.Device{{Entities: []pool.Entity{{ID: "switch.fixture", Available: !p.offline}}}}}, nil
 }
-func (p *localPool) PrepareControl(domain, service string, body object) (func(context.Context) (any, error), error) {
+func (p *localPool) PrepareControl(domain, service string, body object, person bool) (func(context.Context) (any, error), error) {
 	if domain != "switch" || service != "turn_on" || len(body) != 1 || body["entity_id"] != "switch.fixture" {
 		return nil, invalid()
 	}

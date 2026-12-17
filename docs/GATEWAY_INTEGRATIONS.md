@@ -23,4 +23,36 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 
 上游当前只提供 domain 级的 start，没有用于选择已有账号的 entry ID 或专门的 reauth 指令。重新授权已有账号仍需通过本地界面完成。这里不提供任意仓库安装、移除、服务管理或任意引擎请求。不在契约内的表单会终止远端流程。
 
+## 本人操作标记
+
+网关默认把远程控制当作 AI 的操作，[高风险操作](ARCHITECTURE.md#高风险操作)一律拦截。只有 seenzus 的服务端标明“用户在 seenzus 界面上亲手点按”，才放行这几类动作。
+
+| 项 | 约定 |
+| --- | --- |
+| 字段 | `initiator` |
+| 取值 | 字符串 `"user_direct"`，区分大小写，只有这一个值 |
+| 默认 | 字段缺失、值不认识或类型不对，都按 AI 处理 |
+
+**什么时候可以带。** 只有用户亲手点按界面上的控制时才带。对话里的 AI 即使按用户的明确要求去做，也不能带。自动化、联动、定时任务和没有真人点按的接口调用也不能带。服务端不能从已有的用户身份或权限字段推出这个标记，要在处理点按的接口里单独设置。AI 工具的参数里不要出现这个字段。
+
+**位置一，MQTT 设备控制消息。** 放在信封顶层，和 `method`、`path` 并列，只用于 `/api/services/{domain}/{service}`：
+
+```json
+{"msgId":"…","method":"POST","path":"/api/services/lock/unlock","operationKey":"…","initiator":"user_direct","body":{"entity_id":"lock.front"}}
+```
+
+写在 `body` 里不生效，指令会因参数不符被拒绝。`/api/seenzus/` 下的管理消息字段数量固定，不能加。网关只在官方环境配对、来源完整并使用 `mqtts` 或 `wss` 的绑定上认这个标记，手动填写 Broker 的绑定不认。
+
+**位置二，局域网授权。** 放在每个目标的 `ticket` 载荷里，和 `userId`、`entityId`、`service` 并列。不能加到授权的 body、目标对象或 App 的局域网请求上。只有这份授权只给界面上的手动开关使用时才能带。
+
+**放行范围。** 标记只放行高风险操作。动作白名单、设备范围、参数检查、去重和状态回读照旧。
+
+**被拦时的回执。** 指令没有发给设备，按未执行处理，不要自动重试。局域网里对应的 `outcome` 是 `rejected`。
+
+```json
+{"success":false,"status":403,"error":"manual_action_required","data":{"message":"这个操作请在设备上或原来的 App 里完成。"}}
+```
+
+**版本兼容。** 旧网关忽略这个字段，行为不变。新网关遇到不带标记的旧服务端，会把用户在 App 里的开锁和调空调也拦下。所以服务端先加标记，网关再发版。
+
 路径中的 `{v2Namespace}` 指 `internal/connector/seenzus/gateway.go` 定义的固定四字节 ASCII 标识（十六进制 6d 6f 74 65），与配对 URI 的 scheme 相同。

@@ -54,6 +54,12 @@ The gateway does not include an AI model. Your own AI agent handles the conversa
 **Which brands are supported?**
 Ask your AI to search for your device. If it shows up, you can try connecting it. Results vary by model and region, and we cannot promise that every device works.
 
+**Can the AI unlock a door, open gas or set the air conditioner?**
+No. The gateway stops an AI from unlocking locks, opening gas equipment and controlling air conditioners or heating equipment. Do these on the device or in its original app. An AI can still lock, switch off and read states.
+
+> [!WARNING]
+> **The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch.** It goes by device type and name. If a socket called "Living room socket" feeds a heater, an AI can still switch it on. Keep such equipment off the gateway, or put a word like "heater" or "gas" in its name. An AI that can run commands on this computer has broad access, and the gateway cannot stop it from going around the gateway.
+
 **Do I have to tell the AI my password?**
 No. You log in on a local page. Keep passwords out of the conversation.
 
@@ -91,7 +97,7 @@ The gateway stops. To keep it running, install it on something that stays on, su
 1. seenzus Gateway is an independent open-source project. It is not affiliated with, partnered with or endorsed by any device brand, platform or third-party open-source project. Names and trademarks belong to their respective owners.
 2. You connect and authorize your own devices and accounts. Make sure you have the right to use them and follow the terms of the services involved.
 3. Compatibility depends on the device model, your region and the service provider. Features may change or stop working when a provider changes its service.
-4. Do not rely on it as the only means for security, medical, fire safety or other critical purposes. Keep the original manual controls for locks, gas and heating devices.
+4. Do not rely on it as the only means for security, medical, fire safety or other critical purposes. Keep the original manual controls for locks, gas and heating devices. The limits on AI go by device type and name and cannot recognize every device.
 5. The software is provided as is, without warranty of any kind, express or implied. See [LICENSE](LICENSE) for the terms, and [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.txt) for third-party components and their licenses.
 
 ## License

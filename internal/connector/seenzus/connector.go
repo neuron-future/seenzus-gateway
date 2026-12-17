@@ -24,7 +24,7 @@ const bindingFile = "seenzus-binding.json"
 type devicePool interface {
 	View() (pool.Snapshot, <-chan struct{})
 	Do(context.Context, string, map[string]any) (any, error)
-	PrepareControl(string, string, map[string]any) (func(context.Context) (any, error), error)
+	PrepareControl(string, string, map[string]any, bool) (func(context.Context) (any, error), error)
 }
 
 // UpdateSource deliberately accepts no parameters from the broker. Wake

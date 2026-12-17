@@ -344,7 +344,7 @@ func (p *Pool) liveTargets(ctx context.Context, ids []string, expected map[strin
 }
 
 func (p *Pool) call(ctx context.Context, domain, service string, body object, dry bool, selected *Entity) (any, error) {
-	plan, err := p.prepare(domain, service, body, selected)
+	plan, err := p.prepare(domain, service, body, selected, byPerson(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -356,8 +356,9 @@ func (p *Pool) call(ctx context.Context, domain, service string, body object, dr
 
 // PrepareControl pins the selected registry records before the connector records
 // its operation claim. A reassignment while claiming cannot select a new device.
-func (p *Pool) PrepareControl(domain, service string, body object) (func(context.Context) (any, error), error) {
-	plan, err := p.prepare(domain, service, body, nil)
+// byPerson reports that the connector verified a person's own action.
+func (p *Pool) PrepareControl(domain, service string, body object, byPerson bool) (func(context.Context) (any, error), error) {
+	plan, err := p.prepare(domain, service, body, nil, byPerson)
 	if err != nil {
 		return nil, err
 	}
@@ -380,11 +381,17 @@ type controlPlan struct {
 	ids             []string
 	expected        map[string]Entity
 	body            object
+	byPerson        bool
 }
 
-func (p *Pool) prepare(domain, service string, body object, selected *Entity) (*controlPlan, error) {
+func (p *Pool) prepare(domain, service string, body object, selected *Entity, byPerson bool) (*controlPlan, error) {
 	fields, ok := services[domain][service]
 	if !ok {
+		// Some restricted equipment has no supported action at all. An agent
+		// still gets the answer that tells the user what to do.
+		if (domain == "water_heater" || domain == "valve") && !byPerson && !switchesOff(service, body) {
+			return nil, manualOnly()
+		}
 		return nil, config.NewError(1, "forbidden", "service is outside the device control policy")
 	}
 	allowed := words(fields)
@@ -410,6 +417,13 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity) (*
 		}
 	}
 	ids = targets
+	if !byPerson {
+		for _, e := range before {
+			if !agentMay(domain, service, body, e) {
+				return nil, manualOnly()
+			}
+		}
+	}
 	scopedBody := object{}
 	for k, v := range body {
 		scopedBody[k] = v
@@ -424,7 +438,7 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity) (*
 		scopedBody["color_temp_kelvin"] = int(kelvin)
 	}
 	scopedBody["entity_id"] = ids
-	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody}, nil
+	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody, byPerson: byPerson}, nil
 }
 
 func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, error) {
@@ -440,6 +454,17 @@ func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, err
 	before, err := p.liveTargets(ctx, ids, plan.expected)
 	if err != nil {
 		return nil, err
+	}
+	if !plan.byPerson {
+		// A rename or a new sibling entity since prepare can add a risk. The
+		// live read has no sibling states, so keep what the pool already knew.
+		for _, id := range ids {
+			e := before[id]
+			e.risk |= plan.expected[id].risk
+			if !agentMay(domain, service, scopedBody, e) {
+				return nil, manualOnly()
+			}
+		}
 	}
 	if receipt != nil {
 		*receipt = nil

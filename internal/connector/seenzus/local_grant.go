@@ -82,16 +82,18 @@ func (a localAction) allowed(entity string) bool {
 		strings.HasPrefix(entity, domain+".") && len(entity) > len(domain)+1
 }
 
-// The ticket is an opaque receipt for seenzus, never a source of authority.
-// Check its scope before accepting a mapping. Only the issuer knows the HMAC key.
-func (g *localLease) ticketUser(b Binding, ticket, entity, service string) string {
+// The ticket is a receipt for seenzus. Check its scope before accepting a
+// mapping. Only the issuer can check its signature, so trust here comes from the
+// authenticated grant that carries it. The second result reports the mark for a
+// person's own press. It lifts the limits for agents and grants nothing else.
+func (g *localLease) ticketUser(b Binding, ticket, entity, service string) (string, bool) {
 	payload, sig, ok := strings.Cut(ticket, ".")
 	if !ok || len(ticket) > 4096 || len(sig) != 43 {
-		return ""
+		return "", false
 	}
 	mac, err := base64.RawURLEncoding.DecodeString(sig)
 	if err != nil || len(mac) != 32 {
-		return ""
+		return "", false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	var claim struct {
@@ -102,9 +104,14 @@ func (g *localLease) ticketUser(b Binding, ticket, entity, service string) strin
 		claim.AccountID != b.WorldID || claim.SourceID != b.SourceID || claim.BridgeID != b.BridgeID ||
 		claim.EntityID != entity || claim.Service != service || claim.IssuedAt != g.issuedAt ||
 		claim.ExpiresAt != g.expiresAt || !localID(claim.UserID) {
-		return ""
+		return "", false
 	}
-	return claim.UserID
+	// Struct decoding ignores case. The mark must match exactly.
+	var fields object
+	if json.Unmarshal(raw, &fields) != nil {
+		return "", false
+	}
+	return claim.UserID, fields[initiatorField] == initiatorUser
 }
 
 func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
@@ -146,7 +153,7 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		if len(t) != 5 || !a.allowed(entity) {
 			return nil
 		}
-		owner := grant.ticketUser(b, ticket, entity, a.service)
+		owner, person := grant.ticketUser(b, ticket, entity, a.service)
 		if owner == "" || user != "" && owner != user {
 			return nil
 		}
@@ -157,7 +164,7 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		// Freeze the entity registry identity at grant issuance. PrepareControl
 		// rechecks it against live engine registries at execution time.
 		domain, service, _ := strings.Cut(a.service, ".")
-		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity})
+		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity}, person)
 		if err != nil {
 			execute = nil
 		}

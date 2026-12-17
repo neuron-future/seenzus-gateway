@@ -136,7 +136,7 @@ func TestBrokerIdentitySeparatesAuthoritiesAndPreservesLegacyConflicts(t *testin
 	}
 }
 
-func (p *countedSwitch) PrepareControl(domain, service string, body object) (func(context.Context) (any, error), error) {
+func (p *countedSwitch) PrepareControl(domain, service string, body object, person bool) (func(context.Context) (any, error), error) {
 	if _, err := p.Call(context.Background(), domain, service, body, true); err != nil {
 		return nil, err
 	}

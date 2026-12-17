@@ -42,6 +42,7 @@ type Entity struct {
 	LastUpdated string `json:"last_updated,omitempty"`
 	registryID  string
 	indirect    bool
+	risk        risk
 	track       string
 }
 type Device struct {
@@ -202,6 +203,7 @@ func build(registry, devices, configs, states any, version string) dataset {
 	dr := index(entries(devices), "id")
 	cr := index(entries(configs), "entry_id")
 	sr := index(entries(states), "entity_id")
+	risks := deviceRisks(registry, sr)
 	sources := map[string]Source{}
 	for id, c := range cr {
 		domain := str(c["domain"])
@@ -231,6 +233,7 @@ func build(registry, devices, configs, states any, version string) dataset {
 		e := Entity{ID: id, registryID: str(r["id"]), StableID: first(str(r["id"]), str(r["unique_id"])), DeviceID: did, Domain: strings.SplitN(id, ".", 2)[0], Source: src, AreaID: first(str(r["area_id"]), str(d["area_id"]))}
 		e.MainFeature = r["has_entity_name"] == true && r["name"] == nil
 		e = withState(e, s)
+		e.risk = entityRisk(risks[did], r, d, s)
 		e.Name = first(str(r["name"]), str(r["original_name"]), str(e.Attributes["friendly_name"]), id)
 		data.entities[id] = e
 		dev, ok := data.devices[did]

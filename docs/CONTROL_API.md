@@ -83,6 +83,18 @@ seenzus-gateway uses the unmodified HA Core REST service API. Its entity selecto
 
 For light control, `color_temp` is measured in mireds. seenzus-gateway sends `color_temp_kelvin = round(1000000 / color_temp)` and confirms the Kelvin state attribute within 1 K. Specify one temperature unit per request.
 
+### Actions an agent cannot run
+
+The gateway refuses an agent's request to unlock or open a lock, to open gas equipment, or to control air conditioners, thermostats and other heating equipment. Locking, switching off and reading states remain available. The check runs on the server for every target, also with `dry_run`. Type, name, model and the other entities on the same device decide whether a switch, fan, cover, number or select belongs to such equipment. **A gas or heating appliance behind an ordinary socket or switch is not recognized.**
+
+`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. The dashboard's signed-in browser session counts as a person. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
+
+```json
+{"ok": false, "error": {"code": "manual_action_required", "message": "这个操作请在设备上或原来的 App 里完成。", "suggestion": "Tell the user to do this on the device or in its original app. Do not retry or use another command."}}
+```
+
+The message is meant for the user and says “Please do this on the device or in its original app.” The full rules are in the [architecture notes](ARCHITECTURE.md#高风险操作), and the mark that seenzus sends for a person's own press is in [gateway integrations](GATEWAY_INTEGRATIONS.md#本人操作标记).
+
 ### MCP and browser authorization
 
 `seenzus-gateway mcp serve` uses newline-delimited JSON-RPC over stdio. The same tools are available at the daemon's authenticated `/mcp` endpoint. Use `seenzus-gateway mcp config --client codex --transport stdio` or the [agent guide](../SKILL.md) for client setup. Backup restore is available to an operator in the CLI and dashboard.
