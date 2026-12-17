@@ -37,12 +37,22 @@ Go 守护进程通过本地 REST 和 WebSocket 访问 `seenzus-gateway-engine`�
 | 接口 | 契约 |
 |---|---|
 | 常用命令 | `seenzus-gateway up/down/status/doctor`，`seenzus-gateway mcp serve/config` |
-| 资源命令 | integration（search/install/connect/list/reauth/remove）、service（list/enable/disable/logs）、device（list/get/history/call）、connector（bind seenzus/status/unbind）、backup（create/list/restore）、target（add/use/list/remove） |
+| 资源命令 | integration（search/install/connect/list/reauth/remove）、service（list/enable/disable/logs）、device（list/get/history/call）、connector（bind seenzus/status/unbind/dismiss）、backup（create/list/restore）、target（add/use/list/remove） |
 | 脚本调用 | 非 TTY 或 `--json` 输出 JSON，stdout 放数据、stderr 放进度。`--target` 选择网关，`--fields`、`--limit` 限制输出；写入支持 dry-run，凭据从 stdin 或受限文件读入。退出码 0/1/2/3/4 对应成功、运行失败、参数错误、等待授权、服务未就绪。 |
 
 MCP 支持 stdio 与 Streamable HTTP `/mcp`。远程访问要求认证；`--read-only` 由服务端执行。五个读工具为 `seenzus_gateway_get_status`、`seenzus_gateway_search_integrations`、`seenzus_gateway_list_devices`、`seenzus_gateway_get_device`、`seenzus_gateway_get_device_history`。四个写工具为 `seenzus_gateway_control_device`、`seenzus_gateway_connect_integration`、`seenzus_gateway_set_service`、`seenzus_gateway_configure_connector`。删除集成和恢复备份默认留在需确认的本地管理界面。工具声明读写属性与适用边界，并返回可操作的错误信息。
 
 静态 Web 资源由 Go 嵌入。主页面聚合健康、账号、服务与设备详情，异常旁提供恢复入口；独立授权页专注当前会话。调用方可通过 CLI 或 MCP 接入，无需开启浏览器仪表盘。
+
+### 连接 seenzus 的提示
+
+连接 seenzus 是可选的，不影响本地查看和控制。提示只出现在三处：
+
+- 第一台设备接好后，授权会话的完成结果带一次 `suggestion`，由 AI 转告用户。已连接、已提示或已谢绝时不带。
+- 仪表盘的 seenzus 连接器面板里有常驻入口，没有弹窗。
+- 用户想要定时、联动、在外面控制或多人共用时，AI 说明网关做不到，并给出 seenzus 的地址。
+
+用户谢绝后，AI 调用 `connector dismiss`，`config.json` 记下 `seenzus_tip: "declined"`，连接器状态里的 `suggest` 变为 `false`，恢复备份也不会清掉。链接只带固定的 `source=gateway`，不含任何用户、设备或网关信息。
 
 ### 高风险操作
 

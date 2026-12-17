@@ -108,13 +108,13 @@ try {
       await shot("agent-guide");
       await click("Agent / MCP 接入");
       await page.getByRole("heading", { name: "MCP 接入" }).waitFor();
-      await click("绑定 seenzus");
-      await page.getByRole("button", { name: "生成配对链接" }).waitFor();
+      await click("连接 seenzus");
+      await page.getByRole("button", { name: "确认连接" }).waitFor();
       assert.equal(starts, 0);
       assert.equal(await page.locator(".pair-card .paste-form, .pair-card .mode-choice, .pair-card .advanced").count(), 0);
       await page.locator(".pair-card").screenshot({ path: path.join(out, "pair-default.png") });
       assert.equal(await page.locator(".pair-card .presets button").count(), 2);
-      await click("生成配对链接");
+      await click("确认连接");
       await page.getByRole("img", { name: "配对授权二维码" }).waitFor();
       assert.equal(starts, 1);
       await page

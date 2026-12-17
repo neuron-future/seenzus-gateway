@@ -552,10 +552,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // keepOperatorChoices never imports a backup's update source, unattended
-// policy, engine image or choice of deferred integrations.
+// policy, engine image or choice of deferred integrations. It does not bring
+// back a suggestion that the user has seen or declined.
 func keepOperatorChoices(restored *config.Settings, current config.Settings) {
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
 	restored.OfferDeferred = current.OfferDeferred
+	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
+		restored.SeenzusTip = current.SeenzusTip
+	}
 }
 
 // searchNote explains a result list that leaves out a withheld integration.

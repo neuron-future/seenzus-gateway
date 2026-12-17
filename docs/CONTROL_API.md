@@ -142,6 +142,10 @@ Use `reject` to discard the proposal. The approval ID identifies that specific c
 
 Relay pairing uses Device Flow. Open the QR link on a phone or in a browser. seenzus-gateway polls the same service, validates the single-use authorization and prepares a private candidate. Sync starts only after the server confirms the commit. During an outage, `pending_commit` remains true until confirmation, rejection or expiry. Direct relay commits survive restarts. A claimed browser authorization (`--out-of-band`) requires its original session to stay active. If authorization expires or the result is lost, generate a fresh invitation. Only select `--callback-scope local` or `--callback-scope lan` when explicitly using the legacy callback flow.
 
+### Suggesting seenzus
+
+Connecting seenzus is optional. The first completed integration that brings a device adds a one-time `suggestion` with a `message` and `links` to its session result. `seenzus-gateway connector status` reports `suggest: false` once the gateway is bound or the user has declined. Record a refusal with `seenzus-gateway connector dismiss`, or with `seenzus_gateway_configure_connector` and `action: "dismiss"`. Local control does not depend on it.
+
 ### Deferred integrations
 
 A release can hold back integrations. Search leaves them out. A query that names one returns the error code `integration_unavailable`, or `warnings` (MCP `note`) next to the remaining matches. Connecting or installing one returns the same code with HTTP 400 and CLI exit code 2. Existing entries still list, control, reauthorize and remove as before. To offer them on one gateway, its operator stops it, sets `"offer_deferred_integrations": true` in `config.json` and starts it again. No API, browser, MCP or remote call can change this setting, and restoring a backup keeps the current value. See `internal/availability` for the list.

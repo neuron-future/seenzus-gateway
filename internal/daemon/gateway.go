@@ -215,7 +215,8 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			if len(args) != 1 || control.Str(args, "session_id") == "" {
 				return nil, invalidArgs()
 			}
-			return s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			result, e := s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			return s.suggestSeenzus(ctx, result), e
 		}
 
 		if action == "submit" {
@@ -229,7 +230,7 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			}
 			result, e := s.sessions.SubmitAgent(ctx, p.id, input)
 			s.audit.record(source, "auth", "submit", e)
-			return result, e
+			return s.suggestSeenzus(ctx, result), e
 		}
 		if action != "start" {
 			return nil, invalidArgs()

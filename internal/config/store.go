@@ -41,6 +41,9 @@ type Settings struct {
 	// Only a local edit of config.json sets this. No API, agent, remote
 	// command or restored backup can.
 	OfferDeferred bool `json:"offer_deferred_integrations,omitempty"`
+	// SeenzusTip records that the one-time suggestion to connect seenzus was
+	// shown, or that the user declined it.
+	SeenzusTip string `json:"seenzus_tip,omitempty"`
 	// A restored gateway can have companions running with the engine stopped.
 	ResumeServices []string `json:"resume_services,omitempty"`
 }

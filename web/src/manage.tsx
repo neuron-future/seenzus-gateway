@@ -305,7 +305,7 @@ export function AccessPanel({
                 : connector.machine_name || tr("本机网关", "Local gateway")}
             </strong>
             <small>
-              {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("将本机设备接入 seenzus", "Connect local devices to seenzus")}
+              {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("可选，用于远程控制、自动化和成员共享", "Optional. For control while away, automations and sharing with members")}
             </small>
             {connector.bound && (
               <small>
@@ -343,7 +343,7 @@ export function AccessPanel({
                 onClick={() => setPairing((v) => !v)}
                 aria-expanded={pairing}
               >
-                {pairing ? tr("收起配对", "Hide pairing") : tr("绑定 seenzus", "Pair with seenzus")}{" "}
+                {pairing ? tr("收起配对", "Hide pairing") : tr("连接 seenzus", "Connect seenzus")}{" "}
                 <ChevronRight size={14} />
               </button>
             ))}
@@ -351,6 +351,7 @@ export function AccessPanel({
         {pairing && !connector.bound && admin && (
           <PairPanel
             machineName={connector.machine_name}
+            close={() => setPairing(false)}
             bound={() => {
               setPairing(false);
               refresh();

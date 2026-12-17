@@ -57,6 +57,24 @@ function brokerLabel(value?: string) {
     return "—";
   }
 }
+// Keep this list in step with the catalog, states and presence that the
+// connector publishes.
+export function SyncScope() {
+  return (
+    <details>
+      <summary>{tr("查看同步范围", "See what is synced")}</summary>
+      <p>{tr(
+        "会同步：所有已接入设备的名称、厂商、型号、所在区域、当前状态和读数；各接入账号的名称，里面可能有登录名；网关的机器名称、版本、在线情况和局域网地址。",
+        "Synced: the name, manufacturer, model, area, current state and readings of every connected device; the title of each connected account, which may contain a login name; and the gateway's machine name, version, online status and local network address.",
+      )}</p>
+      <p>{tr(
+        "不会上传：本机保存的历史记录，和你在本机页面填写的账号密码。如果你在 seenzus 里接入新账号，那次填写的登录信息会经过 seenzus 传到网关。",
+        "Not uploaded: the history kept on this machine and the logins you enter on this gateway's pages. If you connect a new account from within seenzus, the login details you enter there pass through seenzus to the gateway.",
+      )}</p>
+      <p>{tr("连接以后，你可以在 seenzus 里控制这些设备。随时可以解除绑定。", "Once connected, you can control these devices from seenzus. You can unpair at any time.")}</p>
+    </details>
+  );
+}
 function PairReview({
   ticket,
   busy,
@@ -101,20 +119,21 @@ function PairReview({
               </div>
             ))}
           </dl>
+          <SyncScope />
           <div class="actions">
             <button
               class="primary"
               disabled={busy || !ticket.approval_id}
               onClick={() => decide(true)}
             >
-              {tr("批准此连接", "Approve connection")}
+              {tr("确认连接", "Confirm connection")}
             </button>
             <button
               class="btn"
               disabled={busy || !ticket.approval_id}
               onClick={() => decide(false)}
             >
-              {tr("拒绝", "Reject")}
+              {tr("暂不连接", "Not now")}
             </button>
           </div>
         </>
@@ -129,9 +148,11 @@ function PairReview({
 export function PairPanel({
   machineName,
   bound,
+  close,
 }: {
   machineName?: string;
   bound: () => void;
+  close: () => void;
 }) {
   const presets = [
     ["cn", tr("国内正式", "China"), "app.seenzus.cn"],
@@ -424,22 +445,27 @@ export function PairPanel({
           </div>
         </div>
       ) : null}
+      {!qr && <SyncScope />}
       <div class="actions">
         <button
           class={qr ? "btn" : "primary"}
           disabled={busy}
           onClick={start}
         >
-          <RefreshCw size={15} />
-          {busy ? tr("处理中…", "Working…") : qr || existing ? tr("重新生成", "Regenerate") : tr("生成配对链接", "Generate pairing link")}
+          {(qr || existing) && <RefreshCw size={15} />}
+          {busy ? tr("处理中…", "Working…") : qr || existing ? tr("重新生成", "Regenerate") : tr("确认连接", "Confirm connection")}
         </button>
-        {qr && (
+        {qr ? (
           <button
             class="btn"
             disabled={busy}
             onClick={() => void run("relay", "cancel")}
           >
             {tr("取消配对", "Cancel pairing")}
+          </button>
+        ) : (
+          <button class="btn" onClick={close}>
+            {tr("暂不连接", "Not now")}
           </button>
         )}
       </div>

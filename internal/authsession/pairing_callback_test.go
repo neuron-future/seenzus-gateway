@@ -95,7 +95,7 @@ func TestPairingCallbackSingleUseAcrossAdministrators(t *testing.T) {
 		t.Fatal("desktop could not observe completion")
 	}
 	public, e := m.Status("owner", p.SessionID)
-	if e != nil || public.State != "completed" {
+	if e != nil || public.State != "completed" || public.Connected {
 		t.Fatal("agent did not observe completion")
 	}
 	assertHidden(t, public, state, "valid-code", "private-value", "example.invalid")

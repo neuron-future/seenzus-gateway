@@ -92,10 +92,11 @@ func (e *deviceEngine) sent() string {
 	return strings.Join(e.posts, " ")
 }
 
-func TestManualActionsAtEveryLocalEntry(t *testing.T) {
-	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off"}}
+// deviceFixture serves the fake engine's devices through a running pool.
+func deviceFixture(t *testing.T, fake *deviceEngine) (*Server, config.Auth) {
+	t.Helper()
 	engineHTTP := httptest.NewServer(fake)
-	defer engineHTTP.Close()
+	t.Cleanup(engineHTTP.Close)
 	s, a := entryFixture(t)
 	if err := config.Update(s.root, func(c *config.Settings) {
 		c.EnginePort = engineHTTP.Listener.Addr().(*net.TCPAddr).Port
@@ -108,15 +109,15 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	if err := s.reset(); err != nil {
 		t.Fatal(err)
 	}
-	defer s.sessions.Close()
-	ctx, stop := context.WithCancel(t.Context())
+	t.Cleanup(func() { s.sessions.Close() })
+	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); s.pool.Run(ctx) }()
-	defer func() { stop(); <-done }()
+	t.Cleanup(func() { stop(); <-done })
 	for until := time.Now().Add(10 * time.Second); ; {
 		v, changed := s.pool.View()
-		if v.Ready && len(v.Devices) == 3 {
-			break
+		if v.Ready && len(v.Devices) == len(fake.states) {
+			return s, a
 		}
 		select {
 		case <-changed:
@@ -124,6 +125,11 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 			t.Fatal("device pool never became ready")
 		}
 	}
+}
+
+func TestManualActionsAtEveryLocalEntry(t *testing.T) {
+	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off"}}
+	s, a := deviceFixture(t, fake)
 	_, agent, err := s.agents.Issue("automation", access.Admin, nil)
 	if err != nil {
 		t.Fatal(err)
