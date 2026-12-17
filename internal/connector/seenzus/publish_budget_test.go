@@ -136,7 +136,7 @@ func TestMQTTStateFrameBudget(t *testing.T) {
 					q := &pub.queue
 					q.mu.Lock()
 					q.waiting = append(q.waiting, second)
-					next, _ := q.next()
+					next, _ := q.next(time.Now())
 					large := q.large
 					q.remove(second)
 					q.mu.Unlock()
@@ -180,6 +180,97 @@ func TestMQTTStateFrameQueueExpiry(t *testing.T) {
 	})
 }
 
+func TestMQTTStateWindowClockWake(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reserved int
+		step     time.Duration
+	}{
+		{"whole-second", 65546, time.Second},
+		{"tenth", 65544, 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &syncClient{}
+				pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1)}
+				pub.queue.large = true
+				time.Sleep(tc.step - time.Nanosecond)
+				start := func(id string) (*mqttJob, <-chan sendDecision) {
+					j := boundaryStateJob(t, t.Context(), pub, "diff", tc.reserved)
+					j.watch.id = id
+					done := make(chan sendDecision, 1)
+					go func() { done <- pub.send(t.Context(), j) }()
+					synctest.Wait()
+					return j, done
+				}
+				first, a := start("head")
+				second, b := start("tail")
+				if len(m.take()) != 0 {
+					t.Fatal("wide frame bypassed large window")
+				}
+				// No PUBACK, revision, or further enqueue to wake either sender.
+				if <-a != admitted || <-b != admitted || !first.wait(t.Context()) || !second.wait(t.Context()) {
+					t.Fatal("narrow frame missed its turn")
+				}
+				got := m.take()
+				if len(got) != 2 || got[0].data["correlationMsgId"] != "head" || got[1].data["correlationMsgId"] != "tail" {
+					t.Fatal("simultaneous wake lost FIFO order")
+				}
+				for _, j := range []*mqttJob{first, second} {
+					if j.handoff.Sub(j.queued) != time.Nanosecond || j.stamp != time.Now().UTC() || j.size != 65536 || mqttFrameBytes(j.topic, len(j.raw), 1) != j.size || j.queueDeadline.Sub(j.queued) != 20*time.Second || j.wireDeadline.Sub(j.handoff) != 12*time.Second {
+						t.Fatal("incorrect send time, size or budgets")
+					}
+				}
+				if !pub.queue.large || pub.queue.busy || pub.queue.diffs != 0 || len(pub.queue.waiting) != 0 {
+					t.Fatal("incorrect window accounting")
+				}
+			})
+		})
+	}
+}
+
+func TestMQTTStateWidthWaitDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reserved int
+		timeout  time.Duration
+	}{
+		{"busy", 65546, 20 * time.Second},
+		{"gate", 65546, 20 * time.Second},
+		{"caller", 65546, 2 * time.Second},
+		{"always-large", 65547, 45 * time.Second},
+		{"always-small", 65536, 20 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &syncClient{}
+				pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1), attempt: newAttempt(Binding{Broker: "wss://localhost/mqtt"})}
+				busy := tc.name == "busy"
+				pub.queue.busy = busy
+				pub.stateGate <- struct{}{}
+				time.Sleep(time.Second - time.Nanosecond)
+				ctx := t.Context()
+				if tc.name == "caller" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				j := boundaryStateJob(t, ctx, pub, "readback", tc.reserved)
+				if (tc.reserved == 65546) != (j.widthStep > 0) {
+					t.Fatal("clock checks should be limited to boundary frames")
+				}
+				if pub.send(ctx, j) != stopped || !j.handoff.IsZero() || len(m.take()) != 0 || time.Since(j.queued) != tc.timeout || j.queueDeadline.Sub(j.queued) != tc.timeout {
+					t.Fatalf("elapsed=%s deadline=%s", time.Since(j.queued), j.queueDeadline.Sub(j.queued))
+				}
+				if pub.queue.busy != busy || pub.queue.large || len(pub.queue.waiting) != 0 {
+					t.Fatal("timeout leaked a turn or released another job")
+				}
+				<-pub.stateGate
+			})
+		})
+	}
+}
+
 func TestMQTTStateGrowthAtGate(t *testing.T) {
 	for _, cancelFirst := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -216,7 +307,10 @@ func TestMQTTStateGrowthAtGate(t *testing.T) {
 			if len(got) != 2 || got[0].topic != "normal" || got[1].topic != "urgent" || <-n != admitted || <-u != admitted || !normal.wait(t.Context()) || !urgent.wait(t.Context()) {
 				t.Fatal("growth blocked other traffic or lost fairness", got)
 			}
-			if !q.large || q.busy || q.diffs != 0 || len(q.waiting) != 2 || q.waiting[0] != first || q.waiting[1] != second || !first.handoff.IsZero() {
+			q.mu.Lock()
+			ordered := q.large && !q.busy && q.diffs == 0 && len(q.waiting) == 2 && q.waiting[0] == first && q.waiting[1] == second && first.handoff.IsZero()
+			q.mu.Unlock()
+			if !ordered {
 				t.Fatal("lost queue position or admitted a second large frame")
 			}
 			if cancelFirst {
@@ -225,7 +319,9 @@ func TestMQTTStateGrowthAtGate(t *testing.T) {
 					t.Fatal("canceled state was admitted")
 				}
 			}
-			time.Sleep(time.Second)
+			// Release while the timestamp is still wide. A whole second
+			// boundary would let the first job bypass the catalog on its own.
+			time.Sleep(500 * time.Millisecond)
 			q.complete(catalog)
 			if !cancelFirst {
 				if <-a != admitted || !first.wait(ctx) || first.size != 65546 || first.queueDeadline.Sub(first.queued) != 45*time.Second || first.wireDeadline.Sub(first.handoff) != 20*time.Second || first.stamp != time.Now().UTC() {
@@ -262,13 +358,14 @@ func TestMQTTStateShrinkAfterRevokedGrant(t *testing.T) {
 		}
 		j.watch.view.revision = make(chan struct{})
 		pub.queue.large = true
-		time.Sleep(time.Second - time.Nanosecond)
-		if pub.send(ctx, j) != admitted || !j.wait(ctx) {
+		sent := make(chan sendDecision, 1)
+		go func() { sent <- pub.send(ctx, j) }()
+		if <-sent != admitted || !j.wait(ctx) {
 			t.Fatal("shorter retry did not bypass large frame")
 		}
 		pub.handoffs.Wait()
 		d, _ := ctx.Deadline()
-		if j.size != 65536 || j.wireTimeout != 12*time.Second || j.wireDeadline != d || j.queueDeadline != d || !pub.queue.large || len(m.take()) != 1 {
+		if j.handoff.Sub(j.queued) != time.Second-time.Nanosecond || j.size != 65536 || j.wireTimeout != 12*time.Second || j.wireDeadline != d || j.queueDeadline != d || !pub.queue.large || len(m.take()) != 1 {
 			t.Fatal("retry lost caller deadline, leaked a grant or released another frame")
 		}
 	})

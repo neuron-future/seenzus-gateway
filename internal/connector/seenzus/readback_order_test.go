@@ -195,6 +195,79 @@ func TestMQTTConcurrentServiceReadbackOrder(t *testing.T) {
 	})
 }
 
+func TestMQTTReadbackUndatedOrdering(t *testing.T) {
+	const (
+		t2    = "2026-12-17T01:01:02+08:00"
+		t3    = "2026-12-16T17:01:03Z"
+		equal = "2026-12-17T01:01:03+08:00"
+		t4    = "2026-12-16T17:01:03.000000001Z"
+	)
+	for _, via := range []string{"readback", "diff"} {
+		t.Run(via, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &syncClient{}
+				pub := &sessionPublisher{client: m, stateGate: make(chan struct{}, 1)}
+				e := pool.Entity{ID: "switch.fixture", State: "on"}
+				view := stateSnapshot{generation: 3, hasSeq: true}
+				send := func(op, updated string, changed bool, want sendDecision) {
+					t.Helper()
+					e.LastUpdated = updated
+					source := "command"
+					if op == "diff" {
+						source = "ha_state_changed"
+					}
+					j := pub.stateJob(t.Context(), op, view, stateDiff{entity: e, stateChanged: changed}, source, "")
+					if got := pub.send(t.Context(), j); got != want {
+						t.Fatalf("%s %q state=%s got %v want %v", op, updated, e.State, got, want)
+					}
+					if want == admitted {
+						if !j.wait(t.Context()) || len(m.take()) != 1 {
+							t.Fatal("missing admission")
+						}
+						prev := pub.committed[e.ID]
+						if prev.entity.LastUpdated != updated || prev.entity.State != e.State || prev.source != source || prev.generation != view.generation {
+							t.Fatal("incorrect last observation", prev)
+						}
+					} else if len(m.take()) != 0 {
+						t.Fatal("skipped state published")
+					}
+				}
+				send("readback", t3, true, admitted)
+				e.State = "off"
+				send("readback", "", true, admitted)
+				send("readback", "invalid", true, admitted)
+				seq := pub.stateSeq.Load()
+				e.State = "on"
+				view.capturedSeq = seq
+				send(via, t2, true, skipped)
+				send("full", t2, true, skipped)
+				if pub.stateSeq.Load() != seq || pub.committed[e.ID].entity.State != "off" {
+					t.Fatal("stale observation changed committed state")
+				}
+				// Equal or unknown event times still use the most recent local sequence and source.
+				view.capturedSeq = seq - 1
+				for _, stamp := range []string{equal, "", "bad"} {
+					send("diff", stamp, true, skipped)
+				}
+				view.capturedSeq = seq
+				send("diff", equal, false, skipped)
+				send(via, equal, true, admitted)
+				e.State = "off"
+				send("readback", "", true, admitted)
+				view.capturedSeq = 0
+				send("diff", t4, false, admitted)
+				send("readback", "invalid", true, admitted)
+				send("readback", t3, true, skipped)
+				// Before the next catalog, neither the old generation's time nor its sequence may block the replacement.
+				view.generation++
+				send("diff", t2, true, admitted)
+				send("readback", "", true, admitted)
+				send("readback", t3, true, admitted)
+			})
+		})
+	}
+}
+
 func TestMQTTReadbackFreshnessFallback(t *testing.T) {
 	const stamp = "2026-12-16T17:01:02Z"
 	for _, tc := range []struct {

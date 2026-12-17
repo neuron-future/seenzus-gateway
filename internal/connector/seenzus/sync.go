@@ -68,6 +68,16 @@ type committedState struct {
 	entity     pool.Entity
 	source     string
 	tsMilli    int64
+	// Keep HA ordering separate from the last published observation. An
+	// undated observation advances seq without acquiring an invented date.
+	priorUpdated string
+}
+
+func (s committedState) latestUpdated() string {
+	if _, err := time.Parse(time.RFC3339Nano, s.entity.LastUpdated); err == nil {
+		return s.entity.LastUpdated
+	}
+	return s.priorUpdated
 }
 
 type sessionPublisher struct {
@@ -314,6 +324,18 @@ func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnaps
 	j.watch = &stateWatch{view: s, entity: d.entity, source: source, id: id, stateChanged: d.stateChanged}
 	if j.qos == 1 {
 		j.unstampedBytes = len(raw) - len(ts)
+		// Only frames straddling the window threshold need a clock wakeup.
+		// At whole seconds UTC has no fraction. A tenth adds ".1" or
+		// similar. Bound the cadence even if shorter fractions also fit.
+		if j.large() {
+			short := j.unstampedBytes + len("2006-01-02T15:04:05Z")
+			switch {
+			case mqttFrameBytes(j.topic, short+2, j.qos) <= 64<<10:
+				j.widthStep = 100 * time.Millisecond
+			case mqttFrameBytes(j.topic, short, j.qos) <= 64<<10:
+				j.widthStep = time.Second
+			}
+		}
 	}
 	if op == "full" {
 		j.fullSeq = s.sequence
@@ -340,12 +362,12 @@ func compareUpdated(candidate, committed string) (int, bool) {
 // timestamps at millisecond precision, so equality cannot break that tie.
 func (p *sessionPublisher) superseded(s *stateSnapshot, d stateDiff, diff bool) bool {
 	prev, ok := p.committed[d.entity.ID]
-	if !ok || reflect.DeepEqual(prev.entity, d.entity) {
+	if !ok || prev.generation != s.generation || reflect.DeepEqual(prev.entity, d.entity) {
 		return false
 	}
 	// REST and WebSocket observations can arrive in either order. Prefer
 	// HA's clock whenever it establishes a strict ordering.
-	if cmp, valid := compareUpdated(d.entity.LastUpdated, prev.entity.LastUpdated); valid && cmp != 0 {
+	if cmp, valid := compareUpdated(d.entity.LastUpdated, prev.latestUpdated()); valid && cmp != 0 {
 		return cmp < 0
 	}
 	if s.hasSeq && prev.seq > s.capturedSeq {
@@ -573,6 +595,7 @@ type mqttJob struct {
 	wireTimeout                 time.Duration
 	size                        int
 	unstampedBytes              int
+	widthStep                   time.Duration
 	watch                       *stateWatch
 	done                        chan bool
 	ack                         func()
@@ -586,6 +609,25 @@ func (j *mqttJob) wait(_ context.Context) bool {
 }
 
 func (j *mqttJob) large() bool { return j.qos == 1 && j.size > 64<<10 }
+
+func (j *mqttJob) stateSizeAt(now time.Time) int {
+	n := j.unstampedBytes + len(now.UTC().Format(time.RFC3339Nano))
+	return mqttFrameBytes(j.topic, n, j.qos)
+}
+
+// Use the existing wait timer. A wake only prompts a fresh measurement:
+// an OS timer may fire late, so never use its target as the send timestamp.
+func (j *mqttJob) queueDelay(now time.Time) time.Duration {
+	deadline := j.queueDeadline
+	if j.widthStep != 0 && j.large() {
+		next := now.Add(j.widthStep - time.Duration(now.Nanosecond())%j.widthStep)
+		if next.Before(deadline) {
+			deadline = next
+		}
+	}
+	return time.Until(deadline)
+}
+
 func (j *mqttJob) urgent() bool {
 	switch j.op {
 	case "heartbeat", "online", "offline", "result", "refusal":
@@ -637,7 +679,7 @@ func (q *sendQueue) remove(j *mqttJob) {
 
 // Skip blocked large frames so small results and heartbeats can pass.
 // Give an eligible catalog or diff a turn after eight urgent publications.
-func (q *sendQueue) next() (*mqttJob, time.Duration) {
+func (q *sendQueue) next(now time.Time) (*mqttJob, time.Duration) {
 	if q.busy {
 		return nil, 0
 	}
@@ -647,7 +689,18 @@ func (q *sendQueue) next() (*mqttJob, time.Duration) {
 		if j.urgent() {
 			urgentWaiting = true
 		}
-		if j.large() && q.large || j.op == "refusal" && q.refusals >= 8 || j.op == "diff" && q.diffs >= statePublishWindow {
+		if q.large {
+			// Compare all candidates at the same instant. Timer wake order
+			// must not reorder two frames that just became eligible together.
+			large := j.large()
+			if j.widthStep != 0 {
+				large = j.stateSizeAt(now) > 64<<10
+			}
+			if large {
+				continue
+			}
+		}
+		if j.op == "refusal" && q.refusals >= 8 || j.op == "diff" && q.diffs >= statePublishWindow {
 			continue
 		}
 		if j.resultSeq != 0 && q.full {
@@ -834,14 +887,12 @@ func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, 
 	}
 }
 
-// Only the owner updates the job, under the same lock as next. The UTC
-// timestamp needs no JSON escaping. Recompute MQTT Remaining Length too.
+// Only the owner updates the job, under the queue lock or during its turn.
 func (p *sessionPublisher) sizeQueuedState(ctx context.Context, j *mqttJob, now time.Time) {
 	if j.unstampedBytes == 0 {
 		return
 	}
-	n := j.unstampedBytes + len(now.UTC().Format(time.RFC3339Nano))
-	j.size = mqttFrameBytes(j.topic, n, j.qos)
+	j.size = j.stateSizeAt(now)
 	p.setBudget(ctx, j)
 }
 
@@ -903,12 +954,8 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			return stopped
 		}
 		now := time.Now()
-		if !q.busy && now.Before(j.queueDeadline) {
-			wasLarge := j.large()
+		if now.Before(j.queueDeadline) {
 			p.sizeQueuedState(ctx, j, now)
-			if q.large && !wasLarge && j.large() {
-				q.notify() // Other producers may have yielded to us.
-			}
 		}
 		if !now.Before(j.queueDeadline) {
 			q.remove(j)
@@ -921,12 +968,12 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			}
 			return stopped
 		}
-		next, pause := q.next()
+		next, pause := q.next(now)
 		if next == j && pause == 0 {
 			q.busy = true
 			// Only a live state competing with a large frame can need
 			// its place back. While busy, next never inspects that job.
-			if q.large && j.unstampedBytes != 0 {
+			if q.large && j.widthStep != 0 {
 				q.notify()
 			} else {
 				q.remove(j)
@@ -934,7 +981,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			q.mu.Unlock()
 			return queued
 		}
-		delay := time.Until(j.queueDeadline)
+		delay := j.queueDelay(now)
 		if next == j {
 			delay = min(delay, pause)
 		}
@@ -965,7 +1012,7 @@ func (q *sendQueue) superseded(j *mqttJob) (bool, <-chan struct{}) {
 func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecision {
 	hard := p.hardContext(ctx, j)
 	if w := j.watch; w != nil && w.entity.ID != "" {
-		timer := time.NewTimer(time.Until(j.queueDeadline))
+		timer := time.NewTimer(j.queueDelay(time.Now()))
 		defer timer.Stop()
 	gate:
 		for {
@@ -980,6 +1027,16 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			case <-hard.Done():
 				return stopped
 			case <-timer.C:
+				p.queue.mu.Lock()
+				now := time.Now()
+				if now.Before(j.queueDeadline) {
+					p.sizeQueuedState(ctx, j, now)
+				}
+				p.queue.mu.Unlock()
+				if now.Before(j.queueDeadline) {
+					timer.Reset(j.queueDelay(now))
+					continue
+				}
 				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
 				return stopped
 			case <-j.revision():
@@ -993,7 +1050,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 		defer func() { <-p.stateGate }()
 		if j.op == "readback" {
 			if prev, ok := p.committed[w.entity.ID]; ok && prev.generation == w.view.generation {
-				if cmp, valid := compareUpdated(w.entity.LastUpdated, prev.entity.LastUpdated); valid && cmp < 0 {
+				if cmp, valid := compareUpdated(w.entity.LastUpdated, prev.latestUpdated()); valid && cmp < 0 {
 					return skipped
 				}
 			}
@@ -1045,7 +1102,11 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			if p.committed == nil {
 				p.committed = make(map[string]committedState)
 			}
-			p.committed[w.entity.ID] = committedState{generation: w.view.generation, seq: p.stateSeq.Add(1), entity: w.entity, source: w.source, tsMilli: j.stamp.UnixMilli()}
+			next := committedState{generation: w.view.generation, seq: p.stateSeq.Add(1), entity: w.entity, source: w.source, tsMilli: j.stamp.UnixMilli()}
+			if prev, ok := p.committed[w.entity.ID]; ok && prev.generation == next.generation {
+				next.priorUpdated = prev.latestUpdated()
+			}
+			p.committed[w.entity.ID] = next
 		}
 		return admitted
 	}
