@@ -341,6 +341,10 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			err = invalidArgs()
 		}
 	case "command":
+		if req.Group == "device" && req.Action == "call" && (len(raw) != 3 || raw["group"] != "device" || raw["action"] != "call" || raw["args"] == nil) {
+			err = invalidArgs()
+			break
+		}
 		if req.Group == "update" && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}

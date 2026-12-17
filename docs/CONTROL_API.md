@@ -87,7 +87,7 @@ For light control, `color_temp` is measured in mireds. seenzus-gateway sends `co
 
 The gateway refuses an agent's request to unlock or open a lock, to open gas equipment, or to control air conditioners, thermostats and other heating equipment. Locking, switching off and reading states remain available. The check runs on the server for every target, also with `dry_run`. Type, name, model and the other entities on the same device decide whether a switch, fan, cover, number or select belongs to such equipment. **A gas or heating appliance behind an ordinary socket or switch is not recognized.**
 
-`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. The dashboard's signed-in browser session counts as a person. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
+`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. A signed-in dashboard user can perform a restricted action on one directly selected control. A batch containing a restricted action is refused in full, including repeated targets. A personal press cannot authorize scenes or groups. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
 
 ```json
 {"ok": false, "error": {"code": "manual_action_required", "message": "这个操作请在设备上或原来的 App 里完成。", "suggestion": "Tell the user to do this on the device or in its original app. Do not retry or use another command."}}

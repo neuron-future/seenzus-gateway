@@ -272,10 +272,13 @@ func withState(e Entity, s object) Entity {
 	e.Available = e.State != "unavailable"
 	raw := obj(s["attributes"])
 	e.Attributes = cleanAttrs(raw)
-	_, group := raw["entity_id"]
-	_, children := raw["children"]
-	_, members := raw["group_members"]
-	e.indirect = group || children || members
+	e.indirect = false
+	for _, key := range []string{"entity_id", "entity_ids", "children", "group_members", "members"} {
+		if _, present := raw[key]; present {
+			e.indirect = true
+			break
+		}
+	}
 	e.track = ""
 	if track := str(raw["media_content_id"]); track != "" {
 		sum := sha256.Sum256([]byte(track))

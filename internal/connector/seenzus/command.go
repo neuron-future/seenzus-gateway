@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 type command struct {
 	Method, Path, MsgID, OperationKey string
 	Body                              object
-	Person                            bool
+	Person, Ambiguous                 bool
 }
 
 func parseCommand(topicID string, raw []byte) (command, bool) {
@@ -34,7 +35,7 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 	if path, ok := v["path"].(string); ok && strings.HasPrefix(path, gatewayPrefix) {
 		// Unmarshal silently replaces lone surrogate escapes. Validate the
 		// original bytes before forwarding operator input to the gateway.
-		if (path == gatewayPrefix+"auth/submit" || path == gatewayPrefix+"auth/callback") && !jsontext.Value(raw).IsValid() {
+		if (path == gatewayPrefix+"auth/submit" || path == gatewayPrefix+"auth/callback" || path == gatewayPrefix+"lan/grant") && !jsontext.Value(raw).IsValid() {
 			return command{}, false
 		}
 		if len(v) != 4 || v["msgId"] != topicID || (v["method"] != "GET" && v["method"] != "POST") || obj(v["body"]) == nil || len(path) > 128 {
@@ -52,7 +53,12 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 	if !segment.MatchString(id) {
 		return command{}, false
 	}
-	c := command{strings.ToUpper(first(str(v["method"]), "GET")), first(str(v["path"]), "/"), id, strings.TrimSpace(str(v["operationKey"])), obj(v["body"]), v[initiatorField] == initiatorUser && jsontext.Value(raw).IsValid()}
+	c := command{
+		Method: strings.ToUpper(first(str(v["method"]), "GET")), Path: first(str(v["path"]), "/"),
+		MsgID: id, OperationKey: strings.TrimSpace(str(v["operationKey"])), Body: obj(v["body"]),
+		Ambiguous: !jsontext.Value(raw).IsValid(),
+	}
+	c.Person = !c.Ambiguous && directMark(v, "msgId", "correlationId", "method", "path", "operationKey", "body")
 	if len(c.OperationKey) > 512 || len(c.Path) > 512 {
 		return command{}, false
 	}
@@ -94,6 +100,20 @@ type response struct {
 // argument can reach it. Anything else, or nothing, means an agent.
 const initiatorField = "initiator"
 const initiatorUser = "user_direct"
+
+// Unknown envelope fields may carry a second selector or scene context.
+// Retain ordinary controls, but never infer a manual press in that case.
+func directMark(fields object, allowed ...string) bool {
+	if fields[initiatorField] != initiatorUser {
+		return false
+	}
+	for key := range fields {
+		if key != initiatorField && !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
+}
 
 // A host can opt a custom environment into gateway management. That does
 // not make it an official issuer of user gestures.
@@ -137,11 +157,18 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return denied(403, "Events unavailable for device-scoped bridges")
 	}
 	if req.Method == "POST" && strings.HasPrefix(path, "/api/services/") {
+		// A repeated body or selector might otherwise leave only the
+		// ordinary target after JSON decoding.
+		if req.Ambiguous {
+			return manualOnly()
+		}
 		parts := strings.Split(strings.TrimPrefix(path, "/api/services/"), "/")
 		if len(parts) != 2 {
 			return denied(404, "Endpoint unavailable")
 		}
-		person := req.Person && officialIssuer(b)
+		// A user gesture can only attest to one explicit control. Pass
+		// ordinary batches through the same policy as an unmarked request.
+		person := req.Person && officialIssuer(b) && pool.SingleControlTarget(parts[0], req.Body["entity_id"])
 		if err := pool.CheckService(parts[0], parts[1], req.Body, person); err != nil {
 			if manualRefusal(err) {
 				return manualOnly()

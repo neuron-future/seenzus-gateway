@@ -11,6 +11,8 @@ import (
 	"encoding/json/jsontext"
 	"strings"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type localAction struct{ device, control, service string }
@@ -81,7 +83,7 @@ func (a localAction) allowed(entity string) bool {
 	return localID(a.device) && localID(a.control) && localID(entity) &&
 		(domain == "light" || domain == "switch" || domain == "fan") &&
 		(service == "turn_on" || service == "turn_off") &&
-		strings.HasPrefix(entity, domain+".") && len(entity) > len(domain)+1
+		pool.SingleControlTarget(domain, entity)
 }
 
 // The ticket is a receipt for seenzus. Check its scope before accepting a
@@ -113,7 +115,8 @@ func (g *localLease) ticketUser(b Binding, ticket, entity, service string) (stri
 	if json.Unmarshal(raw, &fields) != nil {
 		return "", false
 	}
-	return claim.UserID, fields[initiatorField] == initiatorUser && jsontext.Value(raw).IsValid() && officialIssuer(b)
+	return claim.UserID, officialIssuer(b) && jsontext.Value(raw).IsValid() && directMark(fields,
+		"accountId", "userId", "sourceId", "bridgeId", "entityId", "service", "issuedAt", "expiresAt")
 }
 
 func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
@@ -166,7 +169,9 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		// Freeze the entity registry identity at grant issuance. PrepareControl
 		// rechecks it against live engine registries at execution time.
 		domain, service, _ := strings.Cut(a.service, ".")
-		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity}, person)
+		// A multi-control lease can still grant ordinary switches, but a
+		// personal press requires a dedicated, single-target ticket and lease.
+		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity}, person && len(targets) == 1)
 		if err != nil {
 			execute = nil
 		}

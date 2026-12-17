@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -227,5 +228,74 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	}
 	if got := fake.sent(); strings.Count(got, "lock/unlock") != 1 || strings.Count(got, "lock/lock") != 3 {
 		t.Error("unexpected commands: ", got)
+	}
+}
+
+func TestSinglePressWebNoSelectorFallback(t *testing.T) {
+	fake := &deviceEngine{states: map[string]string{"switch.gas": "off", "switch.lamp": "off"}}
+	s, a := deviceFixture(t, fake)
+	reader := webReader(t, s, a.Admin)
+	call := func(args map[string]any) *httptest.ResponseRecorder {
+		return entryResponse(s, reader("command", map[string]any{"group": "device", "action": "call", "args": args}))
+	}
+	for _, args := range []map[string]any{
+		{"id": "gas", "entity_id": []any{"switch.gas", "switch.lamp"}},
+		{"id": []any{"lamp", "gas"}, "entity_id": "switch.gas"},
+		{"id": "gas", "entity_id": nil},
+		{"id": "gas", "entity_id": ""},
+		{"id": "gas", "entity_id": "switch.lamp"},
+		{"id": "gas", "target": map[string]any{"entity_id": []any{"switch.gas", "switch.lamp"}}},
+		{"id": "gas", "scene_id": "scene.test"},
+		{"id": "gas", "data": map[string]any{"entity_id": "switch.lamp"}},
+		{"id": "gas", "dry_run": "true"},
+	} {
+		args["service"] = "switch.turn_on"
+		if w := call(args); w.Code < 400 || fake.sent() != "" {
+			t.Fatalf("accepted %v: %d calls=%s", args, w.Code, fake.sent())
+		}
+	}
+	for _, raw := range []string{
+		`{"group":"device","action":"call","args":{"id":"lamp","id":"gas","service":"switch.turn_on"}}`,
+		`{"group":"device","action":"call","args":{"id":"gas","service":"switch.turn_on"},"targets":["gas","lamp"]}`,
+	} {
+		r := reader("command", nil)
+		r.Body = io.NopCloser(strings.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		if w := entryResponse(s, r); w.Code < 400 || fake.sent() != "" {
+			t.Fatalf("ambiguous command %s: %d calls=%s", raw, w.Code, fake.sent())
+		}
+	}
+	if w := call(map[string]any{"id": "gas", "entity_id": "switch.gas", "service": "switch.turn_on"}); w.Code != 200 || fake.sent() != "switch/turn_on" {
+		t.Fatalf("single direct press: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSinglePressLocalNoPartialControl(t *testing.T) {
+	fake := &deviceEngine{states: map[string]string{"switch.gas": "off", "switch.lamp": "off"}}
+	s, a := deviceFixture(t, fake)
+	_, token, err := s.agents.Issue("automation", access.Admin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []string{
+		`{"id":"gas","id":"lamp","service":"switch.turn_on"}`,
+		`{"id":"lamp","entity_id":["switch.lamp","switch.gas"],"service":"switch.turn_on"}`,
+		`{"id":"lamp","targets":["switch.lamp","switch.gas"],"service":"switch.turn_on"}`,
+	} {
+		for _, path := range []string{"/v1/device/call", "/mcp"} {
+			raw, auth := args, a.Admin
+			if path == "/mcp" {
+				raw = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"seenzus_gateway_control_device","arguments":` + args + `}}`
+				auth = token
+			}
+			r := entryReq(localOrigin, path, nil, false)
+			r.Header.Set("Authorization", "Bearer "+auth)
+			r.Body = io.NopCloser(strings.NewReader(raw))
+			r.ContentLength = int64(len(raw))
+			w := entryResponse(s, r)
+			if fake.sent() != "" || w.Code < 400 && !strings.Contains(w.Body.String(), `"error"`) && !strings.Contains(w.Body.String(), `"isError":true`) {
+				t.Fatalf("partial control %s %s: %s calls=%s", path, args, w.Body, fake.sent())
+			}
+		}
 	}
 }

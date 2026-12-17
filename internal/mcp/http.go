@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"mime"
 	"net/http"
@@ -143,7 +144,7 @@ func Handler(access Access, call Call) http.Handler {
 			return
 		}
 		var req request
-		if !json.Valid(body) {
+		if !jsontext.Value(body).IsValid() {
 			writeRPC(w, response(nil, nil, &rpcError{-32700, "Parse error", nil}))
 			return
 		}

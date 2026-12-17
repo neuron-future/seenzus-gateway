@@ -77,6 +77,29 @@ func (p *Pool) Do(ctx context.Context, action string, args object) (any, error) 
 	case "history":
 		return p.history(ctx, snap, id, args)
 	case "call":
+		// This API accepts one device/explicit entity pair. An invalid
+		// selector must not silently fall back to the other selector.
+		for key, value := range args {
+			switch key {
+			case "id", "entity_id":
+				if str(value) == "" {
+					return nil, invalid()
+				}
+			case "dry_run":
+				if _, ok := value.(bool); !ok {
+					return nil, invalid()
+				}
+			case "domain", "service", "data":
+			case "initiator", "source", "by_person":
+				// Agent-supplied identity claims never affect the verdict.
+				if byPerson(ctx) {
+					return nil, invalid()
+				}
+			default:
+				// Never discard an additional selector or group metadata.
+				return nil, invalid()
+			}
+		}
 		domain, service := str(args["domain"]), str(args["service"])
 		if l, r, ok := strings.Cut(service, "."); ok {
 			if domain != "" && domain != l {
@@ -268,6 +291,14 @@ func targetIDs(v any) []string {
 	}
 	return nil
 }
+
+// SingleControlTarget screens the original service selector before any
+// deduplication. Only the pool can verify registry ownership and group status.
+func SingleControlTarget(domain string, target any) bool {
+	ids := targetIDs(target)
+	return len(ids) == 1 && validID.MatchString(ids[0]) && strings.HasPrefix(ids[0], domain+".")
+}
+
 func (p *Pool) Call(ctx context.Context, domain, service string, body object, dry bool) (any, error) {
 	return p.call(ctx, domain, service, body, dry, nil)
 }
@@ -336,9 +367,17 @@ func (p *Pool) liveTargets(ctx context.Context, ids []string, expected map[strin
 	live := build(r, d, c, states, "").entities
 	for _, id := range ids {
 		cached, ok := p.entity(id)
+		if cached.indirect || live[id].indirect {
+			return nil, manualOnly()
+		}
 		if !ok || !sameTarget(expected[id], cached) || !sameTarget(expected[id], live[id]) {
 			return nil, safeMiss()
 		}
+		// Only a full pool refresh sees sibling states. Keep risks found
+		// since preparation even if the selected target looks ordinary.
+		e := live[id]
+		e.risk |= cached.risk
+		live[id] = e
 	}
 	return live, nil
 }
@@ -381,7 +420,7 @@ type controlPlan struct {
 	ids             []string
 	expected        map[string]Entity
 	body            object
-	byPerson        bool
+	singlePress     bool
 }
 
 // CheckService lets a remote connector apply the same service allowlist
@@ -399,7 +438,10 @@ func CheckService(domain, service string, body object, byPerson bool) error {
 }
 
 func (p *Pool) prepare(domain, service string, body object, selected *Entity, byPerson bool) (*controlPlan, error) {
-	if err := CheckService(domain, service, body, byPerson); err != nil {
+	// A repeated ID is still a batch on the wire. Never restore a manual
+	// exception after the engine target list has been deduplicated.
+	singlePress := byPerson && SingleControlTarget(domain, body["entity_id"])
+	if err := CheckService(domain, service, body, singlePress); err != nil {
 		return nil, err
 	}
 	allowed := words(services[domain][service])
@@ -416,7 +458,10 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 	targets := make([]string, 0, len(ids))
 	for _, id := range ids {
 		e, ok := p.entity(id)
-		if !ok || e.Domain != domain || e.indirect || e.registryID == "" || (selected != nil && !sameTarget(*selected, e)) {
+		if e.indirect {
+			return nil, manualOnly()
+		}
+		if !ok || e.Domain != domain || e.registryID == "" || (selected != nil && !sameTarget(*selected, e)) {
 			return nil, safeMiss()
 		}
 		if _, already := before[id]; !already {
@@ -425,7 +470,7 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 		}
 	}
 	ids = targets
-	if !byPerson {
+	if !singlePress {
 		for _, e := range before {
 			if !agentMay(domain, service, body, e) {
 				return nil, manualOnly()
@@ -446,7 +491,7 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 		scopedBody["color_temp_kelvin"] = int(kelvin)
 	}
 	scopedBody["entity_id"] = ids
-	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody, byPerson: byPerson}, nil
+	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody, singlePress: singlePress}, nil
 }
 
 func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, error) {
@@ -463,7 +508,7 @@ func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, err
 	if err != nil {
 		return nil, err
 	}
-	if !plan.byPerson {
+	if !plan.singlePress || len(ids) != 1 {
 		// A rename or a new sibling entity since prepare can add a risk. The
 		// live read has no sibling states, so keep what the pool already knew.
 		for _, id := range ids {

@@ -58,7 +58,8 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	}{
 		"marked":               {`"initiator":"user_direct",` + body, trusted, true},
 		"missing":              {body, trusted, false},
-		"duplicate":            {`"initiator":"agent","initiator":"user_direct",` + body, trusted, false},
+		"scene envelope":       {`"initiator":"user_direct","sceneId":"scene.space",` + body, trusted, false},
+		"extra selector":       {`"initiator":"user_direct","targets":["switch.plug","switch.gas"],` + body, trusted, false},
 		"resident":             {`"initiator":"resident_direct",` + body, trusted, false},
 		"custom management":    {`"initiator":"user_direct",` + body, optedIn, false},
 		"unknown value":        {`"initiator":"user",` + body, trusted, false},
@@ -165,8 +166,11 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 		change func(object)
 		person bool
 	}{
-		"missing":     {func(object) {}, false},
-		"marked":      {func(o object) { o["initiator"] = "user_direct" }, true},
+		"missing": {func(object) {}, false},
+		"marked":  {func(o object) { o["initiator"] = "user_direct" }, true},
+		"extra selector": {func(o object) {
+			o["initiator"], o["targets"] = "user_direct", []string{"switch.fixture", "switch.other"}
+		}, false},
 		"resident":    {func(o object) { o["initiator"] = "resident_direct" }, false},
 		"unknown":     {func(o object) { o["initiator"] = "agent" }, false},
 		"wrong type":  {func(o object) { o["initiator"] = true }, false},
@@ -237,6 +241,117 @@ func TestLANManualRefusalAtGrantAndExecution(t *testing.T) {
 		req["challenge"] = c.hello()
 		if c.send(req) != nil {
 			t.Error("duplicate operation ID accepted")
+		}
+	}
+}
+
+func TestSinglePressMQTTBoundary(t *testing.T) {
+	b := Binding{Environment: "cn", WorldID: "world", BridgeID: "bridge", SourceID: "source", Source: "web_pair", Broker: "mqtts://fixture.invalid", Username: "fixture", Password: "fixture", TopicRoot: "fixture"}
+	for name, v := range map[string]struct {
+		target any
+		single bool
+	}{
+		"single": {"switch.fixture", true}, "singleton": {[]any{"switch.fixture"}, true},
+		"mixed": {[]any{"switch.plug", "switch.gas"}, false}, "reverse": {[]any{"switch.gas", "switch.plug"}, false},
+		"duplicate": {[]any{"switch.gas", "switch.gas"}, false}, "empty": {[]any{}, false}, "missing": {nil, false},
+		"ambiguous": {"switch.gas,switch.plug", false}, "group": {"group.space", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := config.Init(root, config.Settings{Listen: "127.0.0.1:1", EnginePort: 2, BrokerPort: 3}); err != nil {
+				t.Fatal(err)
+			}
+			p := &restrictedPool{}
+			c := &Connector{root: root, pool: p}
+			raw, _ := json.Marshal(object{"msgId": "m", "method": "POST", "path": "/api/services/switch/turn_on", "operationKey": "op", "initiator": "user_direct", "body": object{"entity_id": v.target}})
+			req, ok := parseCommand("m", raw)
+			if !ok {
+				t.Fatal("parse")
+			}
+			r := c.dispatch(t.Context(), b, req)
+			if v.single {
+				if r.Status != 200 || p.calls != 1 {
+					t.Fatalf("single status=%d calls=%d", r.Status, p.calls)
+				}
+			} else if r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage || p.calls != 0 {
+				t.Fatalf("reply=%+v calls=%d", r.outcome, p.calls)
+			}
+		})
+	}
+}
+
+func TestSinglePressLANGrant(t *testing.T) {
+	c := newLocalClient(t)
+	p := &restrictedPool{}
+	c.connector.pool = p
+	target := obj(c.body["targets"].([]any)[0])
+	payload, sig, _ := strings.Cut(str(target["ticket"]), ".")
+	raw, _ := base64.RawURLEncoding.DecodeString(payload)
+	var claim object
+	if err := json.Unmarshal(raw, &claim); err != nil {
+		t.Fatal(err)
+	}
+	claim["initiator"] = "user_direct"
+	raw, _ = json.Marshal(claim)
+	target["ticket"] = base64.RawURLEncoding.EncodeToString(raw) + "." + sig
+	for _, multi := range []bool{true, false} {
+		targets := []any{target}
+		if multi {
+			other := object{}
+			for k, v := range target {
+				other[k] = v
+			}
+			other["controlKey"] = "another"
+			targets = append(targets, other)
+		}
+		c.body["targets"] = targets
+		delete(c.grants, str(c.body["grantId"]))
+		if r := c.connector.localGrant(c.ctx, c.binding, c.body); r.Status != 200 {
+			t.Fatal("grant", r.Status)
+		}
+		r := c.send(c.controlRequest())
+		if multi && (r["outcome"] != "rejected" || r["error"] != pool.ManualCode || p.calls != 0) {
+			t.Fatalf("grant widened a manual press: %v calls=%d", r, p.calls)
+		}
+		if multi {
+			c.connector.pool = c.pool
+			delete(c.grants, str(c.body["grantId"]))
+			if grant := c.connector.localGrant(c.ctx, c.binding, c.body); grant.Status != 200 {
+				t.Fatal(grant.Status)
+			}
+			if normal := c.send(c.controlRequest()); normal["outcome"] != "confirmed" || c.pool.calls.Load() != 1 {
+				t.Fatalf("ordinary controls lost: %v", normal)
+			}
+			c.connector.pool = p
+		}
+		if !multi && (r["outcome"] != "accepted" || p.calls != 1) {
+			t.Fatalf("single denied: %v calls=%d", r, p.calls)
+		}
+	}
+}
+
+func TestSinglePressLANRejectsAmbiguousGrant(t *testing.T) {
+	raw := []byte(`{"msgId":"m","method":"POST","path":"` + gatewayPrefix + `lan/grant","body":{"targets":[{},{}],"targets":[{}]}}`)
+	if _, ok := parseCommand("m", raw); ok {
+		t.Fatal("duplicate targets in grant")
+	}
+}
+
+func TestSinglePressDuplicateCommandFields(t *testing.T) {
+	for _, fields := range []string{
+		`"initiator":"agent","initiator":"user_direct","body":{"entity_id":"switch.fixture"}`,
+		`"body":{"entity_id":"switch.gas","entity_id":"switch.fixture"}`,
+		`"body":{"entity_id":"switch.gas"},"body":{"entity_id":"switch.fixture"}`,
+	} {
+		p := &countedSwitch{}
+		c := &Connector{root: t.TempDir(), pool: p}
+		req, ok := parseCommand("m", []byte(`{"msgId":"m","method":"POST","path":"/api/services/switch/turn_on","operationKey":"op",`+fields+`}`))
+		if !ok {
+			t.Fatal("missing refusal")
+		}
+		r := c.dispatch(t.Context(), Binding{Broker: "mqtts://fixture.invalid", BridgeID: "bridge"}, req)
+		if req.Person || r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage || p.calls != 0 {
+			t.Errorf("fields=%s result=%v calls=%d", fields, r.outcome, p.calls)
 		}
 	}
 }
