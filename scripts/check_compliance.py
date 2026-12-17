@@ -25,7 +25,7 @@ DEVELOPMENT = "docs/DEVELOPMENT.md"
 PANTHER = ("deploy/panther-x2/install-panther-x2.sh", "deploy/panther-x2/verify-panther-x2.sh", "docs/PANTHER_X2.md")
 COMMANDS = ("install", "uninstall", "agent install", "agent uninstall", "auth wait", "mcp serve",
             "update status", "update check", "update apply", "update config", "update dismiss", "update rollback")
-WRAPPERS = tuple(f"scripts/{action}.{ext}" for action in ("install", "uninstall") for ext in ("ps1", "sh"))
+WRAPPERS = tuple(f"scripts/{action}.{ext}" for action in ("install", "uninstall", "load-engine") for ext in ("ps1", "sh"))
 # Dashes and underscores separate words in image names, and Chinese text can
 # immediately precede a product name without an intervening space.
 MARK = re.compile(r"(?<![a-z0-9])(?:home[\s_-]*assistant|haos|hass|ha)(?![a-z0-9])", re.I)
@@ -60,7 +60,7 @@ def binary(target):
 
 def inputs(engine_image=None):
     # Restrict the deploy tree to tracked, public templates, never local data.
-    files = [*LEGAL, "docs/INTEGRATIONS.md", *HOME, DEVELOPMENT, *GUIDES, *WRAPPERS]
+    files = [*LEGAL, "docs/INSTALL_TEST.md", "docs/INTEGRATIONS.md", *HOME, DEVELOPMENT, *GUIDES, *WRAPPERS]
     if engine_image is None:
         files.extend([".dockerignore", "engine/Dockerfile", "engine/entrypoint.sh",
                       "engine/configuration.yaml.tmpl", "engine/extract_base_reqs.py",
@@ -171,8 +171,8 @@ def check_legal():
     check_sections(read(LEGAL[-1]))
     for name in ("NOTICE", LEGAL[-1]):
         require(all(s in read(name) for s in ("Written Offer for Corresponding Source", "at least three years",
-                "https://github.com/neuron-future/seenzus-gateway-ota/issues", "https://seenzus.ai",
-                "https://github.com/neuron-future/seenzus-gateway-ota/releases", "engine-debian-packages.tsv",
+                "https://github.com/neuron-future/seenzus-gateway-releases/issues", "https://seenzus.ai",
+                "https://github.com/neuron-future/seenzus-gateway-releases/releases", "engine-debian-packages.tsv",
                 "engine-debian-sources.SHA256SUMS.txt", "https://snapshot.debian.org/package/")),
                 f"Incomplete source offer in {name}")
     require("COPY --from=build /usr/share/doc/ca-certificates/copyright "
@@ -287,7 +287,7 @@ def check_contract(names):
     require(f"engine/constraints-{ENGINE}.txt" in names, "Missing engine version constraints")
     require(set(re.findall(r"(?m)^ARG HA_VERSION=(\S+)", read("engine/Dockerfile"))) == {ENGINE},
             "Engine Dockerfile version mismatch")
-    for name in ("deploy/compose.base.yml", "deploy/compose.full.yml", "scripts/install.sh", "scripts/install.ps1", *PANTHER[:2]):
+    for name in ("deploy/compose.base.yml", "deploy/compose.full.yml", "scripts/install.sh", "scripts/install.ps1", "scripts/load-engine.sh", "scripts/load-engine.ps1", *PANTHER[:2]):
         images = re.findall(r"seenzus-gateway-engine:([0-9.]+)", read(name))
         require(set(images) == {ENGINE}, f"Engine version mismatch: {name}")
     require(f"seenzus-gateway:{v}" in read("deploy/compose.full.yml"), "Compose control image version mismatch")

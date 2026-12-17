@@ -119,4 +119,4 @@ The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) define
 
 套件随附 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt`。离线导出引擎时会按同一镜像 ID 提取 `engine-debian-packages.tsv`，列出二进制包和源码包的精确版本。运行 `seenzus-gateway notices` 可读取完整声明与源码书面要约。
 
-完整离线套件通过同一个不可变镜像 ID 导出引擎归档与 `engine-debian-packages.tsv`，二者均受套件校验清单保护。联网轻量包使用 `--skip-engine-export`，不读取构建机镜像，也不附带该清单。联网安装时请用实际拉取的 GHCR 摘要匹配 [公开发行页](https://github.com/neuron-future/seenzus-gateway-ota/releases) 上的 `engine-debian-packages.tsv`，并下载同一版本的对应源码和校验清单。
+完整离线套件通过同一个不可变镜像 ID 导出引擎归档与 `engine-debian-packages.tsv`，二者均受套件校验清单保护。联网轻量包使用 `--skip-engine-export`，不读取构建机镜像，也不附带该清单。联网安装时请用实际拉取的 GHCR 摘要匹配 [公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 上的 `engine-debian-packages.tsv`，并下载同一版本的对应源码和校验清单。

@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const DefaultManifest = "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json"
+const DefaultManifest = "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json"
 const BuiltinEngine = "seenzus-gateway-engine:2026.12.1"
 const EngineRepository = "ghcr.io/neuron-future/seenzus-gateway-engine"
 

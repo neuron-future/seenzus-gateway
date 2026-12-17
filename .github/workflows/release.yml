@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 # Serialize the public tag decision through private release promotion.
-concurrency: seenzus-gateway-ota-stable
+concurrency: seenzus-gateway-releases-stable
 env:
   ROTATION_TO: ${{ vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO }}
 
@@ -70,7 +70,7 @@ jobs:
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
           export SEENZUS_GATEWAY_SSH_DIR="$tmp"
           export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
-          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
           if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
@@ -143,7 +143,7 @@ jobs:
           export SEENZUS_GATEWAY_SSH_DIR="$tmp"
           export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
           repo="$tmp/pages"
-          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
           if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
@@ -217,7 +217,7 @@ jobs:
           printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | base64 -d |
             /usr/bin/python3 -B scripts/release.py --tag "$GITHUB_REF_NAME" --engine-image "$ENGINE_REF" \
               --engine-packages "$RUNNER_TEMP/sources/engine-debian-packages.tsv" \
-              --ota-sign-stdin --ota-base-url https://neuron-future.github.io/seenzus-gateway-ota/ota --ota-channel stable
+              --ota-sign-stdin --ota-base-url https://neuron-future.github.io/seenzus-gateway-releases/ota --ota-channel stable
           unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
           /usr/bin/python3 -B scripts/check_compliance.py
           (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
@@ -246,7 +246,7 @@ jobs:
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
           export SEENZUS_GATEWAY_SSH_DIR="$tmp"
           export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
-          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
           if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
@@ -297,7 +297,7 @@ jobs:
           export SEENZUS_GATEWAY_SSH_DIR="$tmp"
           export GIT_SSH_COMMAND='/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$SEENZUS_GATEWAY_SSH_DIR/key" -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SEENZUS_GATEWAY_SSH_DIR/known_hosts"'
           repo="$tmp/pages"
-          remote=git@github.com:neuron-future/seenzus-gateway-ota.git
+          remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
           if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi

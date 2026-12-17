@@ -9,6 +9,8 @@
 - 首次安装通常需要联网，用来拉取或构建引擎镜像和安装依赖。
 - 发布包。首个公开版本还在准备中，在此之前可以[从源码构建](DEVELOPMENT.md)。
 
+拿到本地 ZIP 和镜像文件时，先按[安装测试单](INSTALL_TEST.md)校验并导入镜像。
+
 ## 从发布包安装
 
 先对照可信渠道的 `SHA256SUMS.txt` 核对 0.3.2 ZIP，再解压。安装脚本要求 Docker 和 Compose，优先复用本机 `seenzus-gateway-engine:2026.12.1`。缺镜像时，正式发布包按 `engine-image.txt` 中的多架构摘要拉取，未发布的本地 ZIP 则从包内 engine 目录构建。单独下载二进制时可用 `-EngineImage` 或 `--engine-image` 传入可信的 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:<64位摘要>`。首次构建和引擎首次初始化可能需要联网安装依赖。Windows 请在普通用户 PowerShell 执行，先预览，再安装。下面以 Codex 为例。
@@ -80,7 +82,7 @@ seenzus-gateway update apply --dry-run
 - Windows 个人计划任务若在换名时中断，下次启动会从同目录的 `seenzus-gateway.exe.prev` 校验并恢复。也可使用相同版本的可信安装包运行本地安装或卸载，先恢复中断的事务。
 - Docker、NAS 和不能安全写入安装目录的网关使用 `notify_only`。使用 Compose 时，先核对镜像版本，并将 `SEENZUS_GATEWAY_IMAGE` 指向已发布的目标镜像。在原项目目录保留相同的数据目录和服务选项，依次运行 `docker compose -f deploy/compose.full.yml pull` 与 `docker compose -f deploy/compose.full.yml up -d`。原生只读安装请由管理员使用可信的新版安装包。
 
-首次部署须使用已核对更新公钥的正式构建。源码默认不内置 Ed25519 信任公钥。未配置时守护进程正常启动，更新检查、下载和安装均关闭，状态显示 `signing_key_configured=false`。正式发版由 CI 派生新仓公钥，通过 `-ldflags` 和镜像参数 `OTA_PUBLIC_KEY_HEX` 注入。正式版默认从 [seenzus-gateway-ota](https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json) 检查稳定版，发行说明见[公开版本页](https://github.com/neuron-future/seenzus-gateway-ota/releases)。未配置公钥的测试版需手动更新到可信首版。签名与发布步骤见[架构说明](ARCHITECTURE.md#8-签名更新)。
+首次部署须使用已核对更新公钥的正式构建。源码默认不内置 Ed25519 信任公钥。未配置时守护进程正常启动，更新检查、下载和安装均关闭，状态显示 `signing_key_configured=false`。正式发版由 CI 派生新仓公钥，通过 `-ldflags` 和镜像参数 `OTA_PUBLIC_KEY_HEX` 注入。正式版默认从 [seenzus-gateway-releases](https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json) 检查稳定版，发行说明见[公开版本页](https://github.com/neuron-future/seenzus-gateway-releases/releases)。未配置公钥的测试版需手动更新到可信首版。签名与发布步骤见[架构说明](ARCHITECTURE.md#8-签名更新)。
 
 ## Companion services / 伴随服务
 

@@ -7,7 +7,7 @@ import tempfile
 
 import engine_sources as sources
 
-REPO = "neuron-future/seenzus-gateway-ota"
+REPO = "neuron-future/seenzus-gateway-releases"
 API = "repos/" + REPO
 RELEASES = API + "/releases"
 check = sources.check
