@@ -91,9 +91,44 @@ def rehearse(root):
     check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
     assert jobs["verify"]["if"] == "needs.inspect.outputs.build == 'true'"
     assert all(s["if"] == "steps.pages.outputs.build == 'true'" for s in steps[check+1:-1])
+    # Extract only the registry helper. Replace skopeo with local bytes, including errors.
+    registry = next(s["run"] for s in steps if "publish_index()" in s.get("run", ""))
+    helper = registry[registry.index("publish_index()"):registry.index('publish_index "oci:')]
+    assert "docker login" not in helper and "gh " not in helper
+    for mode, ok, writes in (("new", True, 1), ("same", True, 0), ("changed", False, 0),
+                             ("offline", False, 0), ("bad_readback", False, 1)):
+        case = root / mode
+        case.mkdir()
+        fixture = r"""
+set -euo pipefail
+export RUNNER_TEMP=.
+skopeo() {
+  if [[ "$1" == copy ]]; then
+    echo copy >> writes
+    echo "$wanted" > registry.digest
+  elif [[ "$MODE" == offline ]]; then
+    echo "authorization failed" >&2
+    return 1
+  elif [[ "$MODE" == changed || "$MODE" == bad_readback && -e writes ]]; then
+    printf 'other'
+  elif [[ "$MODE" == same || -e writes ]]; then
+    printf 'image'
+  else
+    echo "manifest unknown" >&2
+    return 1
+  fi
+}
+wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
+"""
+        probe = fixture + helper + '\npublish_index oci:fixture example.invalid/image:1 "$wanted"\n'
+        result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=probe.encode(),
+                                capture_output=True, env=dict(os.environ, MODE=mode))
+        assert (result.returncode == 0) == ok, (mode, result.stderr)
+        log = case / "writes"
+        assert (log.read_text().split() if log.exists() else []) == ["copy"] * writes
+    print("PASS registry initial, same, changed, offline and bad readback", flush=True)
     inspect = steps[check]["run"]
-    # Source assets have their own independent offline archive and promotion tests.
-    publish = steps[-2]["run"].replace('--source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt"', '')
+    publish = steps[-2]["run"]
     atomic = 'git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"'
     assert publish.count(atomic) == 1
     publish = publish.replace(atomic, r'''
@@ -107,15 +142,38 @@ def rehearse(root):
     pin = ota.public_hex(key)
     synthetic_release(root / "release", key)
     synthetic_release(root / "other", key, "2")
+    import distribution as dist
+    import engine_sources as sources
+
+    def signed_sources(name):
+        folder = root / name
+        docs = root / (name + "-sources")
+        docs.mkdir()
+        (docs / sources.packages.NAME).write_bytes((folder / sources.packages.NAME).read_bytes())
+        (docs / sources.archive_name(TAG)).write_bytes(b"synthetic source")
+        (docs / sources.SUMS).write_bytes("".join(
+            f"{sources.digest(docs / filename)}  {filename}\n"
+            for filename in [sources.packages.NAME, sources.archive_name(TAG)]).encode())
+        proofs = root / (name + "-proofs")
+        dist.sign(folder, TAG, docs, proofs, key)
+        return {f"ota/stable/{TAG}/{p}": (proofs / p).read_bytes() for p in dist.PROOFS}
+
+    signed_sources("release")
+    rival_proofs = signed_sources("other")
     git(root, "init", "-q", "-b", "main", "base")
     git(root / "base", "commit", "-qm", "base", "--allow-empty")
     env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, ROTATION_TO="",
                GITHUB_REF_NAME=TAG, GH_TOKEN="fixture", SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY="fixture",
+               PUBLIC_COMMIT=git(root / "base", "rev-parse", "HEAD").decode().strip(),
                RUNNER_TEMP=".", GITHUB_OUTPUT="result", PYTHON=sys.executable.replace("\\", "/"))
 
     def step(script, fault, **extra):
         script = script.replace("git@github.com:neuron-future/seenzus-gateway-releases.git", '"$BARE"')
         script = script.replace("/usr/bin/python3 -B scripts/ota_pages.py", '"$PYTHON" -B "$HARNESS" cli')
+        script = script.replace("$RUNNER_TEMP/sources/", "../release-sources/")
+        script = script.replace("$RUNNER_TEMP/proofs", "../release-proofs")
+        export = Path(tempfile.mkdtemp(dir=case)).name
+        script = script.replace("$RUNNER_TEMP/verified/", export + "/")
         assert " push " not in script and "git@" not in script and "gh " not in script
         (case / "result").write_text("")
         result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=script.encode(),
@@ -149,7 +207,7 @@ def rehearse(root):
         if name == "race":
             rival = case / "rival"
             git(case, "clone", "-q", str(bare), "rival")
-            pages.stage(rival, pages.public_files(root / "other", TAG, pin.encode()), pin.encode())
+            pages.stage(rival, pages.public_files(root / "other", TAG, pin.encode()) | rival_proofs, pin.encode())
             git(rival, "commit", "-qm", "rival")
             git(rival, "tag", "-a", TAG, "-m", "rival")
             state = run("race", "build draft atomic", "rejected")

@@ -23,7 +23,7 @@ Network distribution of corresponding source (GPLv3 section 6(d))
 
 Each GHCR release is matched by tag and image digest to freely downloadable
 source at https://github.com/neuron-future/seenzus-gateway-releases/releases .
-Select the matching release, verify the index and architecture digests in
+Select engine-sources-vX.Y.Z for installer vX.Y.Z. Verify the index and architecture digests in
 engine-debian-packages.tsv and use engine-debian-sources.SHA256SUMS.txt
 to check seenzus-gateway-engine-debian-sources-<tag>.tar.gz or its parts.
 Concatenate verified part-aa, part-ab and subsequent parts in order.

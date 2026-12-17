@@ -1,11 +1,16 @@
-"""Stage verified public source assets, then promote only against an existing OTA tag."""
+"""Publish only verified source or installer assets in the public repository."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
-import tempfile
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
+from urllib.parse import urlsplit
 
+import distribution as dist
 import engine_sources as sources
+import ota_release as ota
 
 REPO = "neuron-future/seenzus-gateway-releases"
 API = "repos/" + REPO
@@ -13,87 +18,190 @@ RELEASES = API + "/releases"
 check = sources.check
 
 
-def gh(*args, out=subprocess.PIPE):
-    return subprocess.run(["gh", "api", *args], stdout=out, check=True).stdout
+def gh(*args):
+    return subprocess.check_output(["gh", "api", *args])
 
 
 def listing(path):
-    return [item for page in json.loads(gh("--paginate", "--slurp", path)) for item in page]
+    pages = json.loads(gh("--paginate", "--slurp", path))
+    check(isinstance(pages, list) and pages and all(isinstance(page, list) for page in pages),
+          "Invalid public listing")
+    return [item for page in pages for item in page]
 
 
 def release(tag):
-    matches = [item for item in listing(RELEASES) if item["tag_name"] == tag]
-    check(len(matches) <= 1, "Ambiguous source release")
-    return matches[0] if matches else None
+    records = [item for item in listing(RELEASES) if item["tag_name"] == tag]
+    check(len(records) <= 1, "Ambiguous public release")
+    if not records:
+        return None
+    record = records[0]
+    check(type(record["id"]) is int and record["id"] > 0 and type(record["draft"]) is bool,
+          "Invalid public release identity")
+    return record
 
 
-def check_assets(record, sums):
+class GitHubRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        check(parsed.scheme == "https" and parsed.netloc in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"},
+            "Unexpected asset redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def anonymous(tag, expected):
+    # Never send a token. Verify the served bytes even if the API returned a digest.
+    opener = build_opener(ProxyHandler({}), GitHubRedirect())
+    for name, digest in expected.items():
+        url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+        h = hashlib.sha256()
+        total = 0
+        try:
+            with opener.open(url, timeout=90) as response:
+                check(response.status == 200, "Anonymous asset unavailable")
+                while block := response.read(1 << 20):
+                    total += len(block)
+                    check(total <= sources.LIMIT, "Oversized public asset")
+                    h.update(block)
+        except OSError:
+            raise ValueError("Anonymous download failed: " + name) from None
+        check(total and h.hexdigest() == digest, "Anonymous download differs: " + name)
+
+
+def check_assets(record, expected, *, partial=False):
     assets = listing(f"{RELEASES}/{record['id']}/assets")
-    expected = {sources.SUMS: sources.digest(sums)}
-    for line in sums.read_text("ascii").splitlines():
-        code, name = line.split("  ")
-        check(name not in expected, "Duplicate source asset")
-        expected[name] = code
-    check(len(assets) == len(expected) and {a["name"] for a in assets} == set(expected),
-          "Incomplete public source release")
+    names = set()
     for asset in assets:
-        check(asset["state"] == "uploaded", "Source upload incomplete")
-        code = expected[asset["name"]]
+        name = asset["name"]
+        check(name in expected and name not in names and asset["state"] == "uploaded",
+              "Unexpected, duplicate or unfinished asset")
+        names.add(name)
         if asset.get("digest"):
-            check(asset["digest"] == "sha256:" + code, "Source upload digest differs")
+            check(asset["digest"] == "sha256:" + expected[name], "Public asset digest differs")
         else:
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "asset"
-                with path.open("xb") as out:
-                    gh("-H", "Accept: application/octet-stream", f"{RELEASES}/assets/{asset['id']}", out=out)
-                check(sources.digest(path) == code, "Source upload differs")
+            aid = asset["id"]
+            check(type(aid) is int and aid > 0, "Invalid asset ID")
+            cmd = ["gh", "api", "-H", "Accept: application/octet-stream", f"{RELEASES}/assets/{aid}"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as process:
+                digest = hashlib.file_digest(process.stdout, "sha256").hexdigest()
+                check(process.wait() == 0 and digest == expected[name], "Public asset differs")
+    missing = set(expected) - names
+    check(not missing or partial and record["draft"], "Incomplete public release")
+    return sorted(missing)
 
 
-def stage(tag, folder):
+def ref(tag):
+    obj = json.loads(gh(f"{API}/git/ref/tags/{tag}"))
+    check(obj["ref"] == "refs/tags/" + tag, "Wrong public tag")
+    return obj["object"]["sha"]
+
+
+def validate_release(tag, oid, expected):
+    record = release(tag)
+    check(record and record["draft"] is False and ref(tag) == oid, "Missing or moved public release")
+    check_assets(record, expected)
+    anonymous(tag, expected)
+    again = release(tag)
+    check(again and again["id"] == record["id"] and not again["draft"] and ref(tag) == oid,
+          "Public release changed during verification")
+    check_assets(again, expected)
+
+
+def publish(tag, folder, expected, oid, notes, *, source):
+    check(ref(tag) == oid, "Unexpected public tag object")
+    record = release(tag)
+    if not record:
+        created = json.loads(gh("-X", "POST", RELEASES, "-f", "tag_name=" + tag,
+                                "-f", "name=" + tag, "-f", "body=" + notes, "-F", "draft=true",
+                                "-f", "make_latest=false"))
+        record = release(tag)
+        check(record and record["draft"] and record["id"] == created["id"], "Draft creation failed")
+    if record["draft"]:
+        rid = record["id"]
+        missing = check_assets(record, expected, partial=True)
+        for name in missing:
+            path = folder / name
+            check(path.is_file() and not path.is_symlink() and sources.digest(path) == expected[name],
+                  "Local upload changed")
+            live = release(tag)
+            check(live and live["id"] == rid and live["draft"] and ref(tag) == oid, "Draft changed")
+            # No --clobber, no replacement, and uploads are scoped to the checked draft ID.
+            gh("-X", "POST", "-H", "Content-Type: application/octet-stream", "--input", str(path),
+               f"https://uploads.github.com/{RELEASES}/{rid}/assets?name={name}")
+        check_assets(record, expected)
+        live = release(tag)
+        check(live and live["id"] == rid and live["draft"] and ref(tag) == oid, "Draft changed")
+        result = json.loads(gh("-X", "PATCH", f"{RELEASES}/{rid}", "-F", "draft=false",
+                               "-f", "make_latest=" + ("false" if source else "true")))
+        check(result["id"] == rid and result["tag_name"] == tag and result["draft"] is False,
+              "Public promotion failed")
+    validate_release(tag, oid, expected)
+
+
+def stage(tag, folder, commit, proofs, image):
     sources.verify_assets(folder, tag)
-    old = release(tag)
-    if old:
-        check(old["draft"] and old["name"] == "Engine sources " + tag, "Refusing to replace source release")
-        # Only an interrupted draft of this job may be replaced.
-        gh("-X", "DELETE", f"{RELEASES}/{old['id']}")
-    index = (folder / sources.packages.NAME).read_text("ascii").splitlines()[0].split("\t")[1]
-    body = ("Debian corresponding source for seenzus-gateway-engine@" + index +
-            ". Verify engine-debian-sources.SHA256SUMS.txt, then concatenate any .part-* files in order.")
-    subprocess.run(["gh", "release", "create", tag, "--repo", REPO, "--draft", "--title",
-                    "Engine sources " + tag, "--notes", body, *map(str, sorted(folder.iterdir()))], check=True)
-    record = release(tag)
-    check(record and record["draft"], "Missing public source draft")
-    check_assets(record, folder / sources.SUMS)
+    check((folder / sources.SUMS).read_bytes() == proofs[sources.SUMS], "Source sums differ")
+    expected = dist.source_files(tag, proofs[sources.SUMS])
+    source_tag = "engine-sources-" + tag
+    check(re.fullmatch("[0-9a-f]{40}", commit) and
+          json.loads(gh(API + "/git/ref/heads/main"))["object"]["sha"] == commit,
+          "Public main changed since stable preflight")
+    matches = json.loads(gh(f"{API}/git/matching-refs/tags/{source_tag}"))
+    if not any(item["ref"] == "refs/tags/" + source_tag for item in matches):
+        check(release(source_tag) is None, "Existing release lacks source tag")
+        gh("-X", "POST", API + "/git/refs", "-f", "ref=refs/tags/" + source_tag, "-f", "sha=" + commit)
+    publish(source_tag, folder, expected, commit,
+            f"Corresponding Debian sources for {image}. Verify {sources.SUMS} before joining parts in order.",
+            source=True)
 
 
-def promote(tag):
-    record = release(tag)
-    check(record, "Missing staged source assets")
-    with tempfile.TemporaryDirectory() as tmp:
-        sums = Path(tmp) / sources.SUMS
-        # The atomic Pages push must have created this exact release tag.
-        path = f"{API}/contents/ota/stable/{tag}/{sources.SUMS}?ref={tag}"
-        sums.write_bytes(gh("-H", "Accept: application/vnd.github.raw+json", path))
-        check_assets(record, sums)
-        if record["draft"]:
-            result = json.loads(gh("-X", "PATCH", f"{RELEASES}/{record['id']}", "-F", "draft=false"))
-            check(result["tag_name"] == tag and not result["draft"], "Source publication failed")
-        public = json.loads(gh(f"{RELEASES}/tags/{tag}"))
-        check(public["id"] == record["id"] and not public["draft"], "Wrong published source release")
-        check_assets(public, sums)
+def promote(tag, root, pin):
+    proofs = {name: (root / name).read_bytes() for name in dist.PROOFS}
+    manifest = (root / ota.MANIFEST).read_bytes()
+    dist.verify(tag, manifest, (root / sources.packages.NAME).read_bytes(), proofs, pin)
+    folder = root / "installers"
+    sums = dist.checksum(folder, tag)
+    check(sums == proofs[dist.ZIP_SUMS] == (folder / dist.SUMS).read_bytes(), "Installer list differs")
+    expected = {name: sources.digest(folder / name) for name in dist.archives(tag)}
+    expected[dist.SUMS] = hashlib.sha256(sums).hexdigest()
+    check({p.name for p in folder.iterdir()} == set(expected), "Unexpected installer assets")
+    source = "engine-sources-" + tag
+    oid = (root / "public-tag").read_text("ascii")
+    check(re.fullmatch("[0-9a-f]{40}", oid), "Missing verified public tag")
+    current = json.loads(gh(f"{API}/git/tags/{oid}"))["object"]
+    check(current["type"] == "commit" and current["sha"] == json.loads(
+        gh(API + "/git/ref/heads/main"))["object"]["sha"], "Installer tag no longer current")
+    parents = json.loads(gh(API + "/git/commits/" + current["sha"]))["parents"]
+    check(len(parents) == 1, "Unexpected public commit ancestry")
+    validate_release(source, parents[0]["sha"], dist.source_files(tag, proofs[sources.SUMS]))
+    notes = (f"Verify your ZIP against {dist.SUMS} before extraction. Docker and Compose required. "
+             f"Engine: {json.loads(manifest)['engine_image']}. "
+             f"Corresponding sources: https://github.com/{REPO}/releases/tag/{source}")
+    publish(tag, folder, expected, oid, notes, source=False)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage", type=Path)
-    mode.add_argument("--promote", action="store_true")
+    mode.add_argument("--promote", type=Path)
+    parser.add_argument("--proof-dir", type=Path)
+    parser.add_argument("--public-commit")
     args = parser.parse_args()
     sources.archive_name(args.tag)
+    pin = ota.expected_pin()
     repo = json.loads(gh(API))
-    check(repo["visibility"] == "public" and repo["has_issues"], "Require public source and support access")
+    check(repo["visibility"] == "public" and repo["has_issues"] and repo["full_name"] == REPO,
+          "Require public source and support access")
     if args.stage:
-        stage(args.tag, args.stage)
+        folder = dist.policy.OUTPUT / "release"
+        proofs = dist.validate_local(folder, args.tag, args.proof_dir, pin)
+        image = json.loads((folder / ota.MANIFEST).read_bytes())["engine_image"]
+        stage(args.tag, args.stage, args.public_commit, proofs, image)
     else:
-        promote(args.tag)
+        promote(args.tag, args.promote, pin)
+
+
+if __name__ == "__main__":
+    main()

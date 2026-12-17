@@ -60,7 +60,7 @@ def binary(target):
 
 def inputs(engine_image=None):
     # Restrict the deploy tree to tracked, public templates, never local data.
-    files = [*LEGAL, "docs/INSTALL_TEST.md", "docs/COMMUNITY.md", "docs/INTEGRATIONS.md", "docs/GATEWAY_INTEGRATIONS.md", "docs/GATEWAY_LAN.md", *HOME, DEVELOPMENT, *GUIDES, *WRAPPERS]
+    files = [*LEGAL, "docs/COMMUNITY.md", "docs/INTEGRATIONS.md", "docs/GATEWAY_INTEGRATIONS.md", "docs/GATEWAY_LAN.md", *HOME, *GUIDES, *WRAPPERS]
     if engine_image is None:
         files.extend([".dockerignore", "engine/Dockerfile", "engine/entrypoint.sh",
                       "engine/configuration.yaml.tmpl", "engine/extract_base_reqs.py",
@@ -69,10 +69,12 @@ def inputs(engine_image=None):
         require(isinstance(engine_image, str) and
                 re.fullmatch(r"ghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}", engine_image),
                 "Expected the immutable GHCR engine image reference")
-    files.extend(name for name in tracked() if name.startswith("deploy/") and
-                 (re.fullmatch(r"deploy/compose\.[\w.-]+\.yml", name) or
-                  name in {"deploy/mosquitto/mosquitto.conf", "deploy/Dockerfile.seenzus-gateway", "deploy/engine_guard.py",
-                           "deploy/Dockerfile.seenzus-gateway.dockerignore", "deploy/templates.go"}))
+    # Only runtime deployment data. No source files for building the private control plane.
+    files.extend(["deploy/engine_guard.py", "deploy/mosquitto/mosquitto.conf"])
+    files.extend(f"deploy/compose.{name}.yml" for name in (
+        "base", "full", "machine", "matter", "mosquitto", "owner-engine", "owner-mosquitto", "update", "zigbee2mqtt"))
+    committed = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"))
+    require(set(files) <= committed, "Untracked installer inputs")
     for name in files:
         path = ROOT / name
         require(path.resolve() == path and path.is_file(), f"Unexpected input: {name}")
@@ -154,17 +156,21 @@ def check_release_order(workflow):
     require("vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO" in active, "Missing rotation control")
     require("--push" not in inspect and "skopeo copy" not in inspect,
             "Unexpected publication in inspect")
-    first = min(publish.index("skopeo copy"), publish.index("--push"))
+    require("--push" not in publish and publish.count("skopeo copy") == 1 and
+            publish.count("publish_index ") == 2 and "MANIFEST_UNKNOWN" in publish,
+            "Require guarded registry copies only")
+    first = publish.index("skopeo copy")
     before = publish[:first]
     pos = -1
     for step in ("scripts/ota_release.py", "--check-channel", "type=oci,", "scripts/engine_oci.py",
                  "scripts/engine_sources.py download", "scripts/engine_sources.py build",
                  "scripts/engine_sources.py verify", "--ota-sign-stdin", "--build-arg OTA_PUBLIC_KEY_HEX=",
-                 "--check-channel", "scripts/engine_source_release.py", "--stage"):
+                 "--check-channel", "--source-sums", "--proof-dir", "PUBLIC_COMMIT=",
+                 "scripts/engine_source_release.py", "--stage", "--public-commit"):
         pos = before.find(step, pos + 1)
         require(pos >= 0, "Missing or misordered pre-publication check: " + step)
     require("skopeo copy --all --preserve-digests" in publish and "engine-debian-packages.tsv" in publish and
-            "--source-sums" in publish and "--promote" in publish, "Missing source publication checks")
+            publish.count("--export") == 2 and publish.index("--promote") > publish.index("push --atomic"), "Missing source publication checks")
 
 
 def check_legal():
@@ -254,6 +260,16 @@ def check_marks(names):
         elif name == "internal/webui/icons.go":
             text = text.replace("https://brands.home-assistant.io/_/", "brands/")
             text = text.replace("// differs from the component domain on the Home Assistant brands CDN.", "")
+        elif name == "internal/engine/seenzus_loader/__init__.py":
+            # The upstream loader API requires these imports and the hass argument.
+            import io
+            import tokenize
+            for statement in ("from homeassistant import loader", "from homeassistant.components import websocket_api",
+                              "from homeassistant.helpers import config_validation as cv, translation"):
+                text = text.replace(statement, statement.replace("homeassistant", "upstream"), 1)
+            tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+            text = tokenize.untokenize(t._replace(string="engine") if t.type == tokenize.NAME and t.string == "hass"
+                                       else t for t in tokens)
         elif name == "internal/engine/onboard.go":
             text = text.replace('"handler": []any{"homeassistant", nil}', '"handler": upstream')
         elif name == "engine/Dockerfile":

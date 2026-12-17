@@ -21,8 +21,8 @@
 ```
 
 - 配置 `archive_sha256` 时，必须填写 64 位小写十六进制摘要和完整的 40 位提交。不能用请求覆盖此域的仓库或提交。镜像按原始字节保存 ZIP，重新压缩、修改文件顺序或重新生成归档都可能改变摘要。遇到变化应重新审查，不能自动更新摘要。
-- 旧目录、未锁包的内置社区条目和自定义 `--repository https://github.com/owner/repo --ref <ref>` 仍可直连 GitHub。首次预览只信任官方 HTTPS 响应，确认时重验整个预览包。这种模式标为 `github-preview`，没有独立的发布方校验。需要独立信任锚时，使用锁包目录和仅镜像模式。原有小米、美的 HEAD 条目须用可信目录覆盖后才会走镜像。
-- 内置域、`seenzus_bridge`、`seenzus_loader` 保留。安装只解压目标集成，保留许可证原文、单独的许可证摘要与非商用提示。小米的限制标记不能被目录关闭。网关不分发第三方集成，镜像运营方还需单独确认再分发许可。
+- 旧目录、未锁包的内置社区条目和自定义 `--repository https://github.com/owner/repo --ref <ref>` 仍可直连 GitHub。首次预览只信任官方 HTTPS 响应，确认时重验整个预览包。这种模式标为 `github-preview`，没有独立的发布方校验。需要独立信任锚时，使用锁包目录和仅镜像模式。可用的 HEAD 条目须用可信目录覆盖后才会走镜像。
+- 内置域、`seenzus_bridge`、`seenzus_loader` 保留。安装只解压目标集成，保留许可证原文、单独的许可证摘要与非商用提示。暂缓提供的集成不会因自管目录、镜像或离线恢复而开放。已有账号仍可控制、重新授权或移除，移除后暂不能重新接入。网关不分发第三方集成，镜像运营方还需单独确认再分发许可。
 
 ## 下载源与确认
 
@@ -51,7 +51,7 @@ seenzus-gateway integration install fixture_light
 
 没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后仍需验证可见性。激活失败保留安装记录和 pending 标记。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
 
-网关保留既有 `engine/configuration.yaml`。旧受管实例可在获准的维护窗口核对同版本源码，将 [seenzus_loader](../internal/engine/seenzus_loader) 下的两个文件放入空的 `engine/custom_components/seenzus_loader/`，在 YAML 顶层添加 `seenzus_loader:` 并重启一次。避免覆盖同名内容。外部引擎仍由其管理员控制重启，网关不接管其生命周期。
+网关保留既有 `engine/configuration.yaml`。旧受管实例可在获准的维护窗口由有开发仓权限的管理员核对同版本源码，将 `internal/engine/seenzus_loader` 下的两个文件放入空的 `engine/custom_components/seenzus_loader/`，在 YAML 顶层添加 `seenzus_loader:` 并重启一次。避免覆盖同名内容。外部引擎仍由其管理员控制重启，网关不接管其生命周期。
 
 实现参考 HA Core [2026.12.1](https://github.com/home-assistant/core/blob/2026.12.1/homeassistant/components/marketplace/repositories/integration.py) 和 [2026.12.2](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/marketplace/repositories/integration.py) 的 Marketplace。重扫依赖进程内 Python 接口，升级引擎时需重新验证。可从仓库根目录执行以下隔离夹具，使用本地引擎、临时目录和合成域。
 

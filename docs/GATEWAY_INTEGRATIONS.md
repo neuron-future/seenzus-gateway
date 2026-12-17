@@ -16,7 +16,7 @@ seenzus 的服务端在请求前后核对来源管理权限。Broker ACL 必须�
 | POST auth/submit | sessionId、revision、stepId、data | 许可、区域、凭据或空间选择 |
 | POST auth/callback | sessionId、revision、stepId、data | 仅接收该次登录的 code 和 state |
 
-仅当网关通告 `capabilities.integration_pairing_language=true` 时，服务端才可在 `POST auth/start` 的 `owner`、`domain` 之外传入 `language`。仅接受字符串 `"zh-Hans"` 或 `"en"`，不裁剪空白。非法值或额外字段返回 400。省略时沿用网关默认语言。相同 owner 和 domain 重复启动会返回现有活动会话快照，语言保持不变。会话语言用于许可提示、地区列表和小米集成语言，原始许可正文和审批摘要保持不变。
+仅当网关通告 `capabilities.integration_pairing_language=true` 时，服务端才可在 `POST auth/start` 的 `owner`、`domain` 之外传入 `language`。仅接受字符串 `"zh-Hans"` 或 `"en"`，不裁剪空白。非法值或额外字段返回 400。省略时沿用网关默认语言。相同 owner 和 domain 重复启动会返回现有活动会话快照，语言保持不变。会话语言用于许可提示、地区列表和集成语言，原始许可正文和审批摘要保持不变。
 
 每个 owner 在该次绑定中最多有一个活动会话，有效期十分钟。此时启动另一集成返回 409，结果顶层的 `error` 固定为 `authorization_conflict`。每个提交必须匹配当前步骤，成功后版本递增。客户端在 waiting 时可订阅不保留的 `state/auth_session_changed` 空对象并重新查询。此事件不含输入、身份和授权地址。内存重放保护只保存短期消息 ID，重启后旧会话失效。协议未提供跨重启的 start 时效证明，服务端须禁用过期命令重发。已提交的安装可能需要重启引擎。服务端事后复核不能回滚已执行的操作。
 

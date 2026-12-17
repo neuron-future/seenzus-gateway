@@ -1098,7 +1098,7 @@ try {
       await localOnly.waitFor();
       paired = cleanupPending = false;
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await page.getByText("将本机设备接入 seenzus", { exact: true }).waitFor();
+      await page.getByText("未绑定", { exact: true }).waitFor();
       await localOnly.waitFor({ state: "detached" });
       // A change that races submission can reach the server before the next poll.
       paired = cleanupPending = replaceBeforeUnbind = true;
@@ -1125,7 +1125,7 @@ try {
       await reopen();
       await click("解除绑定");
       await localOnly.click();
-      await page.getByRole("button", { name: "绑定 seenzus", exact: true }).waitFor();
+      await page.getByRole("button", { name: "连接 seenzus", exact: true }).waitFor();
       assert.equal(unbindCalls, 5);
       assert.ok(!paired && !cleanupPending);
       checks.push("localized safe faults and explicit local-only unbind after cleanup_pending or pending_cleanup");

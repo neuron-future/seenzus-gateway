@@ -19,7 +19,7 @@ type serviceTimePool struct {
 	offUpdated any
 }
 
-func (p *serviceTimePool) PrepareControl(_, service string, body object) (func(context.Context) (any, error), error) {
+func (p *serviceTimePool) PrepareControl(_, service string, body object, _ bool) (func(context.Context) (any, error), error) {
 	row := object{"entity_id": body["entity_id"], "attributes": object{}, "state": "on", "last_updated": "2026-12-16T17:01:03Z"}
 	if service == "turn_off" {
 		row["state"] = "off"

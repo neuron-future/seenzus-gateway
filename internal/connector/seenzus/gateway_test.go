@@ -14,6 +14,7 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 )
 
 func TestGatewayWireNamespace(t *testing.T) {
@@ -125,7 +126,9 @@ func (g *sessionGateway) Auth(ctx, binding context.Context, action, owner string
 
 func TestRemoteStartWire(t *testing.T) {
 	g := new(sessionGateway)
-	g.manager = authsession.New(t.TempDir(), 1, func(_ context.Context, group, action string, _ object) (any, error) {
+	root := t.TempDir()
+	availabilitytest.Enable(t, root)
+	g.manager = authsession.New(root, 1, func(_ context.Context, group, action string, _ object) (any, error) {
 		switch group + "/" + action {
 		case "device/list":
 			return []object{}, nil
@@ -245,7 +248,9 @@ func TestRemoteCancelNotification(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, stop := context.WithCancel(t.Context())
 		g := new(sessionGateway)
-		g.manager = authsession.New(t.TempDir(), 1, func(ctx context.Context, group, action string, args object) (any, error) {
+		root := t.TempDir()
+		availabilitytest.Enable(t, root)
+		g.manager = authsession.New(root, 1, func(ctx context.Context, group, action string, args object) (any, error) {
 			if group == "integration" && action == "search" {
 				return []object{{"domain": args["query"], "source": "builtin"}}, nil
 			}

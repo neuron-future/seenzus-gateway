@@ -9,7 +9,7 @@ Every brand of device comes with its own app. seenzus Gateway connects them to a
 - **You connect, you authorize.** You choose which accounts to connect and can remove them at any time.
 - **Runs on your machine.** Use a computer, NAS or mini PC. Device history stays on that machine for 7 days by default.
 - **Use your own AI assistant.** Compatible MCP clients can connect.
-- **Free and open source.** Basic local use needs no seenzus account. Device makers or AI services may ask you to sign in.
+- **Free to use.** Basic local use needs no seenzus account. Device makers or AI services may ask you to sign in.
 
 The gateway cannot set timers, link devices or give control while you are away. For these, or to share with other people, you can connect seenzus: [China](https://app.seenzus.cn/?source=gateway) · [International](https://seenzus.ai/?source=gateway). This is optional.
 
@@ -27,11 +27,12 @@ The gateway cannot set timers, link devices or give control while you are away. 
 
 ## Let your AI install it
 
-The first public package is still being prepared. Once it is released, send this message to your AI:
+Once the installer is available on the [releases page](https://github.com/neuron-future/seenzus-gateway-releases/releases), send this message to your AI.
 
 ```text
 Please install seenzus Gateway for me.
-First read the README and SKILL.md at https://github.com/neuron-future/seenzus-gateway.
+Get the correct ZIP and SHA256SUMS.txt from the same stable vX.Y.Z release at https://github.com/neuron-future/seenzus-gateway-releases/releases.
+Verify the ZIP before extracting it. Read the included README and SKILL.md.
 Check whether this computer meets the requirements, tell me what will change,
 and wait for my approval before installing.
 Then help me connect my first device.
@@ -39,7 +40,7 @@ When an account login is needed, give me the link to the local page.
 Do not ask me to send you a password.
 ```
 
-To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, with commands). To try it today, [build from source](docs/DEVELOPMENT.md).
+To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, with commands). Keep the extracted directory for uninstallation.
 
 ## How it works
 
@@ -76,7 +77,7 @@ When you use the gateway on its own, device states and history stay on your mach
 Creating a pairing link sends the machine name, installation ID and software versions. Your connected space receives device and control IDs, names, manufacturer, model, area, states, readings and changes. It also receives account IDs and titles (possibly login names), command results, gateway and update status and, when direct access is active, the local network address. The page shows this list before you connect. The 7 days of history on your machine are not uploaded. If you connect a new account from within seenzus, the login details you enter pass through seenzus to the gateway.
 
 **Does it cost anything?**
-The gateway is free and open source. Your AI agent may have its own costs.
+The gateway is free to use. Your AI agent may have its own costs.
 
 **Can I use it without signing up?**
 Yes. Basic local use needs no seenzus account, and viewing and basic control keep working. Device makers or AI services may ask you to sign in.
@@ -93,11 +94,10 @@ The gateway stops. To keep it running, install it on something that stays on, su
 | Instructions for AI agents | [SKILL.md](SKILL.md) |
 | Commands, HTTP API and MCP tools | [Control API](docs/CONTROL_API.md) |
 | Design and signed updates | [Architecture](docs/ARCHITECTURE.md) (Chinese) |
-| Build and test from source | [Development](docs/DEVELOPMENT.md) |
 
 ## Disclaimer
 
-1. seenzus Gateway is an independent open-source project. It is not affiliated with, partnered with or endorsed by any device brand, platform or third-party open-source project. Names and trademarks belong to their respective owners.
+1. seenzus Gateway is an independent project. It is not affiliated with, partnered with or endorsed by any device brand, platform or third-party open-source project. Names and trademarks belong to their respective owners.
 2. You connect and authorize your own devices and accounts. Make sure you have the right to use them and follow the terms of the services involved.
 3. Compatibility depends on the device model, your region and the service provider. Features may change or stop working when a provider changes its service.
 4. Do not rely on it as the only means for security, medical, fire safety or other critical purposes. Keep the original manual controls for locks, gas and heating devices. The limits on AI go by device type and name and cannot recognize every device.

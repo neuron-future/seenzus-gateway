@@ -1,5 +1,6 @@
 """Collect exact Debian sources in a disposable trixie container, then archive offline."""
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -179,19 +180,30 @@ def build(metadata, spool, dest, tag, limit=LIMIT):
         for name in ("os-release", "PACKAGES.tsv", "sources.list.d/debian.sources"):
             entries[f"metadata/{arch}/{name}"] = metadata / arch / name
     # Never include untracked build output, credentials or a Git checkout.
-    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "engine/"], cwd=ROOT)
-    for name in tracked.decode().strip("\0").split("\0") + [
+    tracked = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"))
+    for name in ["engine/Dockerfile", "engine/configuration.yaml.tmpl", "engine/entrypoint.sh",
+            "engine/extract_base_reqs.py", "engine/prepare_image.py", "engine/trim_arm64.py",
+            "engine/constraints-2026.12.1.txt",
             ".dockerignore", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt",
             "scripts/engine_sources.py", "scripts/engine_packages.py", "scripts/engine_oci.py"]:
+        check(name in tracked and (ROOT / name).resolve() == ROOT / name, "Untracked or redirected build input")
         entries[name] = ROOT / name
     entries[packages.NAME] = metadata / packages.NAME
     check("engine/Dockerfile" in entries, "Missing engine build inputs")
     archive = dest / archive_name(tag)
     dest.mkdir(parents=True)
-    with tarfile.open(archive, "x:gz", compresslevel=1) as output:
+    # Repeating a build from identical inputs must not change published checksums.
+    def normalize(info):
+        info.mtime = info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.mode = 0o755 if info.name.endswith(".sh") else 0o644
+        return info
+
+    with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+            compresslevel=1, mtime=0) as compressed, tarfile.open(fileobj=compressed, mode="w|") as output:
         for filename, path in sorted(entries.items()):
             check(path.is_file() and not path.is_symlink(), "Unexpected source path")
-            output.add(path, arcname=filename, recursive=False)
+            output.add(path, arcname=filename, recursive=False, filter=normalize)
     # Read the finished archive back before allowing any registry writes.
     with tarfile.open(archive, "r|gz") as contents:
         for member in contents:

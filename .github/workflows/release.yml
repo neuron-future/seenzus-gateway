@@ -158,7 +158,7 @@ jobs:
             git -C "$repo" remote add origin "$remote"
             git -C "$repo" fetch --depth=1 --no-tags origin "$tag:$tag"
             [[ "$(git -C "$repo" rev-parse "$tag")" == "${current%%$'\t'*}" ]]
-            private --recover "$repo"
+            private --recover "$repo" --export "$RUNNER_TEMP/verified/installers"
           else
             [[ "$BUILD_ALLOWED" == true ]]
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -174,7 +174,7 @@ jobs:
       - if: steps.pages.outputs.build == 'true'
         name: Build and verify the tagged release
         run: |
-          /usr/bin/python3 -B -m unittest scripts/test_ota_release.py
+          /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py
           npm --prefix web ci
           npm --prefix web run build
       - if: steps.pages.outputs.build == 'true'
@@ -216,7 +216,7 @@ jobs:
           export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
           printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | base64 -d |
             /usr/bin/python3 -B scripts/release.py --tag "$GITHUB_REF_NAME" --engine-image "$ENGINE_REF" \
-              --engine-packages "$RUNNER_TEMP/sources/engine-debian-packages.tsv" \
+              --engine-packages "$RUNNER_TEMP/sources/engine-debian-packages.tsv" --proof-dir "$RUNNER_TEMP/proofs" \
               --ota-sign-stdin --ota-base-url https://neuron-future.github.io/seenzus-gateway-releases/ota --ota-channel stable
           unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
           /usr/bin/python3 -B scripts/check_compliance.py
@@ -225,7 +225,7 @@ jobs:
       - if: steps.pages.outputs.build == 'true'
         name: Verify the control image pin on both architectures
         run: |
-          docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly \
+          docker buildx build --platform linux/amd64,linux/arm64 --output "type=oci,dest=$RUNNER_TEMP/control.tar" \
             --build-arg OTA_PUBLIC_KEY_HEX="$OTA_PUBLIC_KEY_HEX" -f deploy/Dockerfile.seenzus-gateway .
       - if: steps.pages.outputs.build == 'true'
         name: Recheck stable key immediately before publication
@@ -253,12 +253,17 @@ jobs:
           git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
           [[ -z "$(git ls-remote --refs "$remote" "$tag")" ]]
+          # Stage locally to reject non-increasing stable versions before ANY new public write.
+          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "$tmp/channel" "${pins[@]}" \
+            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt" --proof-dir "$RUNNER_TEMP/proofs"
+          echo "PUBLIC_COMMIT=$(git -C "$tmp/channel" rev-parse HEAD)" >> "$GITHUB_ENV"
       - if: steps.pages.outputs.build == 'true'
-        name: Stage and verify the public source Release assets
+        name: Publish non-latest sources and verify all anonymous downloads
         env:
           GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
         run: |
-          python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --stage "$RUNNER_TEMP/sources"
+          /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --stage "$RUNNER_TEMP/sources" \
+            --proof-dir "$RUNNER_TEMP/proofs" --public-commit "$PUBLIC_COMMIT"
       - if: steps.pages.outputs.build == 'true'
         name: Publish only the validated engine index and pinned gateway
         env:
@@ -268,14 +273,30 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           engine=$(jq -er .engine output/m3/release/manifest.json)
-          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/registry.digest" \
-            --authfile "$HOME/.docker/config.json" "oci:$RUNNER_TEMP/oci" "docker://${ENGINE_REF%@*}:$engine"
-          [[ "$(cat "$RUNNER_TEMP/registry.digest")" == "${ENGINE_REF#*@}" ]]
-          skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$ENGINE_REF" > "$RUNNER_TEMP/published.json"
-          [[ "sha256:$(sha256sum "$RUNNER_TEMP/published.json" | cut -d' ' -f1)" == "${ENGINE_REF#*@}" ]]
-          docker buildx build --platform linux/amd64,linux/arm64 --push \
-            --build-arg OTA_PUBLIC_KEY_HEX="$OTA_PUBLIC_KEY_HEX" \
-            -t "ghcr.io/neuron-future/seenzus-gateway:${GITHUB_REF_NAME#v}" -f deploy/Dockerfile.seenzus-gateway .
+          # The stable job is serialized. Never repoint an existing registry tag on a retry.
+          publish_index() {
+            local src="$1" target="$2" digest="$3" raw="$RUNNER_TEMP/registry.json"
+            local auth="$HOME/.docker/config.json" ref
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+            if skopeo inspect --raw --authfile "$auth" "docker://$target" > "$raw" 2> "$raw.err"; then
+              [[ "sha256:$(sha256sum "$raw" | cut -d' ' -f1)" == "$digest" ]] || return 1
+            else
+              # Auth, transport and ambiguous errors must never be treated as missing.
+              grep -Eq 'manifest unknown|MANIFEST_UNKNOWN' "$raw.err" || return 1
+              skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/registry.digest" \
+                --authfile "$auth" "$src" "docker://$target"
+              [[ "$(cat "$RUNNER_TEMP/registry.digest")" == "$digest" ]] || return 1
+            fi
+            for ref in "$target" "${target%:*}@$digest"; do
+              skopeo inspect --raw --authfile "$auth" "docker://$ref" > "$raw"
+              [[ "sha256:$(sha256sum "$raw" | cut -d' ' -f1)" == "$digest" ]] || return 1
+            done
+          }
+          publish_index "oci:$RUNNER_TEMP/oci" "${ENGINE_REF%@*}:$engine" "${ENGINE_REF#*@}"
+          control="oci-archive:$RUNNER_TEMP/control.tar"
+          skopeo inspect --raw "$control" > "$RUNNER_TEMP/control.json"
+          publish_index "$control" "ghcr.io/neuron-future/seenzus-gateway:${GITHUB_REF_NAME#v}" \
+            "sha256:$(sha256sum "$RUNNER_TEMP/control.json" | cut -d' ' -f1)"
       - name: Verify the private draft, commit Pages atomically, then promote by ID
         if: steps.pages.outputs.build == 'true'
         shell: bash
@@ -307,8 +328,9 @@ jobs:
           current=$(git ls-remote --refs "$remote" "$tag")
           [[ -z "$current" ]]
           git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$repo"
+          [[ "$(git -C "$repo" rev-parse HEAD)" == "$PUBLIC_COMMIT" ]]
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "$repo" "${pins[@]}" \
-            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt"
+            --source-sums "$RUNNER_TEMP/sources/engine-debian-sources.SHA256SUMS.txt" --proof-dir "$RUNNER_TEMP/proofs"
           (
             cd "$repo"
             git config user.name 'github-actions[bot]'
@@ -321,9 +343,9 @@ jobs:
           # No published private assets are changed before both refs advance.
           release_id=$(private --prepare "$repo")
           git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"
-          private --recover "$repo" --release-id "$release_id"
-      - name: Publish verified public sources for the immutable OTA tag, including recovery
+          private --recover "$repo" --export "$RUNNER_TEMP/verified/installers" --release-id "$release_id"
+      - name: Publish the five verified installer assets, including recovery
         env:
           GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
         run: |
-          python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --promote
+          /usr/bin/python3 -B scripts/engine_source_release.py "$GITHUB_REF_NAME" --promote "$RUNNER_TEMP/verified"

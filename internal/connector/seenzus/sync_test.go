@@ -1323,7 +1323,7 @@ type readbackFixture struct {
 	observed pool.Entity
 }
 
-func (p *readbackFixture) PrepareControl(string, string, object) (func(context.Context) (any, error), error) {
+func (p *readbackFixture) PrepareControl(string, string, object, bool) (func(context.Context) (any, error), error) {
 	return func(context.Context) (any, error) {
 		return object{"states": []object{p.observed.WireState()}}, nil
 	}, nil

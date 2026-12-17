@@ -7,9 +7,9 @@
 - 已启动的 Docker 和 Docker Compose。安装脚本会检查，缺少时直接退出。
 - 可用的发布包平台：Windows x64、macOS（Apple 芯片）、Linux x64 和 Linux ARM64。
 - 首次安装通常需要联网，用来拉取或构建引擎镜像和安装依赖。
-- 发布包。首个公开版本还在准备中，在此之前可以[从源码构建](DEVELOPMENT.md)。
+- 从[公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 的正式版 `vX.Y.Z` 下载适配本机的 ZIP 和同版 `SHA256SUMS.txt`。外部清单只列四个 ZIP，包内同名文件只校验程序。文件缺失或摘要不符时停止安装。引擎对应源码另见 `engine-sources-vX.Y.Z`。
 
-拿到本地 ZIP 和镜像文件时，先按[安装测试单](INSTALL_TEST.md)校验并导入镜像。
+Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macOS 用 `shasum -a 256 文件名.zip`，Linux 用 `sha256sum 文件名.zip`。将结果与同名 ZIP 所在行的 64 位十六进制摘要逐字比较。公开安装包不需要单独下载内部测试镜像。
 
 ## 安装会改动什么
 
@@ -42,7 +42,7 @@
 
 ## 从发布包安装
 
-先对照可信渠道的 `SHA256SUMS.txt` 核对 0.3.2 ZIP，再解压。安装脚本要求 Docker 和 Compose，优先复用本机 `seenzus-gateway-engine:2026.12.1`。缺镜像时，正式发布包按 `engine-image.txt` 中的多架构摘要拉取，未发布的本地 ZIP 则从包内 engine 目录构建。单独下载二进制时可用 `-EngineImage` 或 `--engine-image` 传入可信的 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:<64位摘要>`。首次构建和引擎首次初始化可能需要联网安装依赖。Windows 请在普通用户 PowerShell 执行，先预览，再安装。下面以 Codex 为例。
+先对照可信渠道的 `SHA256SUMS.txt` 核对 0.3.2 ZIP，再解压。安装脚本要求 Docker 和 Compose，优先复用本机 `seenzus-gateway-engine:2026.12.1`。缺镜像时，正式发布包按 `engine-image.txt` 中的多架构摘要拉取，未发布的本地 ZIP 则从包内 engine 目录构建。已有同名本地镜像时，脚本不会重新拉取。安装前请核对镜像来源及其 RepoDigests 与包内引用是否一致，无法确认时停止安装。首次构建和引擎首次初始化可能需要联网安装依赖。Windows 请在普通用户 PowerShell 执行，先预览，再安装。下面以 Codex 为例。
 
 ```powershell
 .\scripts\install.ps1 -DryRun -Client codex
@@ -53,7 +53,7 @@
 
 Docker Desktop 使用当前用户的登录任务，安装到 `%LOCALAPPDATA%\Programs\seenzus-gateway\bin`。重新打开终端和 Agent，再访问 [本机仪表盘](http://127.0.0.1:9792/)。新安装将引擎放在 18123，原有数据目录保留原端口。仅 Windows 的 hosts 配置需要单独同意提权。若已有同名记录、局域网名称冲突或不希望修改系统文件，用 `-NoHosts` 跳过并在授权页粘贴回调。占用 8123 也会阻止自动接收。仅系统级 Docker 配合管理员使用 `-Mode service`，个人 Agent 分开配置。
 
-Linux 用户单元和 macOS 登录代理使用 `~/.local/bin/seenzus-gateway`。解压后先给文件加执行权限，按需把该目录加入 shell 的 PATH。Linux 系统模式单独以管理员运行，选 `--scope system`，使用 `/usr/local/bin/seenzus-gateway` 和 `/var/lib/seenzus-gateway`。下载引导可改用 `--release-url` 和可信的 `--sha256`（PowerShell 对应 `-ReleaseUrl` 与 `-Sha256`），仅支持 GitHub Release 二进制地址。
+Linux 用户单元和 macOS 登录代理使用 `~/.local/bin/seenzus-gateway`。解压后先给文件加执行权限，按需把该目录加入 shell 的 PATH。Linux 系统模式单独以管理员运行，选 `--scope system`，使用 `/usr/local/bin/seenzus-gateway` 和 `/var/lib/seenzus-gateway`。公开版只提供 ZIP 和外部校验清单，请勿把 ZIP 地址传给只接受独立二进制的 `--release-url` 或 `-ReleaseUrl`。
 
 ```sh
 chmod +x seenzus-gateway

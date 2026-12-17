@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -177,6 +178,7 @@ func TestRemoteXiaomiLanguageAndFold(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
+			availabilitytest.Enable(t, root)
 			if err := config.WritePrivate(root, "engine.json", object{"token": "test-only"}); err != nil {
 				t.Fatal(err)
 			}

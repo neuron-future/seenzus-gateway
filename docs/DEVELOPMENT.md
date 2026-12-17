@@ -1,5 +1,7 @@
 # 从源码构建与验证
 
+以下构建步骤需要私有开发仓访问权限。公开安装请看[安装与更新](INSTALL.md)。使用 `python -B scripts/release.py --installer-output output/m3/installers` 可在新目录生成四个 ZIP 和独立校验清单。未签名产物仅限测试。
+
 面向想自己构建或参与开发的人。只想安装使用，请看 [安装与更新](INSTALL.md)。
 
 ## Build and start / 构建与启动
@@ -50,7 +52,7 @@ seenzus-gateway uses the Apache-2.0 licensed Home Assistant Core as its device e
 
 ### 引擎对应源码
 
-在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择版本，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
+在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择对应安装版本的 `engine-sources-vX.Y.Z`，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
 
 签发公钥的核对与轮换见 [发布审批与对应源码](ARCHITECTURE.md#发布审批与对应源码)。
 

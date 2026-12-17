@@ -246,6 +246,9 @@ class DistributionChecks(unittest.TestCase):
         self.make_source()
         sources.build(self.meta, self.spool, self.output, self.tag, limit=4096)
         names = sources.verify_assets(self.output, self.tag)
+        repeated = self.root / "repeat"
+        sources.build(self.meta, self.spool, repeated, self.tag, limit=4096)
+        self.assertEqual((self.output / sources.SUMS).read_bytes(), (repeated / sources.SUMS).read_bytes())
         self.assertTrue(names[1].endswith(".part-aa") and names[2].endswith(".part-ab"))
         data = b"".join((self.output / name).read_bytes() for name in names[1:])
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
@@ -269,16 +272,13 @@ class DistributionChecks(unittest.TestCase):
         sums = self.output / sources.SUMS
         assets = [dict(name=p.name, state="uploaded", digest="sha256:" + sources.digest(p))
                   for p in self.output.iterdir()]
-        record = dict(id=12, draft=True, tag_name=self.tag)
-        published = dict(record, draft=False)
-        with patch.object(public, "listing", return_value=assets), patch.object(public, "release", return_value=record), \
-                patch.object(public, "gh", side_effect=[sums.read_bytes(), json.dumps(published),
-                                                       json.dumps(published)]) as gh:
-            public.promote(self.tag)
-            self.assertEqual(gh.call_count, 3)
+        record = dict(id=12, draft=True, tag_name="engine-sources-" + self.tag)
+        expected = public.dist.source_files(self.tag, sums.read_bytes())
+        with patch.object(public, "listing", return_value=assets):
+            self.assertEqual(public.check_assets(record, expected), [])
             assets[0]["digest"] = "sha256:" + "f" * 64
             with self.assertRaisesRegex(ValueError, "digest differs"):
-                public.check_assets(record, sums)
+                public.check_assets(record, expected)
 
     def test_light_panther_kit(self):
         from unittest.mock import patch
@@ -338,7 +338,7 @@ class DistributionChecks(unittest.TestCase):
         workflow = original(".github/workflows/release.yml")
         policy.check_release_order(workflow)
         for marker in ["--check-channel", "scripts/engine_sources.py verify", "scripts/engine_sources.py build",
-                       "scripts/ota_release.py", "--expected-public-key", "--stage"]:
+                       "scripts/ota_release.py", "--expected-public-key", "--stage", "--proof-dir", "--public-commit", "--source-sums"]:
             with self.assertRaises(ValueError):
                 policy.check_release_order(workflow.replace(marker, "") + "\n" + marker)
         with self.assertRaises(ValueError):
@@ -450,6 +450,22 @@ class Signing(unittest.TestCase):
                 patch.dict(os.environ, OTA_PUBLIC_KEY_HEX=pin):
             synthetic_release(self.folder / "release", new)
             argv = ["ota_pages.py", "v1.2.4", str(repo), "--expected-public-key", pin]
+            with patch.object(sys, "argv", argv + ["--allow-key-rotation-to", pin]), \
+                    self.assertRaisesRegex(ValueError, "distribution proofs"):
+                pages.main()
+            self.assertFalse(git("diff", "--cached", "--name-only"))
+            import distribution
+            source, proofs = self.folder / "sources", self.folder / "proofs"
+            source.mkdir()
+            inventory = engine_packages.NAME
+            release = self.folder / "release"
+            (source / inventory).write_bytes((release / inventory).read_bytes())
+            archive = sources.archive_name("v1.2.4")
+            (source / archive).write_bytes(b"synthetic source for rotation")
+            (source / sources.SUMS).write_bytes("".join(
+                f"{sources.digest(source / name)}  {name}\n" for name in (inventory, archive)).encode())
+            distribution.sign(release, "v1.2.4", source, proofs, new)
+            argv += ["--source-sums", str(source / sources.SUMS), "--proof-dir", str(proofs)]
             for extra in ([], ["--allow-key-rotation-to", old.decode()]):
                 with patch.object(sys, "argv", argv + extra), self.assertRaisesRegex(ValueError, "rotation"):
                     pages.main()
@@ -531,6 +547,8 @@ class Signing(unittest.TestCase):
         git("commit", "-qm", "public")
         pages.stage(repo, files, pin)
         self.assertFalse(git("diff", "--cached", "--name-only"))
+        with self.assertRaisesRegex(ValueError, "downgrade or replace"):
+            pages.stage(repo, files, pin, new_release=True)
         # A retry can rebuild the same source tag with a new engine digest.
         rebuilt = {**self.release, "engine_image": "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "2" * 64}
         (self.folder / "manifest.json").write_text(json.dumps(rebuilt))

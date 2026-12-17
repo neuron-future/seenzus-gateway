@@ -133,7 +133,7 @@ func TestOfflineSearchAndConsent(t *testing.T) {
 		return nil, nil
 	})
 	res, err := c.Do(t.Context(), "search", nil)
-	if err != nil || len(res.([]Integration)) != len(builtins())-1 { // xiaomi_miio is held back
+	if err != nil || len(res.([]Integration)) != len(builtins()) { // midea_auto_cloud added, xiaomi_miio held back
 		t.Fatal("incomplete index", err)
 	}
 	if err = os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"fixture_lamp","name":"Fixture Lamp","repository":"https://github.com/example/fixture","version":"v1","license":"fixture","noncommercial":true}]}`), 0600); err != nil {
@@ -300,8 +300,9 @@ func TestDeferredIntegrations(t *testing.T) {
 		t.Error("a withheld integration reached the network")
 		return nil, errors.New("offline")
 	})
-	// An operator's own index cannot bring the entry back either.
-	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"xiaomi_home","repository":"https://github.com/example/fixture","version":"v1"}]}`), 0600); err != nil {
+	// A pinned, mirror-only operator catalog must refuse even a confirmed request before I/O.
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "https://mirror.example.invalid/community")
+	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"xiaomi_home","repository":"https://github.com/example/fixture","version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","archive_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	search := func(query string) ([]string, error) {
@@ -333,6 +334,9 @@ func TestDeferredIntegrations(t *testing.T) {
 	}
 	for _, args := range []map[string]any{
 		{"domain": "xiaomi_home", "dry_run": true},
+		{"domain": "xiaomi_home", "yes": true, "ref": strings.Repeat("a", 40),
+			"approved_commit": strings.Repeat("a", 40), "approved_license_sha256": strings.Repeat("b", 64),
+			"approved_archive_sha256": strings.Repeat("c", 64)},
 		{"id": "xiaomi_home", "repository": fixtureRepo, "ref": fixtureSHA, "dry_run": true},
 		{"domain": "xiaomi_miio"},
 	} {
