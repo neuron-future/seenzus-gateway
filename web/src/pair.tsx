@@ -64,12 +64,20 @@ export function SyncScope() {
     <details>
       <summary>{tr("查看同步范围", "See what is synced")}</summary>
       <p>{tr(
-        "会同步：所有已接入设备的名称、厂商、型号、所在区域、当前状态和读数；各接入账号的名称，里面可能有登录名；网关的机器名称、版本、在线情况和局域网地址。",
-        "Synced: the name, manufacturer, model, area, current state and readings of every connected device; the title of each connected account, which may contain a login name; and the gateway's machine name, version, online status and local network address.",
+        "生成配对链接时，网关会发送机器名称、安装标识、网关和引擎版本。",
+        "Creating a pairing link sends the machine name, installation ID, gateway version and engine version.",
       )}</p>
       <p>{tr(
-        "不会上传：本机保存的历史记录，和你在本机页面填写的账号密码。如果你在 seenzus 里接入新账号，那次填写的登录信息会经过 seenzus 传到网关。",
-        "Not uploaded: the history kept on this machine and the logins you enter on this gateway's pages. If you connect a new account from within seenzus, the login details you enter there pass through seenzus to the gateway.",
+        "连接后，所有已接入设备和控制项的标识、名称、厂商、型号、区域、当前状态、读数和变化都会同步。各接入账号的名称和标识也会同步，名称里可能有登录名。",
+        "Once connected, seenzus receives IDs and names for all connected devices and controls, manufacturer, model, area, current states, readings and changes. It also receives account IDs and titles, which may include login names.",
+      )}</p>
+      <p>{tr(
+        "网关还会发送操作结果、在线情况、请求和错误次数，以及是否有更新。启用直连时，会发送局域网地址。",
+        "The gateway also sends command results, online status, request and error counts, update availability and, when direct access is active, its local network address.",
+      )}</p>
+      <p>{tr(
+        "网关不会上传本机保存的历史记录或你在本机页面填写的密码。如果你在 seenzus 里接入新账号，那次填写的登录信息会经过 seenzus 传到网关。",
+        "The gateway does not upload locally stored history or passwords entered on its pages. If you connect a new account from within seenzus, the login details you enter there pass through seenzus to the gateway.",
       )}</p>
       <p>{tr("连接以后，你可以在 seenzus 里控制这些设备。随时可以解除绑定。", "Once connected, you can control these devices from seenzus. You can unpair at any time.")}</p>
     </details>

@@ -884,7 +884,7 @@ try {
       assert.equal(generation, 0);
       // Declining closes the panel without creating an invitation.
       await panel.getByText("查看同步范围", { exact: true }).click();
-      for (const item of ["当前状态", "各接入账号的名称", "局域网地址", "历史记录"]) {
+      for (const item of ["安装标识", "当前状态", "各接入账号的名称", "操作结果", "局域网地址", "历史记录"]) {
         await panel.getByText(item).first().waitFor();
       }
       await panel.getByRole("button", { name: "暂不连接", exact: true }).click();

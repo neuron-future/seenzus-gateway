@@ -15,7 +15,8 @@ import (
 func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off"}}
 	s, a := deviceFixture(t, fake)
-	done := authsession.Public{State: "completed", Connected: true}
+	count := 1
+	done := authsession.Public{State: "completed", FirstConnection: true, Summary: &authsession.Summary{EntryID: "account", DeviceCount: &count}}
 	tip := func(v string) {
 		t.Helper()
 		if err := config.Update(s.root, func(c *config.Settings) { c.SeenzusTip = v }); err != nil {
@@ -32,6 +33,11 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	if v := s.suggestSeenzus(t.Context(), authsession.Public{State: "completed"}); v.Suggestion != nil || saved() != "" {
 		t.Error("suggested without a new integration")
 	}
+	count = 0
+	if pending := s.suggestSeenzus(t.Context(), done); pending.Suggestion != nil || pending.Next == "" || saved() != "" {
+		t.Fatal("other devices consumed the tip before discovery")
+	}
+	count = 1
 	v := s.suggestSeenzus(t.Context(), done)
 	raw, _ := json.Marshal(v)
 	if v.Suggestion == nil || saved() != seenzus.TipShown || !strings.Contains(string(raw), seenzus.SignupCN) || !strings.Contains(string(raw), seenzus.SignupGlobal) {
@@ -108,7 +114,7 @@ func TestSeenzusSuggestionWaitsForADevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.sessions.Close()
-	if s.suggestSeenzus(t.Context(), authsession.Public{Connected: true}).Suggestion != nil {
+	if s.suggestSeenzus(t.Context(), authsession.Public{FirstConnection: true}).Suggestion != nil {
 		t.Error("suggested before any device appeared")
 	}
 	if c, _ := config.Load(s.root); c.SeenzusTip != "" {

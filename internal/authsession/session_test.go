@@ -84,7 +84,7 @@ func TestSessionOwnershipRevisionsAndSecrets(t *testing.T) {
 			if in["integration"] == "created" {
 				return []object{{"id": "new"}}, nil
 			}
-			return []object{{"id": "before"}}, nil
+			return []object{}, nil
 		case "integration/search":
 			return []object{{"domain": "mqtt", "source": "builtin"}}, nil
 		case "integration/connect":
@@ -149,7 +149,7 @@ func TestSessionOwnershipRevisionsAndSecrets(t *testing.T) {
 	}
 	pub, _ = m.Status("owner", session.SessionID)
 	assertHidden(t, pub, secret, "title", "password", "authorization_url")
-	if pub.Status != "completed" || !pub.Connected {
+	if pub.Status != "completed" || !pub.FirstConnection {
 		t.Fatal("terminal status not visible")
 	}
 	if _, e := os.Stat(filepath.Join(root, "private", "flow-auth-flow1.json")); !os.IsNotExist(e) {
@@ -191,7 +191,7 @@ func TestReauthInstallAndExpiry(t *testing.T) {
 	if got := submit(t, m, s.SessionID, 1, "start", nil); got.Stage != "completed" {
 		t.Fatal("reauth failed")
 	}
-	if p, e := m.Status("owner", s.SessionID); e != nil || p.Connected {
+	if p, e := m.Status("owner", s.SessionID); e != nil || p.FirstConnection {
 		t.Fatal("reauthorization counted as a new integration", e)
 	}
 	m.ttl = 120 * time.Millisecond
@@ -204,7 +204,7 @@ func TestReauthInstallAndExpiry(t *testing.T) {
 	if !confirmed || v.Stage != "completed" {
 		t.Fatal("confirmed installation failed")
 	}
-	if p, e := m.Status("owner", a.SessionID); e != nil || p.Connected {
+	if p, e := m.Status("owner", a.SessionID); e != nil || p.FirstConnection {
 		t.Fatal("installation alone counted as a connection", e)
 	}
 	pending := start(t, m, Request{Kind: "integration", Domain: "mqtt"})

@@ -61,7 +61,7 @@ Ask your AI to search for your device. If it shows up, you can try connecting it
 No. The gateway stops an AI from unlocking locks, opening gas equipment and controlling air conditioners or heating equipment. Do these on the device or in its original app. An AI can still lock, switch off and read states.
 
 > [!WARNING]
-> **The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch.** It goes by device type and name. If a socket called "Living room socket" feeds a heater, an AI can still switch it on. Keep such equipment off the gateway, or put a word like "heater" or "gas" in its name. An AI that can run commands on this computer has broad access, and the gateway cannot stop it from going around the gateway.
+> **The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch.** It goes by device type and name. If a socket called "Living room socket" feeds a heater, an AI can still switch it on. Keep these sockets and switches off the gateway. Renaming them cannot guarantee protection. An AI that can run commands on this computer has broad access, and the gateway cannot stop it from going around the gateway.
 
 **Do I have to tell the AI my password?**
 No. You log in on a local page. Keep passwords out of the conversation.
@@ -73,7 +73,7 @@ In the gateway's data directory on that machine, which is restricted to the syst
 When you use the gateway on its own, device states and history stay on your machine. Your AI reads them when it looks at your devices and handles them in its own way. Some devices only work through their provider's cloud, and the provider still handles that part. The gateway checks for updates from time to time, and you can turn this off.
 
 **What is synced when I connect seenzus?**
-The name, manufacturer, model, area, current state and readings of every connected device, the title of each connected account (which may contain a login name), plus the gateway's name, version, online status and local network address, are synced to your seenzus space. The page shows this list before you connect. The 7 days of history on your machine are not uploaded. If you connect a new account from within seenzus, the login details you enter pass through seenzus to the gateway.
+Creating a pairing link sends the machine name, installation ID and software versions. Your connected space receives device and control IDs, names, manufacturer, model, area, states, readings and changes. It also receives account IDs and titles (possibly login names), command results, gateway and update status and, when direct access is active, the local network address. The page shows this list before you connect. The 7 days of history on your machine are not uploaded. If you connect a new account from within seenzus, the login details you enter pass through seenzus to the gateway.
 
 **Does it cost anything?**
 The gateway is free and open source. Your AI agent may have its own costs.

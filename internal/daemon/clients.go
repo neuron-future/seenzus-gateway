@@ -210,7 +210,7 @@ func (s *Server) waitAuth(ctx context.Context, r *http.Request, external bool, a
 	if !ok || current != p || m != s.waiter.Load() {
 		return nil, forbidden()
 	}
-	if result.Connected {
+	if result.FirstConnection {
 		defer s.lockClient(true)()
 		result = s.suggestSeenzus(ctx, result)
 	}

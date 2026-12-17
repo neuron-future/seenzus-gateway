@@ -262,6 +262,9 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 		ctx = s.pairingContext(ctx, p, source, base)
 		result, err := s.sessions.Create(ctx, p.id, base, req)
 		s.audit.record(source, "auth", "start", err)
+		if req.Agent {
+			result = s.suggestSeenzus(ctx, result)
+		}
 		return result, err
 	}
 	cmd, ok := control.Lookup(group, action)

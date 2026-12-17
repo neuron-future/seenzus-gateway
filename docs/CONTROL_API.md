@@ -144,7 +144,7 @@ Relay pairing uses Device Flow. Open the QR link on a phone or in a browser. see
 
 ### Suggesting seenzus
 
-Connecting seenzus is optional. The first completed integration that brings a device adds a one-time `suggestion` with a `message` and `links` to its session result. `seenzus-gateway connector status` reports `suggest: false` once the gateway is bound or the user has declined. Record a refusal with `seenzus-gateway connector dismiss`, or with `seenzus_gateway_configure_connector` and `action: "dismiss"`. Local control does not depend on it.
+Connecting seenzus is optional. If the pool was empty before setup, the first session result that reports a new device adds a one-time `suggestion` with a `message` and `links` to its session result. `seenzus-gateway connector status` reports `suggest: false` once the gateway is bound or the user has declined. Record a refusal with `seenzus-gateway connector dismiss`, or with `seenzus_gateway_configure_connector` and `action: "dismiss"`. Local control does not depend on it.
 
 ### Deferred integrations
 

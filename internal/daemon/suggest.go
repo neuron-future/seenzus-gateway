@@ -12,15 +12,16 @@ import (
 // connected device. It never repeats, and it stays away from users who are
 // already connected or have declined. Local use does not depend on it.
 func (s *Server) suggestSeenzus(ctx context.Context, result authsession.Public) authsession.Public {
-	if !result.Connected || s.readOnly {
+	if !result.FirstConnection || s.readOnly {
 		return result
 	}
 	settings, err := config.Load(s.root)
 	if err != nil || settings.SeenzusTip != "" {
 		return result
 	}
-	// Discovery can finish after the integration has loaded. Wait for a device.
-	if snap, _ := s.pool.View(); len(snap.Devices) == 0 {
+	// Do not count unrelated devices or consume the tip before discovery.
+	if result.Summary == nil || result.Summary.DeviceCount == nil || *result.Summary.DeviceCount == 0 {
+		result.Next = "Device discovery may still be running. Check this session's status once after discovery, without restarting setup."
 		return result
 	}
 	status, err := s.connector.Do(ctx, "status", nil)
