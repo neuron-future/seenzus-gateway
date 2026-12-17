@@ -3,6 +3,7 @@ package catalog
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -147,6 +148,44 @@ func TestPendingRechecksWhileWaitingForEngine(t *testing.T) {
 	}
 }
 
+func TestPendingRechecksAfterActivation(t *testing.T) {
+	for _, scenario := range []string{"changed file", "changed receipt", "missing receipt", "daemon stopped"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, dir, p := verifiedPending(t)
+			want := changedTree
+			if scenario == "daemon stopped" {
+				want = context.Canceled
+			}
+			lifetime, stop := context.WithCancel(t.Context())
+			defer stop()
+			c.BeginActivation = func() (context.Context, func()) { return lifetime, stop }
+			c.Activate = func(a Activation) error {
+				if err := a.Verify(a.Context); err != nil {
+					t.Fatal(err)
+				}
+				receipt := filepath.Join(c.root, "private", receiptName(p.Domain))
+				switch scenario {
+				case "changed file":
+					return os.WriteFile(filepath.Join(dir, "lib", "nested.py"), []byte("# changed"), 0600)
+				case "changed receipt":
+					return os.WriteFile(receipt, []byte(`{"Directory":"other","Tree":"`+strings.Repeat("0", 64)+`"}`), 0600)
+				case "missing receipt":
+					return os.Remove(receipt)
+				default:
+					stop()
+					return nil
+				}
+			}
+			if result, err := c.Do(t.Context(), "install", confirmPending(p)); result != nil || !errors.Is(err, want) {
+				t.Fatalf("unexpected completion: result=%v err=%v", result != nil, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, pending)); err != nil {
+				t.Fatal("lost marker", err)
+			}
+		})
+	}
+}
+
 func legacyArchive(t *testing.T, p Plan) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -167,7 +206,7 @@ func legacyArchive(t *testing.T, p Plan) []byte {
 }
 
 func TestMigrateLegacyPendingOffline(t *testing.T) {
-	for _, scenario := range []string{"pre-archive", "pre-tree", "missing pin", "different commit", "wrong digest", "modified tree"} {
+	for _, scenario := range []string{"pre-archive", "pre-tree", "missing pin", "different commit", "wrong digest", "modified tree", "late archive change"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, dir, p := pendingFixture(t)
 			data := legacyArchive(t, p)
@@ -204,7 +243,7 @@ func TestMigrateLegacyPendingOffline(t *testing.T) {
 			calls := 0
 			c.Activate = func(Activation) error { calls++; return nil }
 			raw, err := c.Do(t.Context(), "install", preview)
-			if scenario != "pre-archive" && scenario != "pre-tree" {
+			if scenario != "pre-archive" && scenario != "pre-tree" && scenario != "late archive change" {
 				if err == nil {
 					t.Fatal("unsafe migration preview")
 				}
@@ -223,6 +262,18 @@ func TestMigrateLegacyPendingOffline(t *testing.T) {
 			got := raw.(Plan)
 			if got.ArchiveSHA256 != digest || got.DownloadSource != "offline" || got.Commit != p.Commit {
 				t.Fatal("migration preview lacks trusted ZIP")
+			}
+			if scenario == "late archive change" {
+				c.Activate = func(Activation) error {
+					return os.WriteFile(filepath.Join(c.root, "private", "community-"+p.Domain+".zip"), []byte("changed"), 0600)
+				}
+				if _, err = c.Do(t.Context(), "install", confirmPending(got)); !errors.Is(err, changedTree) {
+					t.Fatal("accepted changed offline archive", err)
+				}
+				if _, err = os.Stat(filepath.Join(dir, pending)); err != nil {
+					t.Fatal("lost marker", err)
+				}
+				return
 			}
 			if _, err = c.Do(t.Context(), "install", confirmPending(got)); err != nil || calls != 1 {
 				t.Fatal("migration failed", err)

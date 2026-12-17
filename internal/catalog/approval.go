@@ -172,41 +172,87 @@ func (a approval) verify(ctx context.Context, dir *os.Root, recordSHA string) er
 	return nil
 }
 
-// A legacy record carries no independent evidence of the extracted bytes.
-// Require an administrator-supplied archive and a pin for the very same
-// repository, domain and commit. No network lookup or replacement install.
-func (c *Catalog) pendingApproval(ctx context.Context, dir *os.Root, p *Plan, entry Integration) (approval, error) {
+func (c *Catalog) approvalDir() (*os.Root, error) {
 	base, err := os.OpenRoot(c.root)
 	if err != nil {
-		return approval{}, invalidPending
+		return nil, invalidPending
 	}
 	defer base.Close()
 	private, err := openDir(base, "private")
 	if errors.Is(err, os.ErrNotExist) {
-		return approval{}, needsPackage
+		return nil, needsPackage
 	}
 	if err != nil {
-		return approval{}, invalidPending
+		return nil, invalidPending
+	}
+	return private, nil
+}
+
+func readReceipt(private *os.Root, domain string) (approval, error) {
+	name := receiptName(domain)
+	if _, err := regular(private, name); errors.Is(err, os.ErrNotExist) {
+		return approval{}, os.ErrNotExist
+	}
+	b, err := readLocalFile(private, name, 4096)
+	var a approval
+	if err != nil || json.Unmarshal(b, &a) != nil || !digestPattern.MatchString(a.Tree) || a.Directory == "" {
+		return approval{}, changedTree
+	}
+	return a, nil
+}
+
+func readLegacyArchive(private *os.Root, domain, pin string) ([]byte, error) {
+	data, err := readLocalFile(private, "community-"+domain+".zip", maxDownload)
+	if err != nil {
+		return nil, needsPackage
+	}
+	if hashBytes(data) != pin {
+		return nil, changedTree
+	}
+	return data, nil
+}
+
+// Reopen the original evidence. A missing receipt must never switch a new
+// installation to legacy recovery. Only the latter uses the pinned ZIP.
+func (c *Catalog) recheckApproval(p Plan, expected approval) error {
+	private, err := c.approvalDir()
+	if err != nil {
+		return changedTree
 	}
 	defer private.Close()
-	name := receiptName(p.Domain)
-	if _, err := regular(private, name); !errors.Is(err, os.ErrNotExist) {
-		b, err := readLocalFile(private, name, 4096)
-		var a approval
-		if err != nil || json.Unmarshal(b, &a) != nil || !digestPattern.MatchString(a.Tree) || a.Directory == "" {
-			return approval{}, changedTree
+	current, err := readReceipt(private, p.Domain)
+	if p.DownloadSource == "offline" {
+		if !errors.Is(err, os.ErrNotExist) {
+			return changedTree
 		}
-		return a, nil
+		_, err = readLegacyArchive(private, p.Domain, p.ArchiveSHA256)
+	} else if current != expected {
+		return changedTree
+	}
+	if err != nil {
+		return changedTree
+	}
+	return nil
+}
+
+// A legacy record carries no independent evidence of the extracted bytes.
+// Require an administrator-supplied archive and a pin for the very same
+// repository, domain and commit. No network lookup or replacement install.
+func (c *Catalog) pendingApproval(ctx context.Context, dir *os.Root, p *Plan, entry Integration) (approval, error) {
+	private, err := c.approvalDir()
+	if err != nil {
+		return approval{}, err
+	}
+	defer private.Close()
+	if a, err := readReceipt(private, p.Domain); !errors.Is(err, os.ErrNotExist) {
+		return a, err
 	}
 	if entry.Repository != p.Repository || entry.Version != p.Commit || entry.ArchiveSHA256 == "" {
 		return approval{}, needsPackage
 	}
-	data, err := readLocalFile(private, "community-"+p.Domain+".zip", maxDownload)
+	data, err := readLegacyArchive(private, p.Domain, entry.ArchiveSHA256)
 	if err != nil {
-		return approval{}, needsPackage
-	}
-	if hashBytes(data) != entry.ArchiveSHA256 {
-		return approval{}, changedTree
+		return approval{}, err
 	}
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {

@@ -1,11 +1,20 @@
 package daemon
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 type discoveryFixture struct {
@@ -13,6 +22,7 @@ type discoveryFixture struct {
 	response  any
 	available bool
 	ws, rest  int
+	onREST    func()
 }
 
 func (f *discoveryFixture) WS(ctx context.Context, cmd string, fields map[string]any) (any, error) {
@@ -32,9 +42,106 @@ func (f *discoveryFixture) REST(_ context.Context, method, path string, body any
 		f.t.Fatal("must never start a test flow during installation")
 	}
 	if f.available {
+		if f.onREST != nil {
+			f.onREST()
+		}
 		return []any{"other", "fixture_light"}, nil
 	}
 	return []any{"other"}, nil
+}
+
+func TestActivationCompletionIntegrity(t *testing.T) {
+	const domain = "fixture_light"
+	commit := strings.Repeat("a", 40)
+	var archive bytes.Buffer
+	z := zip.NewWriter(&archive)
+	for name, body := range map[string]string{
+		"LICENSE": "Fixture license", "__init__.py": "# original", "config_flow.py": "# fixture",
+		"manifest.json": `{"domain":"fixture_light","version":"1","config_flow":true}`,
+	} {
+		w, err := z.Create("fixture-" + commit + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "github")
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = pairTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archive.Bytes()))}, nil
+	})
+	for _, tc := range []struct {
+		name            string
+		restart, change bool
+	}{
+		{"probe changed", false, true}, {"restart and resync changed", true, true},
+		{"probe clean", false, false}, {"restart and resync clean", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			c := catalog.New(root)
+			s := &Server{client: &engine.Client{}, ctx: t.Context()}
+			c.BeginActivation = s.beginIntegrationActivation
+			request, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			args := map[string]any{"domain": domain, "repository": "https://github.com/example/fixture", "ref": commit, "dry_run": true}
+			raw, err := c.Do(request, "install", args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := raw.(catalog.Plan)
+			args["dry_run"], args["yes"] = false, true
+			args["approved_commit"], args["approved_license_sha256"], args["approved_archive_sha256"] = p.Commit, p.LicenseSHA256, p.ArchiveSHA256
+			complete := func() {
+				disconnect()
+				if tc.change {
+					file := filepath.Join(root, "engine", "custom_components", domain, "__init__.py")
+					if err := os.WriteFile(file, []byte("# modified"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f := &discoveryFixture{t: t, available: true}
+			if !tc.restart {
+				f.response = map[string]any{"domain": domain, "ready": true}
+				f.onREST = complete
+			}
+			restarted := false
+			c.Activate = func(a catalog.Activation) error {
+				if _, bounded := a.Context.Deadline(); !bounded || s.client.ServiceMu.TryLock() {
+					t.Fatal("activation needs a deadline and engine lock")
+				}
+				return activatePublished(a.Context, a, f, func(context.Context) error {
+					restarted = true
+					complete()
+					return nil
+				})
+			}
+			result, err := c.Do(request, "install", args)
+			if !s.client.ServiceMu.TryLock() {
+				t.Fatal("engine lock not released")
+			}
+			s.client.ServiceMu.Unlock()
+			if f.ws != 1 || f.rest != 1 || restarted != tc.restart || request.Err() == nil {
+				t.Fatalf("unexpected activation path: WS %d REST %d restart %v err %v", f.ws, f.rest, restarted, err)
+			}
+			pending, statErr := catalog.ActivationPending(root, domain)
+			var fault *config.Fault
+			if tc.change {
+				if result != nil || !errors.As(err, &fault) || fault.Code != "pending_integrity_failed" || !pending || statErr != nil {
+					t.Fatalf("changed installation: success=%v err=%v pending=%v (%v)", result != nil, err, pending, statErr)
+				}
+			} else if err != nil || !result.(catalog.Plan).Installed || pending || statErr != nil {
+				t.Fatalf("clean installation: err=%v pending=%v (%v)", err, pending, statErr)
+			}
+		})
+	}
 }
 
 func TestDiscoverOrRestart(t *testing.T) {

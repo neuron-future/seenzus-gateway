@@ -63,6 +63,9 @@ var builtins = sync.OnceValue(func() map[string]Integration {
 })
 
 type Catalog struct {
+	// BeginActivation holds the managed engine lock and supplies its lifetime
+	// through final verification and removal of the pending marker.
+	BeginActivation func() (context.Context, func())
 	// Activate runs after atomic publication for a running, managed engine.
 	Activate func(Activation) error
 	root     string
@@ -232,6 +235,7 @@ type Plan struct {
 }
 
 type Activation struct {
+	Context      context.Context
 	Domain       string
 	ConfigFlow   bool
 	FirstInstall bool

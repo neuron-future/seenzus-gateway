@@ -137,12 +137,14 @@ func (s *Server) start(ctx context.Context) error {
 
 // CLI and web confirmations already hold gate exclusively. Once published,
 // finish activation even if the browser disconnects, bounded by daemon lifetime.
-func (s *Server) activateIntegration(a catalog.Activation) error {
+func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Minute)
-	defer cancel()
-	s.client.ServiceMu.Lock()
-	defer s.client.ServiceMu.Unlock()
-	return activatePublished(ctx, a, s.client, s.restartIntegrationEngine)
+	mu := &s.client.ServiceMu
+	mu.Lock()
+	return ctx, func() {
+		mu.Unlock()
+		cancel()
+	}
 }
 
 func (s *Server) restartIntegrationEngine(ctx context.Context) error {
@@ -301,7 +303,10 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		if cmd.Action == "search" || cmd.Action == "install" {
 			c := catalog.New(s.root)
 			if cmd.Action == "install" && s.workers != nil && !config.ExternalEngine(s.root) {
-				c.Activate = s.activateIntegration
+				c.BeginActivation = s.beginIntegrationActivation
+				c.Activate = func(a catalog.Activation) error {
+					return activatePublished(a.Context, a, s.client, s.restartIntegrationEngine)
+				}
 			}
 			return c.Do(ctx, cmd.Action, args)
 		}

@@ -69,10 +69,30 @@ func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first b
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := c.Activate(Activation{Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
+	if c.BeginActivation != nil {
+		var release func()
+		ctx, release = c.BeginActivation()
+		defer release()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
 		return nil, err
 	}
-	if err := check(); err != nil {
+	// Discovery or restart and pool resync may have taken minutes. Bind the
+	// result to the original approval and recheck the held tree and live path
+	// before consuming the marker through that same directory handle.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.recheckApproval(plan, a); err != nil {
+		return nil, err
+	}
+	if err := verify(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := dir.Remove(pending); err != nil {
