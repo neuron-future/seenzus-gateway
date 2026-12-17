@@ -1,17 +1,17 @@
 # seenzus Gateway
 
-**Let your AI run your devices, whatever the brand.**
+**Use your AI assistant to check and control compatible devices across brands.**
 
 [简体中文](README.md) · English
 
-Every brand of device comes with its own app. seenzus Gateway connects them to a machine you own and hands them to your AI. You say what you want, and it checks and controls the devices.
+Every brand of device comes with its own app. seenzus Gateway connects them to a machine you own and hands them to your AI. You say what you want, and it checks and controls the devices. Support varies by model, region and service provider.
 
 - **You connect, you authorize.** You choose which accounts to connect and can remove them at any time.
 - **Runs on your machine.** Use a computer, NAS or mini PC. Device history stays on that machine for 7 days by default.
-- **Works with the AI you already use.** Any MCP client can connect, including Codex, Claude Code and Cursor.
-- **Free and open source.** Keep using it without an account.
+- **Use your own AI assistant.** Compatible MCP clients can connect.
+- **Free and open source.** Basic local use needs no seenzus account. Device makers or AI services may ask you to sign in.
 
-Connect seenzus if you want control away from home, automations, or to share with other people.
+The gateway cannot set timers, link devices or give control while you are away. For these, or to share with other people, you can connect seenzus: [China](https://app.seenzus.cn/?source=gateway) · [International](https://seenzus.ai/?source=gateway). This is optional.
 
 ## Before you start
 
@@ -51,6 +51,9 @@ The gateway does not include an AI model. Your own AI agent handles the conversa
 
 ## FAQ
 
+**What does the installation change?**
+It installs a gateway program that starts when you log in, creates a data directory, downloads or builds a Docker image, and keeps one engine container running. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
+
 **Which brands are supported?**
 Ask your AI to search for your device. If it shows up, you can try connecting it. Results vary by model and region, and we cannot promise that every device works.
 
@@ -70,13 +73,13 @@ In the gateway's data directory on that machine, which is restricted to the syst
 When you use the gateway on its own, device states and history stay on your machine. Your AI reads them when it looks at your devices and handles them in its own way. Some devices only work through their provider's cloud, and the provider still handles that part. The gateway checks for updates from time to time, and you can turn this off.
 
 **What is synced when I connect seenzus?**
-The name, manufacturer, model, area and current state of every connected device, plus the gateway's name, version, online status and local network address, are synced to your seenzus space. The 7 days of history on your machine are not uploaded. If you connect a new account from within seenzus, the login details you enter pass through seenzus to the gateway.
+The name, manufacturer, model, area, current state and readings of every connected device, the title of each connected account (which may contain a login name), plus the gateway's name, version, online status and local network address, are synced to your seenzus space. The page shows this list before you connect. The 7 days of history on your machine are not uploaded. If you connect a new account from within seenzus, the login details you enter pass through seenzus to the gateway.
 
 **Does it cost anything?**
 The gateway is free and open source. Your AI agent may have its own costs.
 
 **Can I use it without signing up?**
-Yes. Viewing and basic control keep working.
+Yes. Basic local use needs no seenzus account, and viewing and basic control keep working. Device makers or AI services may ask you to sign in.
 
 **What if the computer is off?**
 The gateway stops. To keep it running, install it on something that stays on, such as a NAS or mini PC.
