@@ -1,0 +1,329 @@
+package seenzus
+
+import (
+	"bytes"
+	"crypto/x509"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
+)
+
+func wsLoopback(t *testing.T, scheme string, serve func(*websocket.Conn)) (Binding, *mqtt.ClientOptions) {
+	t.Helper()
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := websocket.Upgrader{Subprotocols: []string{"mqtt"}}
+		ws, err := u.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		serve(ws)
+	}))
+	if scheme == "wss" {
+		s.StartTLS()
+	} else {
+		s.Start()
+	}
+	t.Cleanup(s.Close)
+	b := Binding{Broker: scheme + "://" + s.Listener.Addr().String() + "/mqtt", TopicRoot: "fixture", BridgeID: "test"}
+	opts := clientOptions(b)
+	if scheme == "wss" {
+		roots := x509.NewCertPool()
+		roots.AddCert(s.Certificate())
+		opts.TLSConfig.RootCAs = roots
+	}
+	opts.WebsocketOptions = &mqtt.WebsocketOptions{Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }}
+	return b, opts
+}
+
+func dialWSLoopback(t *testing.T, scheme string) (net.Conn, *transportFence, *websocket.Conn) {
+	t.Helper()
+	peer := make(chan *websocket.Conn, 1)
+	done := make(chan struct{})
+	_, opts := wsLoopback(t, scheme, func(ws *websocket.Conn) { peer <- ws; <-done })
+	t.Cleanup(func() { close(done) })
+	f := attachTransportFence(opts)
+	t.Cleanup(f.Fence)
+	conn, err := opts.CustomOpenConnectionFn(opts.Servers[0], *opts)
+	if err != nil {
+		t.Fatal("loopback handshake failed")
+	}
+	return conn, f, <-peer
+}
+
+// Paho's keepalive writes independently of the publisher setting and
+// clearing its deadline. Exercise the actual WebSocket connector under -race.
+func TestMQTTWebsocketPingDeadline(t *testing.T) {
+	for _, scheme := range []string{"ws", "wss"} {
+		t.Run(scheme, func(t *testing.T) {
+			conn, f, peer := dialWSLoopback(t, scheme)
+			until := time.Now().Add(5 * time.Second)
+			if err := peer.SetReadDeadline(until); err != nil {
+				t.Fatal(err)
+			}
+			for _, set := range []func(time.Time) error{conn.SetWriteDeadline, conn.SetDeadline} {
+				for _, d := range []time.Time{until, {}} {
+					start := make(chan struct{})
+					result := make(chan error, 2)
+					go func() { <-start; result <- set(d) }()
+					go func() { <-start; result <- packets.NewControlPacket(packets.Pingreq).Write(conn) }()
+					close(start)
+					for range 2 {
+						if err := <-result; err != nil {
+							t.Fatal("concurrent update or ping failed")
+						}
+					}
+					kind, r, err := peer.NextReader()
+					if err != nil || kind != websocket.BinaryMessage {
+						t.Fatal("missing binary message")
+					}
+					msg, err := packets.ReadPacket(r)
+					if _, ok := msg.(*packets.PingreqPacket); err != nil || !ok {
+						t.Fatal("invalid ping")
+					}
+				}
+			}
+			f.Fence()
+			if n, err := conn.Write(nil); n != 0 || !errors.Is(err, net.ErrClosed) {
+				t.Fatal("fenced write")
+			}
+		})
+	}
+}
+
+// Wait for the first fragment, then stop draining. Both a publisher and a
+// ping can be inside Write, one waiting on Paho's writer lock. No deadline
+// update or shutdown operation may require that lock.
+func TestMQTTWebsocketBlockedWriter(t *testing.T) {
+	for _, scheme := range []string{"ws", "wss"} {
+		for _, stop := range []string{"deadline", "fence", "close"} {
+			t.Run(scheme+"/"+stop, func(t *testing.T) {
+				conn, f, peer := dialWSLoopback(t, scheme)
+				client := transportSocket(f.conn.Conn).(*net.TCPConn)
+				server := transportSocket(peer.UnderlyingConn()).(*net.TCPConn)
+				if client.SetWriteBuffer(4096) != nil || server.SetReadBuffer(4096) != nil {
+					t.Fatal("socket buffers")
+				}
+				if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				result := make(chan error, 2)
+				go func() { _, err := conn.Write(make([]byte, 4<<20)); result <- err }()
+				if kind, _, err := peer.NextReader(); err != nil || kind != websocket.BinaryMessage {
+					t.Fatal("writer did not start")
+				}
+				go func() { result <- packets.NewControlPacket(packets.Pingreq).Write(conn) }()
+				completed := make(chan error, 1)
+				go func() {
+					if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+						completed <- err
+						return
+					}
+					completed <- conn.SetWriteDeadline(time.Time{})
+				}()
+				select {
+				case err := <-completed:
+					if err != nil {
+						t.Fatal("deadline update failed")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("deadline update waited for writer")
+				}
+				select {
+				case <-result:
+					t.Fatal("expected backpressure")
+				default:
+				}
+				go func() {
+					switch stop {
+					case "deadline":
+						completed <- conn.SetWriteDeadline(time.Now())
+					case "fence":
+						f.Fence()
+						completed <- nil
+					case "close":
+						completed <- conn.Close()
+					}
+				}()
+				timeout := time.After(2 * time.Second)
+				select {
+				case err := <-completed:
+					if err != nil {
+						t.Fatal("interrupt failed")
+					}
+				case <-timeout:
+					t.Fatal("interrupt waited for writer")
+				}
+				for range 2 {
+					select {
+					case err := <-result:
+						if err == nil || stop == "deadline" && !errors.Is(err, os.ErrDeadlineExceeded) {
+							t.Fatal("unexpected blocked write result")
+						}
+					case <-timeout:
+						t.Fatal("write did not exit")
+					}
+				}
+				if n, err := conn.Write(nil); n != 0 || err == nil {
+					t.Fatal("late write accepted")
+				}
+			})
+		}
+	}
+}
+
+type websocketPipe struct{ net.Conn }
+
+func (p websocketPipe) UnderlyingConn() net.Conn { return p.Conn }
+
+// Advance beyond a superseded deadline and a cleared one, then check that
+// intervening writes cannot consume or renew a connection-wide deadline.
+func TestMQTTWebsocketDeadlineLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		c := &mqttWebsocket{Conn: websocketPipe{a}}
+		start := time.Now()
+		result := make(chan error, 1)
+		send := func() {
+			go func() { result <- packets.NewControlPacket(packets.Pingreq).Write(c) }()
+			synctest.Wait()
+		}
+		send()
+		if c.SetDeadline(start.Add(time.Second)) != nil || c.SetWriteDeadline(start.Add(3*time.Second)) != nil {
+			t.Fatal("set")
+		}
+		time.Sleep(2 * time.Second)
+		if c.SetDeadline(time.Time{}) != nil {
+			t.Fatal("clear")
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := packets.ReadPacket(b); err != nil || <-result != nil {
+			t.Fatal("superseded deadline interrupted write")
+		}
+		if c.SetWriteDeadline(start.Add(6*time.Second)) != nil {
+			t.Fatal("set")
+		}
+		send()
+		if _, err := packets.ReadPacket(b); err != nil || <-result != nil {
+			t.Fatal("ping failed")
+		}
+		time.Sleep(time.Second)
+		send()
+		time.Sleep(time.Second - time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("early timeout")
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("missing timeout")
+			}
+		default:
+			t.Fatal("intervening write restarted deadline")
+		}
+	})
+}
+
+func readWSPacket(ws *websocket.Conn) packets.ControlPacket {
+	kind, r, err := ws.NextReader()
+	if err != nil || kind != websocket.BinaryMessage {
+		return nil
+	}
+	p, _ := packets.ReadPacket(r)
+	return p
+}
+
+func replyWSPacket(ws *websocket.Conn, p packets.ControlPacket) bool {
+	var buf bytes.Buffer
+	return p.Write(&buf) == nil && ws.WriteMessage(websocket.BinaryMessage, buf.Bytes()) == nil
+}
+
+func TestMQTTWebsocketReconnect(t *testing.T) {
+	// Lose both the first CONNECT and its implicit 3.1 fallback. The next
+	// ordinary client must start fresh and the old socket must stay fenced.
+	var opens atomic.Int32
+	b, options := wsLoopback(t, "wss", func(ws *websocket.Conn) {
+		cp, ok := readWSPacket(ws).(*packets.ConnectPacket)
+		n := opens.Add(1)
+		if !ok || n > 3 || cp.ProtocolVersion != []byte{4, 3, 4}[n-1] {
+			t.Error("unexpected protocol sequence")
+			return
+		}
+		if n == 3 && replyWSPacket(ws, packets.NewControlPacket(packets.Connack)) {
+			readWSPacket(ws)
+		}
+	})
+	connect := func() (mqtt.Client, *transportFence, error) {
+		o := *options
+		f := attachTransportFence(&o)
+		t.Cleanup(f.Fence)
+		f.attempt = newAttempt(b)
+		m := mqtt.NewClient(&o)
+		return m, f, connectMQTT(m, f, time.Now().Add(6*time.Second))
+	}
+	_, first, err := connect()
+	if err == nil || opens.Load() != 2 {
+		t.Fatal("expected both protocol attempts to fail")
+	}
+	m, _, err := connect()
+	if err != nil || !m.IsConnectionOpen() || opens.Load() != 3 {
+		t.Fatal("failed to reconnect")
+	}
+	defer m.Disconnect(100)
+	if n, err := first.conn.Write(nil); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatal("old connection still writable")
+	}
+}
+
+func TestMQTTWebsocketRetirementFallback(t *testing.T) {
+	var opens, clears atomic.Int32
+	b, opts := wsLoopback(t, "wss", func(ws *websocket.Conn) {
+		n := opens.Add(1)
+		cp, ok := readWSPacket(ws).(*packets.ConnectPacket)
+		if !ok || cp.ProtocolVersion != byte(5-n) {
+			return
+		}
+		ack := packets.NewControlPacket(packets.Connack).(*packets.ConnackPacket)
+		if n == 1 {
+			ack.ReturnCode = packets.ErrRefusedBadProtocolVersion
+		}
+		if !replyWSPacket(ws, ack) || n != 2 {
+			return
+		}
+		for range 2 {
+			m, ok := readWSPacket(ws).(*packets.PublishPacket)
+			if !ok || m.Qos != 1 || !m.Retain || len(m.Payload) != 0 {
+				return
+			}
+			a := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
+			a.MessageID = m.MessageID
+			clears.Add(1)
+			if !replyWSPacket(ws, a) {
+				return
+			}
+		}
+		readWSPacket(ws)
+	})
+	b.Retiring = true
+	if !new(Connector).retireWithOptions(t.Context(), b, opts, mqtt.NewClient) || opens.Load() != 2 || clears.Load() != 2 {
+		t.Fatal("retirement did not negotiate and clear both retained messages")
+	}
+}

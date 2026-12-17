@@ -61,16 +61,20 @@ func (c *fencedConn) fence() {
 	c.closeOnce.Do(func() {
 		// Gorilla's write deadline is writer-local. Interrupt the actual socket
 		// without racing that field or waiting for a TLS close-notify exchange.
-		socket := c.Conn
-		if ws, ok := socket.(interface{ UnderlyingConn() net.Conn }); ok {
-			socket = ws.UnderlyingConn()
-		}
-		if secure, ok := socket.(*tls.Conn); ok {
-			socket = secure.NetConn()
-		}
+		socket := transportSocket(c.Conn)
 		_ = socket.SetWriteDeadline(time.Now())
 		_ = socket.Close()
 	})
+}
+
+func transportSocket(conn net.Conn) net.Conn {
+	if ws, ok := conn.(interface{ UnderlyingConn() net.Conn }); ok {
+		conn = ws.UnderlyingConn()
+	}
+	if secure, ok := conn.(*tls.Conn); ok {
+		conn = secure.NetConn()
+	}
+	return conn
 }
 
 type transportFence struct {
@@ -145,7 +149,11 @@ func openMQTTConn(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
 		if opts.WebsocketOptions != nil {
 			ws = *opts.WebsocketOptions
 		}
-		return mqtt.NewWebsocket(endpoint.String(), cfg, timeout, opts.HTTPHeaders, &ws)
+		conn, err := mqtt.NewWebsocket(endpoint.String(), cfg, timeout, opts.HTTPHeaders, &ws)
+		if err != nil {
+			return nil, err
+		}
+		return &mqttWebsocket{Conn: conn}, nil
 	case "tcp", "mqtt", "ssl", "tls", "mqtts", "mqtt+ssl", "tcps":
 	default:
 		return nil, errors.New("unsupported MQTT transport")
