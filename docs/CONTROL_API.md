@@ -91,6 +91,18 @@ seenzus-gateway uses the unmodified HA Core REST service API. Its entity selecto
 
 For light control, `color_temp` is measured in mireds. seenzus-gateway sends `color_temp_kelvin = round(1000000 / color_temp)` and confirms the Kelvin state attribute within 1 K. Specify one temperature unit per request.
 
+### Actions an agent cannot run
+
+The gateway refuses an agent's request to unlock or open a lock, to open gas equipment, or to control air conditioners, thermostats and other heating equipment. Locking, switching off and reading states remain available. The check runs on the server for every target, also with `dry_run`. Type, name, model and the other entities on the same device decide whether a switch, fan, cover, number or select belongs to such equipment. **A gas or heating appliance behind an ordinary socket or switch is not recognized.**
+
+`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. A signed-in dashboard user can perform a restricted action on one directly selected control. A batch containing a restricted action is refused in full, including repeated targets. A personal press cannot authorize scenes or groups. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
+
+```json
+{"ok": false, "error": {"code": "manual_action_required", "message": "这个操作请在设备上或原来的 App 里完成。", "suggestion": "Tell the user to do this on the device or in its original app. Do not retry or use another command."}}
+```
+
+The message is meant for the user and says “Please do this on the device or in its original app.” The full rules are in the [architecture notes](ARCHITECTURE.md#高风险操作), and the mark that seenzus sends for a person's own press is in [gateway integrations](GATEWAY_INTEGRATIONS.md#本人操作标记).
+
 ### MCP and browser authorization
 
 `seenzus-gateway mcp serve` uses newline-delimited JSON-RPC over stdio. The same tools are available at the daemon's authenticated `/mcp` endpoint. Use `seenzus-gateway mcp config --client codex --transport stdio` or the [agent guide](../SKILL.md) for client setup. Backup restore is available to an operator in the CLI and dashboard.
@@ -141,6 +153,10 @@ seenzus-gateway connector bind seenzus --mode lan --operation approve --approval
 Use `reject` to discard the proposal. The approval ID identifies that specific candidate. The scanner sends MQTT credentials directly to seenzus-gateway. An Agent may initiate a relay invitation for a trusted preset. MCP never contacts a supplied custom address. Revoking the initiating Agent's access prevents pending invitations from establishing a binding.
 
 Relay pairing uses Device Flow. Open the QR link on a phone or in a browser. seenzus-gateway polls the same service, validates the single-use authorization and prepares a private candidate. Sync starts only after the server confirms the commit. During an outage, `pending_commit` remains true until confirmation, rejection or expiry. Direct relay commits survive restarts. A claimed browser authorization (`--out-of-band`) requires its original session to stay active. If authorization expires or the result is lost, generate a fresh invitation. Only select `--callback-scope local` or `--callback-scope lan` when explicitly using the legacy callback flow.
+
+### Suggesting seenzus
+
+Connecting seenzus is optional. If the pool was empty before setup, the first session result that reports a new device adds a one-time `suggestion` with a `message` and `links` to its session result. `seenzus-gateway connector status` reports `suggest: false` once the gateway is bound or the user has declined. Record a refusal with `seenzus-gateway connector dismiss`, or with `seenzus_gateway_configure_connector` and `action: "dismiss"`. Local control does not depend on it.
 
 ### Deferred integrations
 

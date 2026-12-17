@@ -6,15 +6,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type command struct {
 	Method, Path, MsgID, OperationKey string
 	Body                              object
+	Person, Ambiguous                 bool
 }
 
 func parseCommand(topicID string, raw []byte) (command, bool) {
@@ -32,7 +36,7 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		// Unmarshal merges duplicate names and replaces lone surrogate escapes.
 		// Check the original bytes before forwarding operator input.
 		switch path {
-		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel":
+		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel", gatewayPrefix + "lan/grant":
 			if !jsontext.Value(raw).IsValid() {
 				return command{}, false
 			}
@@ -52,7 +56,12 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 	if !segment.MatchString(id) {
 		return command{}, false
 	}
-	c := command{strings.ToUpper(first(str(v["method"]), "GET")), first(str(v["path"]), "/"), id, strings.TrimSpace(str(v["operationKey"])), obj(v["body"])}
+	c := command{
+		Method: strings.ToUpper(first(str(v["method"]), "GET")), Path: first(str(v["path"]), "/"),
+		MsgID: id, OperationKey: strings.TrimSpace(str(v["operationKey"])), Body: obj(v["body"]),
+		Ambiguous: !jsontext.Value(raw).IsValid(),
+	}
+	c.Person = !c.Ambiguous && directMark(v, "msgId", "correlationId", "method", "path", "operationKey", "body")
 	if len(c.OperationKey) > 512 || len(c.Path) > 512 {
 		return command{}, false
 	}
@@ -92,6 +101,40 @@ type response struct {
 	catalogSnapshot   poolView
 }
 
+// The service sets this envelope field only when the user pressed the control in
+// the seenzus interface. It sits beside method and path, where no action
+// argument can reach it. Anything else, or nothing, means an agent.
+const initiatorField = "initiator"
+const initiatorUser = "user_direct"
+
+// Unknown envelope fields may carry a second selector or scene context.
+// Retain ordinary controls, but never infer a manual press in that case.
+func directMark(fields object, allowed ...string) bool {
+	if fields[initiatorField] != initiatorUser {
+		return false
+	}
+	for key := range fields {
+		if key != initiatorField && !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// A host can opt a custom environment into gateway management. That does
+// not make it an official issuer of user gestures.
+func officialIssuer(b Binding) bool {
+	return environments[b.Environment] != "" && trustedGateway(b)
+}
+
+func manualRefusal(err error) bool {
+	var f *config.Fault
+	return errors.As(err, &f) && f.Code == pool.ManualCode
+}
+func manualOnly() response {
+	return response{outcome: outcome{Status: 403, Error: pool.ManualCode, Data: object{"message": pool.ManualMessage}}}
+}
+
 func denied(status int, reason string) response {
 	return response{outcome: outcome{Status: status, Data: object{"message": reason}}}
 }
@@ -120,18 +163,31 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return denied(403, "Events unavailable for device-scoped bridges")
 	}
 	if req.Method == "POST" && strings.HasPrefix(path, "/api/services/") {
+		// A repeated body or selector might otherwise leave only the
+		// ordinary target after JSON decoding.
+		if req.Ambiguous {
+			return manualOnly()
+		}
 		parts := strings.Split(strings.TrimPrefix(path, "/api/services/"), "/")
 		if len(parts) != 2 {
 			return denied(404, "Endpoint unavailable")
 		}
-		allowed, _ := pool.Services()[parts[0]].(object)
-		if _, ok := allowed[parts[1]]; !ok {
+		// A user gesture can only attest to one explicit control. Pass
+		// ordinary batches through the same policy as an unmarked request.
+		person := req.Person && officialIssuer(b) && pool.SingleControlTarget(parts[0], req.Body["entity_id"])
+		if err := pool.CheckService(parts[0], parts[1], req.Body, person); err != nil {
+			if manualRefusal(err) {
+				return manualOnly()
+			}
 			return denied(403, "Service blocked by bridge security policy")
 		}
 		if !s.Ready {
 			return denied(503, "Device pool unavailable")
 		}
-		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body)
+		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body, person)
+		if manualRefusal(e) {
+			return manualOnly()
+		}
 		if e != nil {
 			return denied(403, "Service or target outside the device pool")
 		}
@@ -141,7 +197,9 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		}
 		value, e := execute(ctx)
 		var r response
-		if e != nil {
+		if manualRefusal(e) {
+			r = manualOnly()
+		} else if e != nil {
 			r = denied(503, "Service execution could not be confirmed")
 		} else {
 			r = response{outcome: outcome{Status: 200, Data: []any{}}}

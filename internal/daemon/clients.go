@@ -211,6 +211,10 @@ func (s *Server) waitAuth(ctx context.Context, r *http.Request, external bool, a
 	if !ok || current != p || m != s.waiter.Load() {
 		return nil, forbidden()
 	}
+	if result.FirstConnection {
+		defer s.lockClient(true)()
+		result = s.suggestSeenzus(ctx, result)
+	}
 	return result, err
 }
 
@@ -338,6 +342,10 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			err = invalidArgs()
 		}
 	case "command":
+		if req.Group == "device" && req.Action == "call" && (len(raw) != 3 || raw["group"] != "device" || raw["action"] != "call" || raw["args"] == nil) {
+			err = invalidArgs()
+			break
+		}
 		if (req.Group == "update" || req.Group == "connector") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}

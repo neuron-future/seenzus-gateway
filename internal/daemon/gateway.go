@@ -215,7 +215,8 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			if len(args) != 1 || control.Str(args, "session_id") == "" {
 				return nil, invalidArgs()
 			}
-			return s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			result, e := s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			return s.suggestSeenzus(ctx, result), e
 		}
 
 		if action == "submit" {
@@ -229,7 +230,7 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			}
 			result, e := s.sessions.SubmitAgent(ctx, p.id, input)
 			s.audit.record(source, "auth", "submit", e)
-			return result, e
+			return s.suggestSeenzus(ctx, result), e
 		}
 		if action != "start" {
 			return nil, invalidArgs()
@@ -261,6 +262,9 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 		ctx = s.pairingContext(ctx, p, source, base)
 		result, err := s.sessions.Create(ctx, p.id, base, req)
 		s.audit.record(source, "auth", "start", err)
+		if req.Agent {
+			result = s.suggestSeenzus(ctx, result)
+		}
 		return result, err
 	}
 	cmd, ok := control.Lookup(group, action)
@@ -284,6 +288,9 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			base = s.publicURL
 		}
 		ctx = s.pairingContext(ctx, p, source, base)
+	}
+	if source == "web" && group == "device" {
+		ctx = pool.ByPerson(ctx)
 	}
 	result, e := s.coreCall(ctx, group, action, args)
 	if cmd.Writes && !pairingRead(cmd, args, result) {

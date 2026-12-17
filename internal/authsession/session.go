@@ -59,6 +59,10 @@ type Public struct {
 	QRText      string    `json:"qr_text,omitempty"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	Summary     *Summary  `json:"summary,omitempty"`
+	// FirstConnection means the pool was known to be empty before this
+	// integration. The daemon still checks its device count after discovery.
+	FirstConnection bool `json:"-"`
+	Suggestion      any  `json:"suggestion,omitempty"`
 }
 type View struct {
 	Reason           string   `json:"reason,omitempty"`
@@ -269,6 +273,7 @@ func (m *Manager) Create(ctx context.Context, owner, baseURL string, r Request) 
 }
 func (s *session) public(v View) Public {
 	p := Public{Reason: v.Reason, Status: v.State, State: v.State, SessionID: s.id, ExpiresAt: s.expires, Summary: v.Summary}
+	p.FirstConnection = s.before != nil && len(s.before) == 0 && v.Stage == "completed" && s.req.Kind == "integration" && v.Summary != nil && v.Summary.EntryID != ""
 	if s.proposal != nil && s.req.Agent && v.State == "waiting_user" {
 		p.Status = "input_required"
 		p.StepID = s.step

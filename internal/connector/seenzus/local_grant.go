@@ -8,15 +8,19 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"strings"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type localAction struct{ device, control, service string }
 type localTarget struct {
-	ticket  string
-	entity  string
-	execute func(context.Context) (any, error)
+	manualRequired bool
+	ticket         string
+	entity         string
+	execute        func(context.Context) (any, error)
 }
 
 type localLease struct {
@@ -79,19 +83,21 @@ func (a localAction) allowed(entity string) bool {
 	return localID(a.device) && localID(a.control) && localID(entity) &&
 		(domain == "light" || domain == "switch" || domain == "fan") &&
 		(service == "turn_on" || service == "turn_off") &&
-		strings.HasPrefix(entity, domain+".") && len(entity) > len(domain)+1
+		pool.SingleControlTarget(domain, entity)
 }
 
-// The ticket is an opaque receipt for seenzus, never a source of authority.
-// Check its scope before accepting a mapping. Only the issuer knows the HMAC key.
-func (g *localLease) ticketUser(b Binding, ticket, entity, service string) string {
+// The ticket is a receipt for seenzus. Check its scope before accepting a
+// mapping. Only the issuer can check its signature, so trust here comes from the
+// authenticated grant that carries it. The second result reports the mark for a
+// person's own press. It lifts the limits for agents and grants nothing else.
+func (g *localLease) ticketUser(b Binding, ticket, entity, service string) (string, bool) {
 	payload, sig, ok := strings.Cut(ticket, ".")
 	if !ok || len(ticket) > 4096 || len(sig) != 43 {
-		return ""
+		return "", false
 	}
 	mac, err := base64.RawURLEncoding.DecodeString(sig)
 	if err != nil || len(mac) != 32 {
-		return ""
+		return "", false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	var claim struct {
@@ -102,9 +108,15 @@ func (g *localLease) ticketUser(b Binding, ticket, entity, service string) strin
 		claim.AccountID != b.WorldID || claim.SourceID != b.SourceID || claim.BridgeID != b.BridgeID ||
 		claim.EntityID != entity || claim.Service != service || claim.IssuedAt != g.issuedAt ||
 		claim.ExpiresAt != g.expiresAt || !localID(claim.UserID) {
-		return ""
+		return "", false
 	}
-	return claim.UserID
+	// Struct decoding ignores case. The mark must match exactly.
+	var fields object
+	if json.Unmarshal(raw, &fields) != nil {
+		return "", false
+	}
+	return claim.UserID, officialIssuer(b) && jsontext.Value(raw).IsValid() && directMark(fields,
+		"accountId", "userId", "sourceId", "bridgeId", "entityId", "service", "issuedAt", "expiresAt")
 }
 
 func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
@@ -146,7 +158,7 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		if len(t) != 5 || !a.allowed(entity) {
 			return nil
 		}
-		owner := grant.ticketUser(b, ticket, entity, a.service)
+		owner, person := grant.ticketUser(b, ticket, entity, a.service)
 		if owner == "" || user != "" && owner != user {
 			return nil
 		}
@@ -157,11 +169,13 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		// Freeze the entity registry identity at grant issuance. PrepareControl
 		// rechecks it against live engine registries at execution time.
 		domain, service, _ := strings.Cut(a.service, ".")
-		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity})
+		// A multi-control lease can still grant ordinary switches, but a
+		// personal press requires a dedicated, single-target ticket and lease.
+		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity}, person && len(targets) == 1)
 		if err != nil {
 			execute = nil
 		}
-		grant.targets[a] = localTarget{ticket, entity, execute}
+		grant.targets[a] = localTarget{ticket: ticket, entity: entity, execute: execute, manualRequired: manualRefusal(err)}
 	}
 	return grant
 }

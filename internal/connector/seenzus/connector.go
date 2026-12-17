@@ -26,7 +26,7 @@ const bindingFile = "seenzus-binding.json"
 type devicePool interface {
 	View() (pool.Snapshot, <-chan struct{})
 	Do(context.Context, string, map[string]any) (any, error)
-	PrepareControl(string, string, map[string]any) (func(context.Context) (any, error), error)
+	PrepareControl(string, string, map[string]any, bool) (func(context.Context) (any, error), error)
 }
 
 // UpdateSource deliberately accepts no parameters from the broker. Wake
@@ -226,7 +226,7 @@ func (c *Connector) Run(ctx context.Context) {
 }
 func (c *Connector) status(b Binding) object {
 	cfg, _ := config.Load(c.root)
-	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": c.synced.Load(), "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": c.connected.Load(), "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
+	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": c.synced.Load(), "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": c.connected.Load(), "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
 	if ts := c.lastHeartbeat.Load(); b.Broker != "" && ts > 0 {
 		result["heartbeat_seconds"] = int64(time.Since(time.Unix(ts, 0)).Seconds())
 	}
@@ -304,6 +304,11 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 			result["mqtt_diagnostics"] = c.history.status()
 		}
 		return result, nil
+	case "dismiss":
+		if err = config.Update(c.root, func(s *config.Settings) { s.SeenzusTip = TipDeclined }); err != nil {
+			return nil, err
+		}
+		return c.status(b), nil
 	case "unbind":
 		force := control.Bool(args, "force")
 		// Pin the cleanup scope before stopping publishers. A retry must

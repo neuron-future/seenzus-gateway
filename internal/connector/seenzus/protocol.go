@@ -316,7 +316,8 @@ func result(b Binding, id string, r outcome) object {
 	m := object{"msgId": id, "bridgeId": b.BridgeID, "success": r.Status < 400, "status": r.Status, "finishedAt": now()}
 	if r.Error != "" {
 		m["error"] = r.Error
-	} else {
+	}
+	if r.Error == "" || r.Data != nil {
 		m["data"] = r.Data
 	}
 	return m

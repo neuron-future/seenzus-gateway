@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"mime"
 	"net"
@@ -206,12 +207,27 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	if r.URL.Path == "/api/web/command" {
+		return decodeCommand(w, d, dst)
+	}
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
 		fail(w, 2, 400, "invalid_json", "Send one JSON object.")
 		return false
 	}
 	return true
 }
+
+// Validate names before decoding a command into a map. A repeated selector
+// could otherwise discard the restricted part of a mixed request.
+func decodeCommand(w http.ResponseWriter, d *json.Decoder, dst any) bool {
+	var raw json.RawMessage
+	if d.Decode(&raw) != nil || d.Decode(new(any)) != io.EOF || !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, dst) != nil {
+		fail(w, 2, 400, "invalid_json", "Send one unambiguous command.")
+		return false
+	}
+	return true
+}
+
 func webResult(w http.ResponseWriter, data any, err error) {
 	res, exit := control.Result(data, err)
 	status := map[int]int{0: 200, 1: 500, 2: 400, 3: 403, 4: 503}[exit]

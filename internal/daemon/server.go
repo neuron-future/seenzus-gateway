@@ -496,11 +496,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	args := map[string]any{}
 	if r.Method == http.MethodPost {
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-		if e := d.Decode(&args); e != nil || args == nil {
+		if group == "device" && action == "call" {
+			if !decodeCommand(w, d, &args) {
+				return
+			}
+		} else if e := d.Decode(&args); e != nil || args == nil {
 			fail(w, 2, 400, "request", "Expected a JSON object.")
 			return
-		}
-		if d.Decode(new(any)) != io.EOF {
+		} else if d.Decode(new(any)) != io.EOF {
 			fail(w, 2, 400, "request", "Expected one JSON object.")
 			return
 		}
@@ -584,10 +587,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // keepOperatorChoices never imports a backup's update source, unattended
-// policy, engine image or choice of deferred integrations.
+// policy, engine image or choice of deferred integrations. It does not bring
+// back a suggestion that the user has seen or declined.
 func keepOperatorChoices(restored *config.Settings, current config.Settings) {
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
 	restored.OfferDeferred = current.OfferDeferred
+	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
+		restored.SeenzusTip = current.SeenzusTip
+	}
 }
 
 // searchNote explains a result list that leaves out a withheld integration.

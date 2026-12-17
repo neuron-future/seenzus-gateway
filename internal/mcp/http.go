@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"mime"
 	"net/http"
@@ -143,7 +144,7 @@ func Handler(access Access, call Call) http.Handler {
 			return
 		}
 		var req request
-		if !json.Valid(body) {
+		if !jsontext.Value(body).IsValid() {
 			writeRPC(w, response(nil, nil, &rpcError{-32700, "Parse error", nil}))
 			return
 		}
@@ -176,7 +177,7 @@ func Handler(access Access, call Call) http.Handler {
 			if urlCap := bytes.TrimSpace(p.Capabilities.Elicitation["url"]); negotiated == Version && len(urlCap) > 1 && urlCap[0] == '{' {
 				w.Header().Set("Mcp-Session-Id", issueReceipt(r.Header.Get("Authorization")))
 			}
-			result = Object{"protocolVersion": negotiated, "capabilities": Object{"tools": Object{}}, "serverInfo": Object{"name": "seenzus-gateway", "version": "2"}}
+			result = Object{"protocolVersion": negotiated, "capabilities": Object{"tools": Object{}}, "serverInfo": Object{"name": "seenzus-gateway", "version": "2"}, "instructions": instructions}
 		case "ping":
 			result = Object{}
 		case "tools/list":
