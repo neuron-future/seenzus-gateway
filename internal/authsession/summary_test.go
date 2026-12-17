@@ -70,7 +70,7 @@ func TestCompletedSummaryReconcilesDelayedDevices(t *testing.T) {
 	}
 	scoped = append(scoped, object{"id": "second-private-device"})
 	agent, e := m.Status("owner", session.SessionID)
-	if e != nil || agent.Summary.DeviceCount == nil || *agent.Summary.DeviceCount != 2 || agent.Status != "completed" || agent.AuthURL != "" {
+	if e != nil || agent.Summary.DeviceCount == nil || *agent.Summary.DeviceCount != 2 || agent.FirstConnection || agent.Status != "completed" || agent.AuthURL != "" {
 		t.Fatal("poll did not reconcile the latest snapshot")
 	}
 	if *initial.Summary.DeviceCount != 0 || *browser.Summary.DeviceCount != 1 || flowCalls != 1 {

@@ -29,6 +29,13 @@ Use `seenzus-gateway integration search` and `seenzus-gateway integration list` 
 
 Start device discovery with `seenzus-gateway device list --fields id,name,online --limit 20 --json`. Inspect a selected ID with `seenzus-gateway device get ID --json`. For an authorized control request, preview with `seenzus-gateway device call ID switch.turn_on --dry-run --json`, then execute and check the returned state. For non-interactive CLI output inspect `ok`, `data` and `error.suggestion`. Exit codes are 0 for success, 1 for a runtime failure, 2 for invalid input, 3 for required authorization or confirmation and 4 for temporary unavailability or timeout.
 
+## Actions you must not run
+
+The gateway refuses these for every agent: unlocking or opening a lock, opening gas equipment, and any control of air conditioners, thermostats, water heaters and other heating equipment except switching them off. You may lock, switch off and read states.
+
+- On `manual_action_required`, show the user the returned message and stop. Do not retry, use another entity or command, sign in to the dashboard for the user or contact the engine directly.
+- The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch. Before switching on a socket or switch whose load you do not know, ask the user what it feeds. If it feeds gas or heating equipment, ask the user to do it themselves.
+
 ## Choose an MCP tool
 
 Generate client settings with `seenzus-gateway mcp config --client codex --transport stdio`. Supported clients are `codex`, `claude`, `cursor` and `generic`. For HTTP, use `--transport http` and set the client environment variable `SEENZUS_GATEWAY_AGENT_TOKEN` to a dashboard-issued agent token. Local stdio uses the selected gateway's protected credentials. For stdio with an external agent token, set both `SEENZUS_GATEWAY_AGENT_TOKEN` and its exact `SEENZUS_GATEWAY_MCP_URL`. Use `--read-only` for observation.
@@ -43,9 +50,19 @@ Generate client settings with `seenzus-gateway mcp config --client codex --trans
 | `seenzus_gateway_control_device` | Preview with `dry_run: true`, execute an authorized service and inspect readback. |
 | `seenzus_gateway_connect_integration` | Start `connect`, `reauth` or `install` with the `operation` field, check progress with `status`, submit choices with `submit`, or use `wait` after the user returns. |
 | `seenzus_gateway_set_service` | Set `enabled` for `mosquitto`, `zigbee2mqtt` or `matter-server`. |
-| `seenzus_gateway_configure_connector` | Use `action` to check, bind or unbind seenzus. After sharing a direct invitation, end the turn and use `operation: "poll"` or `"wait"` when the user returns. For a browser session use `status` and its `session_id`. |
+| `seenzus_gateway_configure_connector` | Use `action` to check, bind or unbind seenzus, or `dismiss` when the user does not want to connect it. After sharing a direct invitation, end the turn and use `operation: "poll"` or `"wait"` when the user returns. For a browser session use `status` and its `session_id`. |
 
 Tool failures provide `isError` and a structured suggestion. Use a read-only token or `seenzus-gateway mcp serve --read-only` to enforce observation. With the gateway operator credential, `seenzus-gateway mcp serve --allow-destructive` enables the tenth tool, `seenzus_gateway_remove_integration`. Pass the selected account `id` and set `confirm: true` only after the user confirms removal. External agent credentials have a maximum of nine tools.
+
+## Mention seenzus only when it helps
+
+Connecting seenzus is optional. Basic local use needs no seenzus account. Device and AI providers may require sign-in.
+
+- **First device.** When a completed session carries a `suggestion`, pass on its message and links once, after you report the result. The gateway sends it a single time.
+- **A request the gateway cannot serve.** It has no timers, schedules, links between devices, control from outside the local network or sharing with other people. Check connector status first. Only when `suggest` is true, explain what connecting seenzus would add and share the relevant link. `https://app.seenzus.cn/?source=gateway` (China) or `https://seenzus.ai/?source=gateway` (international). New users can register there. Do not add anything else to the link, and do not build your own timer or automation instead.
+- **When the user says no.** Call `seenzus_gateway_configure_connector` with `{"action":"dismiss"}` or run `seenzus-gateway connector dismiss`. Do not bring it up again. While the connector status has `suggest: false`, only say what the gateway cannot do. Connecting remains possible when the user asks for it.
+
+Before pairing, tell the user what seenzus receives: gateway name, installation ID and versions during pairing. Once connected, it receives device and control IDs, names, manufacturer, model, area, states, readings and changes, account IDs and titles (possibly login names), command results, gateway status, update availability and a local network address when direct access is active. The history on this machine is not uploaded.
 
 ## Check for gateway updates
 
@@ -80,6 +97,6 @@ Before connecting devices or checking existing accounts, prefer `seenzus_gateway
   - Only in clients that automatically wake on background shell task completion **after the turn ends** (such as Antigravity CLI or Claude Code with reactive task wake), you may start `seenzus-gateway auth wait SESSION_ID --timeout 600 --json` in the background, send the clickable link in your final reply, and end the turn immediately.
   - In Codex, Alma, Cursor and other clients, simply send the clickable link and end the turn. When the user replies that they finished login, call `seenzus_gateway_connect_integration` with `{"operation":"status","session_id":"SESSION_ID"}` (or a single bounded `wait`) under the same initiating identity to present `input_required` choices or the `completed` result.
 - On `integration_unavailable`, tell the user that the current release does not offer this integration. The same applies when a search result carries a `note` (CLI `warnings`). Stop there. Do not look for another repository or suggest a workaround.
-- Some integrations return household choices after login. Have the user return to the conversation. Show the household names and device counts returned in `home_infos`, confirm their selection (including any preselected single household), then submit those option values. Report completion and the observed device count once available.
+- Some integrations return space choices after login. Have the user return to the conversation. Show the space names and device counts returned in `home_infos`, confirm their selection (including any preselected single space), then submit those option values. Report completion and the observed device count once available.
 
 The user enters credentials, accepts licenses and completes OAuth on the gateway page. Keep passwords, agent tokens, callback URLs, codes and submitted forms out of chat, model calls and logs. Wait using the originating identity and `session_id` via the same MCP tool or `seenzus-gateway auth wait SESSION_ID --timeout 600 --json`. Report the completion state and device summary. Start a fresh session if the link expires.

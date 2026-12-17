@@ -875,13 +875,24 @@ try {
       );
       checks.push("service logs and confirmed disable");
       await click("seenzus 与 Agent 接入");
-      await click("绑定 seenzus");
+      await click("连接 seenzus");
       const panel = page.locator(".pair-card");
       const pasteFallback = panel.locator("details.paste-fallback");
       const returnField = panel.getByLabel("粘贴配对链接");
-      const generate = panel.getByRole("button", { name: "生成配对链接", exact: true });
+      const generate = panel.getByRole("button", { name: "确认连接", exact: true });
       await generate.waitFor();
       assert.equal(generation, 0);
+      // Declining closes the panel without creating an invitation.
+      await panel.getByText("查看同步范围", { exact: true }).click();
+      for (const item of ["安装标识", "当前状态", "各接入账号的名称", "操作结果", "局域网地址", "历史记录"]) {
+        await panel.getByText(item).first().waitFor();
+      }
+      await panel.getByRole("button", { name: "暂不连接", exact: true }).click();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(generation, 0);
+      await page.getByText("可选，用于远程控制、自动化和成员共享", { exact: true }).waitFor();
+      await click("连接 seenzus");
+      await generate.waitFor();
       assert.equal(await page.getByLabel("机器名称").inputValue(), "Studio");
       assert.doesNotMatch(await panel.textContent(), /局域网直连|手动填写 MQTT 参数|绑定 MQTT/);
       assert.equal(await panel.locator('[role="radio"], .advanced, input[name="broker"], input[name="password"]').count(), 0);
@@ -909,8 +920,8 @@ try {
       assert.equal(page.url(), pairRoute);
       await presetButtons(true);
       assert.equal(await panel.getByLabel("Machine name").inputValue(), "Draft name");
-      await panel.getByRole("button", { name: "Generate pairing link" }).waitFor();
-      assert.doesNotMatch(await panel.innerText(), /机器名称|配对环境|生成配对链接|国内正式/);
+      await panel.getByRole("button", { name: "Confirm connection" }).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /机器名称|配对环境|确认连接|国内正式/);
       await panel.screenshot({ path: path.join(out, "pair-en.png") });
       await toChinese();
       await page.getByLabel("机器名称").fill("Studio");
@@ -1221,10 +1232,10 @@ try {
       await panel.locator(".pair-review").getByText("custom", { exact: true }).waitFor();
       await toEnglish();
       await panel.getByText(/Valid until/).waitFor();
-      await panel.getByRole("button", { name: "Approve connection" }).waitFor();
+      await panel.getByRole("button", { name: "Confirm connection" }).waitFor();
       await toChinese();
       const pendingApproval = { ...current };
-      await click("拒绝");
+      await click("暂不连接");
       await page.locator(".pair-review").waitFor({ state: "hidden" });
       assert.equal(rejections, 1);
       assert.equal(paired, false);
@@ -1241,10 +1252,10 @@ try {
           exact: true,
         })
         .waitFor();
-      assert.equal(await generate.count(), 0);
+      assert.equal(await panel.locator(".presets").count(), 0);
       assert.equal(generation, generationBeforeSameMode);
       checks.push("Agent approval arriving on the open idle panel appears automatically without reload");
-      await click("批准此连接");
+      await click("确认连接");
       await page.getByRole("button", { name: "解除绑定" }).waitFor();
       assert.equal(approvals, 1);
       assert.equal(paired, true);
@@ -2565,6 +2576,8 @@ try {
         ]);
         assert.equal(await select.inputValue(), "app.seenzus.cn");
         assert.equal(await card.locator('input[type="password"]').count(), 0);
+        await card.getByText("查看同步范围", { exact: true }).waitFor();
+        assert.equal(await card.getByRole("link", { name: "暂不连接" }).getAttribute("href"), "/");
         if (id === "pick-global") await select.selectOption("seenzus.ai");
         await toEnglish();
         await productionOnly(card);
@@ -2572,7 +2585,7 @@ try {
           "China · app.seenzus.cn", "Global · seenzus.ai",
         ]);
         assert.equal(await select.inputValue(), id === "pick-cn" ? "app.seenzus.cn" : "seenzus.ai");
-        await click("Get pairing link");
+        await click("Confirm connection");
         await page.getByRole("heading", { name: "Complete pairing" }).waitFor();
         await toChinese();
       }

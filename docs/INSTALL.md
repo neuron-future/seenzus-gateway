@@ -9,6 +9,35 @@
 - 首次安装通常需要联网，用来拉取或构建引擎镜像和安装依赖。
 - 发布包。首个公开版本还在准备中，在此之前可以[从源码构建](DEVELOPMENT.md)。
 
+## 安装会改动什么
+
+| 内容 | Windows（个人） | macOS | Linux（个人） |
+|---|---|---|---|
+| 网关程序 | `%LOCALAPPDATA%\Programs\seenzus-gateway\bin` | `~/.local/bin/seenzus-gateway` | `~/.local/bin/seenzus-gateway` |
+| 自动启动 | 登录任务，加一个启动脚本 | `~/Library/LaunchAgents` 里的登录代理 | `~/.config/systemd/user/seenzus-gateway.service` |
+| 数据目录 | `%APPDATA%\seenzus-gateway` | `~/Library/Application Support/seenzus-gateway` | `~/.config/seenzus-gateway` |
+| 其他系统设置 | 用户 PATH 加一项；你同意提权后，hosts 加一行，`-NoHosts` 可跳过 | 无 | 无 |
+
+各系统都会有：
+
+- 程序旁边的安装记录 `.install.json` 和一个空的锁文件，卸载时用来核对。
+- 一个 Docker 引擎镜像、一个常驻的引擎容器和一个 Docker 网络。首次启动另有一个短暂运行的初始化容器。
+- 只在本机开放的端口：网页和接口 9792，引擎 18123（从旧版升级时保留原端口）。
+- 选了 AI 客户端时，在它的配置文件里加入 `seenzus-gateway` 一项，原文件备份为 `.bak`，并写入 `~/.agents/skills/seenzus-gateway/SKILL.md`。
+
+以后由你开启的功能会再增加内容：启用伴随服务会拉取对应镜像、运行新的容器，并可能开放局域网端口；连接 seenzus 后，满足条件的机器会在局域网地址上监听 TCP 45827，供 App 直连。网关还会定期联网检查更新，可以关闭。
+
+安装脚本加 `-DryRun` 或 `--dry-run` 可以先预览。系统服务和 NAS 用的是另外的路径，见下文。
+
+## 让 AI 控制设备之前
+
+网关不让 AI 开锁、打开燃气设备、控制空调和加热设备。请先看清这项限制管不到的地方：
+
+- **接在普通插座或开关上的燃气、加热设备，网关认不出来，AI 能打开它。** 请不要把这类插座或开关接入网关。仅靠改名不能保证拦截。
+- 限制针对经过网关的请求。能在这台机器上以你的身份运行命令的 AI，可以读到网关的本地凭据，也就有办法绕开。不放心时，用 `--read-only` 只让它查看，或者让它使用仪表盘里签发的只读令牌。
+
+完整规则见[架构说明](ARCHITECTURE.md#高风险操作)。
+
 ## 从发布包安装
 
 先对照可信渠道的 `SHA256SUMS.txt` 核对 0.3.2 ZIP，再解压。安装脚本要求 Docker 和 Compose，优先复用本机 `seenzus-gateway-engine:2026.12.1`。缺镜像时，正式发布包按 `engine-image.txt` 中的多架构摘要拉取，未发布的本地 ZIP 则从包内 engine 目录构建。单独下载二进制时可用 `-EngineImage` 或 `--engine-image` 传入可信的 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:<64位摘要>`。首次构建和引擎首次初始化可能需要联网安装依赖。Windows 请在普通用户 PowerShell 执行，先预览，再安装。下面以 Codex 为例。

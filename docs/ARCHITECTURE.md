@@ -37,12 +37,55 @@ Go 守护进程通过本地 REST 和 WebSocket 访问 `seenzus-gateway-engine`�
 | 接口 | 契约 |
 |---|---|
 | 常用命令 | `seenzus-gateway up/down/status/doctor`，`seenzus-gateway mcp serve/config` |
-| 资源命令 | integration（search/install/connect/list/reauth/remove）、service（list/enable/disable/logs）、device（list/get/history/call）、connector（bind seenzus/status/unbind）、backup（create/list/restore）、target（add/use/list/remove） |
+| 资源命令 | integration（search/install/connect/list/reauth/remove）、service（list/enable/disable/logs）、device（list/get/history/call）、connector（bind seenzus/status/unbind/dismiss）、backup（create/list/restore）、target（add/use/list/remove） |
 | 脚本调用 | 非 TTY 或 `--json` 输出 JSON，stdout 放数据、stderr 放进度。`--target` 选择网关，`--fields`、`--limit` 限制输出；写入支持 dry-run，凭据从 stdin 或受限文件读入。退出码 0/1/2/3/4 对应成功、运行失败、参数错误、等待授权、服务未就绪。 |
 
 MCP 支持 stdio 与 Streamable HTTP `/mcp`。远程访问要求认证；`--read-only` 由服务端执行。五个读工具为 `seenzus_gateway_get_status`、`seenzus_gateway_search_integrations`、`seenzus_gateway_list_devices`、`seenzus_gateway_get_device`、`seenzus_gateway_get_device_history`。四个写工具为 `seenzus_gateway_control_device`、`seenzus_gateway_connect_integration`、`seenzus_gateway_set_service`、`seenzus_gateway_configure_connector`。删除集成和恢复备份默认留在需确认的本地管理界面。工具声明读写属性与适用边界，并返回可操作的错误信息。
 
 静态 Web 资源由 Go 嵌入。主页面聚合健康、账号、服务与设备详情，异常旁提供恢复入口；独立授权页专注当前会话。调用方可通过 CLI 或 MCP 接入，无需开启浏览器仪表盘。
+
+### 连接 seenzus 的提示
+
+连接 seenzus 是可选的，不影响本地查看和控制。提示只出现在三处：
+
+- 第一台设备接好后，授权会话的完成结果带一次 `suggestion`，由 AI 转告用户。已连接、已提示或已谢绝时不带。
+- 仪表盘的 seenzus 连接器面板里有常驻入口，没有弹窗。
+- 用户想要定时、联动、在外面控制或多人共用时，AI 说明网关做不到，并给出 seenzus 的地址。
+
+用户谢绝后，AI 调用 `connector dismiss`，`config.json` 记下 `seenzus_tip: "declined"`，连接器状态里的 `suggest` 变为 `false`，恢复备份也不会清掉。链接只带固定的 `source=gateway`，不含任何用户、设备或网关信息。
+
+### 高风险操作
+
+AI 不能执行下面这些动作。设备池在准备和执行前各检查一次，`dry_run` 同样拦截。规则在 `internal/pool/policy.go`，新增动作时测试会要求先决定它属于哪一类。
+
+| 对象 | AI 不能做 | AI 仍可做 |
+|---|---|---|
+| 门锁 | 开锁、打开 | 上锁、读状态 |
+| 空调、温控、热水器、阀门 | 除关闭以外的全部动作 | 空调和温控的关闭、读状态 |
+| 名称或所属设备表明是加热、燃气的开关、风扇、窗帘、加湿器、数值、选项 | 打开、切换、调数值、选模式 | 关闭、读状态 |
+| 属于门锁设备的开关、数值、选项 | 全部动作，包括关闭（关闭可能就是开锁） | 读状态 |
+| 单位是温度的数值，含加热模式的选项和风扇 | 调温、切到加热模式、可能进入加热模式的打开 | 关闭、选择非加热模式 |
+
+热水器和阀门目前没有开放任何控制动作，对人也一样。
+
+判断依据是实体类型、同一设备上的其他实体（含隐藏和停用的）、实体和设备的名称、型号。**接在普通插座或开关上的燃气、加热设备认不出来。** 车库门、院门等归在窗帘类，目前没有限制。
+
+受限操作只接受本人在一台设备上点按一个控制项。设备池先核对全部目标。目标重复、同一台设备上的多个控制项都按批量处理。只要有一个动作受限，整批拒绝，不会先控制其中几台。普通批量操作、上锁和安全关闭仍可用。场景、分组和无法唯一确定的目标不能用本人标记放行。
+
+网关按入口区分是谁在操作，不看动作参数里的身份声明。
+
+| 入口 | 使用者 | 按谁处理 |
+|---|---|---|
+| MCP（stdio 和 `/mcp`） | AI 助手 | AI，拦截 |
+| 本机 HTTP `/v1/device/call` | CLI、脚本，也可能是 AI | 分不清，按 AI 拦截 |
+| `seenzus-gateway device call` | 人或 AI，走上面的接口 | 分不清，按 AI 拦截 |
+| 本机网页（登录会话加会话证明） | 人 | 只放行本人单台点按 |
+| seenzus 远程通道 | seenzus 的用户、AI、自动任务 | 看[本人操作标记](GATEWAY_INTEGRATIONS.md#本人操作标记)，只放行本人单台点按 |
+| [局域网直连](GATEWAY_LAN.md) | seenzus App | 同上，标记在授权票据里 |
+
+拦截时返回错误码 `manual_action_required` 和一句可以直接给用户看的话：“这个操作请在设备上或原来的 App 里完成。”本机 HTTP 接口的状态是 409，CLI 退出码 3。
+
+这项限制不是沙箱。AI 如果能以安装者的身份运行命令，就能读到本机凭据，可以模拟浏览器登录或直接访问引擎。需要更强的隔离时，把网关装在另一台机器或另一个系统账户下，只给 AI 一个令牌。
 
 ## 6. 部署形态
 

@@ -315,7 +315,7 @@ func TestMiredConvertedAndConfirmedInKelvin(t *testing.T) {
 
 func TestPreparedControlRejectsReassignmentDuringClaim(t *testing.T) {
 	p, f := fixturePool()
-	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"})
+	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestPreparedControlRejectsReassignmentDuringClaim(t *testing.T) {
 func TestControlReadbackIsNotServiceEvidence(t *testing.T) {
 	p, f := fixturePool()
 	f.returnState = "on"
-	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"})
+	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

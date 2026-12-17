@@ -3,6 +3,7 @@ import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { QR } from "./qr";
 import { BrandIcon } from "./brand-icon";
+import { SyncScope } from "./pair";
 import {
   ArrowRight,
   ChevronRight,
@@ -616,7 +617,7 @@ export function AuthPage({ id }: { id: string }) {
     xiaomi_login: [tr("登录小米账号", "Sign in to Xiaomi"), tr("选择米家账号所在的云地区。", "Select the cloud region for your Xiaomi Home account.")],
     xiaomi: [tr("在小米完成登录", "Finish signing in to Xiaomi"), tr("完成小米账号登录后，这里会自动更新。", "This page will update automatically after you sign in.")],
     agent_handoff: [tr("账号登录成功", "Signed in"), tr("请关闭此页面，回到 Agent 继续选择。", "Close this page and return to your agent to finish selecting devices.")],
-    connector: [tr("绑定 seenzus", "Pair with seenzus"), tr("选择配对环境，使用手机或本机浏览器授权。", "Choose a region and authorize on your phone or in this browser.")],
+    connector: [tr("连接 seenzus", "Connect seenzus"), tr("可选，用于远程控制、自动化和成员共享。选择配对环境，使用手机或本机浏览器授权。", "Optional. For control while away, automations and sharing with members. Choose a region and authorize on your phone or in this browser.")],
     pairing: [tr("完成配对", "Complete pairing"), tr("扫描二维码或打开配对链接，在服务提供方完成授权。", "Scan the QR code or open the pairing link, then authorize with the provider.")],
     progress: [tr("正在连接", "Connecting"), tr("网关正在等待集成完成设置。", "Waiting for the integration to finish setup.")],
     completed: [tr("授权已完成", "Authorization complete"), tr("可以关闭此页面，回到 Agent 继续。", "You can close this page and return to your agent.")],
@@ -815,9 +816,13 @@ export function AuthPage({ id }: { id: string }) {
                 <option value="seenzus.ai">{tr("境外正式 · seenzus.ai", "Global · seenzus.ai")}</option>
               </select>
             </label>
+            <SyncScope />
             <button class="primary" disabled={busy}>
-              {tr("获取配对链接", "Get pairing link")}
+              {tr("确认连接", "Confirm connection")}
             </button>
+            <a class="btn" href="/">
+              {tr("暂不连接", "Not now")}
+            </a>
           </form>
         );
         break;

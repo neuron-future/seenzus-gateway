@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 // SZL2 uses a fresh, authenticated request header for each exchange. There
@@ -147,6 +149,7 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 	s.mu.Unlock()
 
 	outcome := "rejected"
+	manualRequired := target.manualRequired
 	ready := target.execute != nil && s.available(target.entity)
 	now := time.Now()
 	if ctx.Err() != nil || !s.active() || !g.live(now) {
@@ -179,6 +182,8 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		close(attempt.done)
 		s.mu.Unlock()
 		switch {
+		case manualRefusal(err):
+			manualRequired = true
 		case err == nil && obj(result)["confirmed"] == true:
 			outcome = "confirmed"
 		case err == nil || obj(result)["accepted"] == true:
@@ -192,5 +197,8 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		}
 	}
 	s.record(localReceipt{target.ticket, id, occurredAt, outcome})
+	if manualRequired {
+		return object{"outcome": outcome, "error": pool.ManualCode, "message": pool.ManualMessage}
+	}
 	return object{"outcome": outcome}
 }
