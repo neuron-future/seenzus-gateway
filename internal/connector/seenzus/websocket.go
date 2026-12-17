@@ -42,6 +42,16 @@ func dialMQTTWebsocket(endpoint string, cfg *tls.Config, timeout time.Duration, 
 	if err != nil {
 		return nil, err
 	}
+	// Gorilla validates the peer's Close before calling the handler, but
+	// reports CloseError to Read only after attempting the reply.
+	closeHandler, pingHandler := ws.CloseHandler(), ws.PingHandler()
+	ws.SetCloseHandler(func(code int, text string) error {
+		socket.attempt.observe("read", &websocket.CloseError{Code: code})
+		return socket.reply(func() error { return closeHandler(code, text) })
+	})
+	ws.SetPingHandler(func(data string) error {
+		return socket.reply(func() error { return pingHandler(data) })
+	})
 	return &mqttWebsocket{Conn: ws, socket: socket}, nil
 }
 
@@ -55,13 +65,38 @@ type websocketSocket struct {
 	mu          sync.Mutex
 	mqtt, frame time.Time
 	stopped     error
+	frameLimits uint64
+	closing     bool
 }
 
 func (s *websocketSocket) SetWriteDeadline(d time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !d.IsZero() {
+		s.frameLimits++
+	}
 	s.frame = d
 	return s.applyLocked()
+}
+
+// The sole reader runs Gorilla's control handlers synchronously. Data
+// fragments install zero, so only a nonzero limit counts as a new control
+// deadline. Release it after the whole reply, never after one TCP write.
+// TLS protocol writes (e.g. KeyUpdate) bypass Gorilla's next frame reset.
+func (s *websocketSocket) reply(send func() error) error {
+	s.mu.Lock()
+	before := s.frameLimits
+	s.mu.Unlock()
+	err := send()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A later limit, even with the same timestamp, belongs to another
+	// operation. TLS close-notify also installs its own write deadlines.
+	if !s.closing && s.stopped == nil && s.frameLimits == before+1 && !s.frame.IsZero() {
+		s.frame = time.Time{}
+		_ = s.applyLocked()
+	}
+	return err
 }
 
 func (s *websocketSocket) setMQTTDeadline(d time.Time) error {
@@ -129,6 +164,13 @@ type mqttWebsocket struct {
 }
 
 func (c *mqttWebsocket) UnderlyingConn() net.Conn { return c.socket.Conn }
+
+func (c *mqttWebsocket) Close() error {
+	c.socket.mu.Lock()
+	c.socket.closing = true
+	c.socket.mu.Unlock()
+	return c.Conn.Close()
+}
 
 func (c *mqttWebsocket) SetDeadline(d time.Time) error {
 	if err := c.SetReadDeadline(d); err != nil {
