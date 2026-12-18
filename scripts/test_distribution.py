@@ -158,6 +158,115 @@ class Distribution(PublicFixture, unittest.TestCase):
         self.image = json.loads((self.release / ota.MANIFEST).read_bytes())["engine_image"]
         self.install_public_api()
 
+    def assert_visibility_loss_blocks_publication(self, *, resume=False, historical=False):
+        self.stage()
+        self.atomic()
+        old_latest = "v9.0.0" if historical else None
+        self.latest = old_latest
+        if historical:
+            self.stable = old_latest
+        if resume:
+            self.fail_after = 2
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.promote()
+            self.fail_after = None
+        original_id = self.records[self.tag]["id"] if resume else None
+        publisher_image = self.image
+        anonymous = True
+        checks = []
+
+        def upload(*args):
+            nonlocal anonymous
+            reply = self.api(*args)
+            if "--input" in args and len(self.assets[self.records[self.tag]["id"]]) == 5:
+                anonymous = False
+            return reply
+
+        def pull(image):
+            # Publisher still resolves the unchanged digest after the fifth upload.
+            self.assertEqual(image, publisher_image)
+            checks.append(anonymous)
+            if not anonymous:
+                raise RuntimeError("anonymous engine unavailable")
+
+        with patch.dict(os.environ, HISTORICAL=str(historical).lower()), \
+                patch.object(public, "check_engine", pull), patch.object(public, "gh", upload):
+            with self.assertRaisesRegex(RuntimeError, "anonymous engine unavailable"):
+                self.promote()
+            record = self.records[self.tag]
+            rid = record["id"]
+            if resume:
+                self.assertEqual(rid, original_id)
+            self.assertTrue(record["draft"])
+            self.assertEqual(checks, [True, False])
+            self.assertEqual(self.latest, old_latest)
+            self.assertFalse(any(tag == self.tag for tag, _ in self.downloads))
+            self.assertFalse(any(w[2] == f"{public.RELEASES}/{rid}" for w in self.writes))
+            saved = self.assets[rid].copy()
+            self.assertEqual(set(saved), {*dist.archives(self.tag), dist.SUMS})
+            writes = len(self.writes)
+            anonymous = True
+            self.promote()
+            self.assertEqual(self.records[self.tag]["id"], rid)
+            self.assertFalse(self.records[self.tag]["draft"])
+            self.assertEqual(self.assets[rid], saved)
+            self.assertEqual(self.latest, old_latest if historical else self.tag)
+            retry = self.writes[writes:]
+            self.assertEqual([w[1] for w in retry], ["PATCH"] if historical else ["PATCH", "PATCH"])
+            self.assertEqual(checks[2:], [True, True] if historical else [True, True, True])
+
+    def test_anonymous_loss_after_final_upload(self):
+        self.assert_visibility_loss_blocks_publication()
+
+    def test_anonymous_loss_after_resumed_upload(self):
+        self.assert_visibility_loss_blocks_publication(resume=True)
+
+    def test_anonymous_loss_after_historical_upload(self):
+        self.assert_visibility_loss_blocks_publication(historical=True)
+
+    def test_recheck_draft_after_slow_engine_pull(self):
+        self.stage()
+        self.atomic()
+        self.fail_after = 2
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.promote()
+        self.fail_after = None
+        record = self.records[self.tag]
+        rid = record["id"]
+
+        def move_tag(image):
+            if len(self.assets[rid]) == 5:
+                self.tags[self.tag] = "d" * 40
+
+        with patch.object(public, "check_engine", move_tag):
+            with self.assertRaisesRegex(ValueError, "Draft changed"):
+                self.promote()
+        self.assertTrue(record["draft"])
+        self.tags[self.tag] = self.tag_oid
+        writes = self.writes.copy()
+
+        def replace_draft(_):
+            self.records[self.tag] = dict(record, id=rid + 1)
+
+        with patch.object(public, "check_engine") as gate:
+            gate.side_effect = lambda image: replace_draft(image) if gate.call_count == 2 else None
+            with self.assertRaisesRegex(ValueError, "Draft changed"):
+                self.promote()
+        self.records[self.tag] = record
+
+        def replace_asset(_):
+            self.assets[rid][dist.SUMS] = b"different content"
+
+        with patch.object(public, "check_engine") as gate:
+            gate.side_effect = lambda image: replace_asset(image) if gate.call_count == 2 else None
+            with self.assertRaisesRegex(ValueError, "digest differs"):
+                self.promote()
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            self.promote()
+        self.assertEqual(self.writes, writes)
+        self.assertTrue(record["draft"])
+        self.assertIsNone(self.latest)
+
     def test_anonymous_engine_gates_installer_and_latest_retries(self):
         self.stage()
         self.atomic()
@@ -166,7 +275,7 @@ class Distribution(PublicFixture, unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "denied"):
                 self.promote()
         self.assertEqual(writes, self.writes)
-        with patch.object(public, "check_engine", side_effect=[None, RuntimeError("denied")]):
+        with patch.object(public, "check_engine", side_effect=[None, None, RuntimeError("denied")]):
             with self.assertRaisesRegex(RuntimeError, "denied"):
                 self.promote()
         self.assertIsNone(self.latest)

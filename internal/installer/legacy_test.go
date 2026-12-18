@@ -318,6 +318,32 @@ func retainedRoot(t *testing.T, eol string) {
 	}
 	same()
 	run(remove, true)
+	// After removing the second signed version the receipt is gone.
+	// Restore the first signed version using its retained ID, without a
+	// current package. Neither a missing nor a different ID is safe.
+	absent(t, p.state)
+	engine.ReleaseEngine = pin
+	t.Setenv("GATEWAY_FIXTURE_PIN", pin)
+	t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", pin)
+	t.Setenv("SEENZUS_GATEWAY_CURRENT_PACKAGE", "")
+	for _, wrong := range []string{"", "sha256:" + strings.Repeat("e", 64)} {
+		t.Setenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID", wrong)
+		run(preview, false)
+		run(p.Options, false)
+		absent(t, p.state)
+		same()
+	}
+	t.Setenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID", id)
+	run(preview, true)
+	absent(t, p.state)
+	run(p.Options, true)
+	if readFixture(t, p.state) != oldReceipt {
+		t.Fatal("signed rollback did not restore the prior receipt")
+	}
+	same()
+	run(remove, true)
+	t.Setenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID", "")
+	t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", "")
 	engine.ReleaseEngine = ""
 	run(p.Options, true)
 	same()

@@ -139,6 +139,11 @@ def publish(tag, folder, expected, oid, notes, *, source, image=None):
             gh("-X", "POST", "-H", "Content-Type: application/octet-stream", "--input", str(path),
                f"https://uploads.github.com/{RELEASES}/{rid}/assets?name={name}")
         check_assets(record, expected)
+        if not source:
+            # Uploads can outlive public pull access. Recheck even for historical
+            # repairs, then refresh the draft evidence after the slow pull.
+            check_engine(image)
+            check_assets(record, expected)
         live = release(tag)
         check(live and live["id"] == rid and live["draft"] and ref(tag) == oid, "Draft changed")
         result = json.loads(gh("-X", "PATCH", f"{RELEASES}/{rid}", "-F", "draft=false",
