@@ -97,10 +97,18 @@ func VerifyReleaseEngine(ctx context.Context, root, selected string, machine boo
 			return err
 		}
 	}
-	return VerifyInstallEngine(ctx, root, selected, machine, rollback, false)
+	return VerifyInstallEngine(ctx, root, selected, machine, Retention{ID: rollback})
 }
 
-func VerifyInstallEngine(ctx context.Context, root, selected string, machine bool, rollback string, verifyRunning bool) error {
+// A second manual replacement keeps ID for rollback but checks the
+// running container against the previous signed package, never the next.
+type Retention struct {
+	ID, CurrentPin          string
+	Installed, AfterRemoval bool
+}
+
+func VerifyInstallEngine(ctx context.Context, root, selected string, machine bool, prior Retention) error {
+	rollback := prior.ID
 	if ReleaseEngine == "" {
 		return nil
 	}
@@ -112,7 +120,7 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	if err = deploy.CheckReleaseTemplates(dirName, machine); err != nil {
 		return err
 	}
-	if rollback != "" && (machine || settings.InstallID == "" || !deploy.LegacyFull(dirName)) {
+	if rollback != "" && (machine || !deploy.LegacyFull(dirName)) || deploy.LegacyFull(dirName) && settings.InstallID == "" {
 		return errors.New("rollback image requires a recognized personal installation")
 	}
 	docker, err := DockerPath()
@@ -131,15 +139,39 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	if err = verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback); err != nil {
 		return err
 	}
-	if verifyRunning {
+	if prior.Installed || prior.AfterRemoval {
 		project := (&Client{Root: root}).Project()
 		container, err := run("ps", "--quiet", "--no-trunc", "--filter", "label=com.docker.compose.project="+project, "--filter", "label=com.docker.compose.service=seenzus-gateway-engine")
-		if err != nil || !imageID.MatchString("sha256:"+strings.TrimSpace(container)) {
-			return errors.New("cannot identify a unique running engine for this installation")
-		}
-		active, err := run("container", "inspect", "--format", "{{.Image}}", strings.TrimSpace(container))
-		if err != nil || strings.TrimSpace(active) != rollback {
-			return errors.New("running engine differs from the trusted rollback image; keep the original installation")
+		if prior.AfterRemoval {
+			if err != nil || strings.TrimSpace(container) != "" {
+				return errors.New("missing receipt while engine may still be running; verify removal before continuing")
+			}
+		} else {
+			if err != nil || !imageID.MatchString("sha256:"+strings.TrimSpace(container)) {
+				return errors.New("cannot identify a unique running engine for this installation")
+			}
+			active, err := run("container", "inspect", "--format", "{{.Image}}", strings.TrimSpace(container))
+			if err != nil {
+				return errors.New("cannot inspect running engine")
+			}
+			expected := rollback
+			if pin := prior.CurrentPin; pin != "" {
+				if !config.ValidEngineImage(pin) || !strings.HasPrefix(pin, config.EngineRepository+"@sha256:") {
+					return errors.New("invalid current package engine reference")
+				}
+				var info struct {
+					ID, Os, Architecture string
+					RepoDigests          []string
+				}
+				raw, err := run("image", "inspect", "--format", "{{json .}}", pin)
+				if err != nil || json.Unmarshal([]byte(raw), &info) != nil || !imageID.MatchString(info.ID) || info.ID == rollback || info.Os != "linux" || info.Architecture != runtime.GOARCH || !slices.Contains(info.RepoDigests, pin) {
+					return errors.New("cannot verify engine of current signed package; keep existing installation")
+				}
+				expected = info.ID
+			}
+			if strings.TrimSpace(active) != expected {
+				return errors.New("running engine differs from the verified current installation")
+			}
 		}
 	}
 	// Resolve the exact embedded templates without writing to the installation.
@@ -150,6 +182,21 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	defer os.RemoveAll(dir)
 	if err = deploy.Materialize(dir); err != nil {
 		return err
+	}
+	// Personal legacy YAML may have CRLF line endings. Resolve its
+	// exact bytes with the new pin in scratch, never rewrite the data root.
+	if !machine && deploy.LegacyFull(dirName) {
+		from := filepath.Join(dirName, "compose.base.yml")
+		b, err := os.ReadFile(from)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, "compose.base.yml"), b, 0600); err != nil {
+			return err
+		}
+		if err = deploy.CheckReleaseTemplates(dirName, false); err != nil {
+			return err
+		}
 	}
 	base := "compose.base.yml"
 	if machine {

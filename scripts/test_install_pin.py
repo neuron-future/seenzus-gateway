@@ -22,15 +22,17 @@ $package = $PWD.Path
 $EngineImage = $env:SELECTED
 $RetainLocalId = $env:ROLLBACK
 $Mode = $env:MODE
-""" + ps + "\n[Console]::Write($env:SEENZUS_GATEWAY_INSTALL_ENGINE + $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID)"
+$CurrentPackage = $env:CURRENT
+""" + ps + "\n[Console]::Write($env:SEENZUS_GATEWAY_INSTALL_ENGINE + $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID + $env:SEENZUS_GATEWAY_CURRENT_PACKAGE)"
         sh = """set -eu
 fail() { echo "$1" >&2; exit 1; }
 package=.
 pinned=
 retain_id=$ROLLBACK
+current_package=$CURRENT
 scope=$MODE
 engine_image=$SELECTED
-""" + sh + '\nprintf "%s%s" "$SEENZUS_GATEWAY_INSTALL_ENGINE" "$SEENZUS_GATEWAY_RETAIN_LOCAL_ID"'
+""" + sh + '\nprintf "%s%s%s" "$SEENZUS_GATEWAY_INSTALL_ENGINE" "$SEENZUS_GATEWAY_RETAIN_LOCAL_ID" "$SEENZUS_GATEWAY_CURRENT_PACKAGE"'
         pin = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a" * 64
         other = pin[:-1] + "b"
         bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
@@ -41,6 +43,8 @@ engine_image=$SELECTED
                 ("normal", pin + "\n", "", pin),
                 ("same", pin + "\n", pin, pin),
                 ("retain", pin + "\n", "", pin),
+                ("second", pin + "\n", "", pin),
+                ("no-retention", pin + "\n", "", None),
                 ("machine", pin + "\n", "", None),
                 ("unsigned-retain", None, "", None),
                 ("conflict", pin + "\n", other, None),
@@ -54,14 +58,15 @@ engine_image=$SELECTED
                         (Path(work) / "engine-image.txt").write_bytes(raw.encode())
                     if name not in ("development", "unsigned-retain"):
                         (Path(work) / "engine-debian-packages.tsv").touch()
-                    rollback = "sha256:" + "b" * 64 if name in ("retain", "machine", "unsigned-retain") else ""
+                    rollback = "sha256:" + "b" * 64 if name in ("retain", "machine", "unsigned-retain", "second") else ""
                     mode = ("system" if argv[0] == bash else "service") if name == "machine" else (
                         "user" if argv[0] == bash else "task")
-                    env = dict(os.environ, SELECTED=override, SEENZUS_GATEWAY_INSTALL_ENGINE=other,
+                    current = "current verified" if name in ("second", "no-retention") else ""
+                    env = dict(os.environ, CURRENT=current, SELECTED=override, SEENZUS_GATEWAY_INSTALL_ENGINE=other,
                                ROLLBACK=rollback, MODE=mode)
                     result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=30)
                     if want is None:
                         self.assertNotEqual(result.returncode, 0)
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(result.stdout, (want + rollback).encode())
+                        self.assertEqual(result.stdout, (want + rollback + current).encode())

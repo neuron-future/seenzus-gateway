@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.parse import urlsplit
 
@@ -108,7 +109,15 @@ def validate_release(tag, oid, expected):
     check_assets(again, expected)
 
 
-def publish(tag, folder, expected, oid, notes, *, source):
+def check_engine(image):
+    subprocess.run([sys.executable, "-I", "-S", "-B", str(Path(__file__).with_name("anonymous_engine.py")), image],
+                   env={}, stdin=subprocess.DEVNULL, check=True)
+
+
+def publish(tag, folder, expected, oid, notes, *, source, image=None):
+    if not source:
+        check(bool(image), "Missing verified engine pin")
+        check_engine(image)
     check(ref(tag) == oid, "Unexpected public tag object")
     record = release(tag)
     if not record:
@@ -145,6 +154,7 @@ def publish(tag, folder, expected, oid, notes, *, source):
         # Only promote the current stable, never an older repair.
         if stable_tag() != tag:
             return
+        check_engine(image)
         live = release(tag)
         check(live and not live["draft"] and live["id"] == record["id"] and ref(tag) == oid,
               "Installer changed after anonymous verification")
@@ -239,10 +249,15 @@ def promote(tag, root, pin, base):
     parents = json.loads(gh(API + "/git/commits/" + current["sha"]))["parents"]
     check(len(parents) == 1, "Unexpected public commit ancestry")
     validate_release(source, source_base(source, parents[0]["sha"], base), dist.source_files(tag, proofs[sources.SUMS]))
+    image = json.loads(manifest)["engine_image"]
+    links = "\n".join(f"- [{name}](https://github.com/{REPO}/releases/download/{tag}/{name})"
+                      for name in sorted(dist.archives(tag)))
     notes = (f"Verify your ZIP against {dist.SUMS} before extraction. Docker and Compose required. "
-             f"Engine: {json.loads(manifest)['engine_image']}. "
+             "For replacement, follow docs/INSTALL.md inside the ZIP. Keep the verified current ZIP as well. "
+             "换装请先校验并保留当前版和目标版压缩包，按目标 ZIP 内 docs/INSTALL.md 预检后再停机。"
+             f"\n\n{links}\n\nEngine: {image}. "
              f"Corresponding sources: https://github.com/{REPO}/releases/tag/{source}")
-    publish(tag, folder, expected, oid, notes, source=False)
+    publish(tag, folder, expected, oid, notes, source=False, image=image)
 
 
 def main():

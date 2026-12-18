@@ -95,6 +95,7 @@ def rehearse(root):
     ci = yaml.load(policy.read(".github/workflows/ci.yml"), Loader=yaml.BaseLoader)
     commands = "\n".join(s.get("run", "") for s in ci["jobs"]["test"]["steps"])
     assert "scripts/test_ota_recovery.py" in commands and "scripts/test_release_batch.py" in commands
+    assert "scripts/test_anonymous_engine.py" in commands
     for job in (jobs["inspect"], jobs["publish"]):
         trust = next(i for i, step in enumerate(job["steps"]) if step.get("id") == "trust")
         before, seed = job["steps"][trust:trust+2]
@@ -103,6 +104,7 @@ def rehearse(root):
 
     gate = jobs["inspect"]["steps"][-1]["run"]
     steps = jobs["publish"]["steps"]
+    assert any("scripts/test_anonymous_engine.py" in s.get("run", "") for s in steps)
     check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
     assert jobs["verify"]["if"] == "needs.inspect.outputs.build == 'true'"
     assert all(s["if"] in ("steps.pages.outputs.build == 'true'",
@@ -178,6 +180,8 @@ done
     print("PASS preflight two gateway versions, control drift, registry initial, same, changed, offline, ambiguous and bad readback", flush=True)
     inspect = steps[check]["run"]
     publish = steps[-3]["run"]
+    gate_command = 'env -i /usr/bin/python3 -I -S -B scripts/anonymous_engine.py "$ENGINE_REF" --batch'
+    assert inspect.count(gate_command) == publish.count(gate_command) == 1
     atomic = 'git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"'
     assert publish.count(atomic) == 1
     publish = publish.replace(atomic, r'''
@@ -221,6 +225,8 @@ done
         script = script.replace("/usr/bin/python3 -B scripts/ota_pages.py", '"$PYTHON" -B "$HARNESS" cli')
         script = script.replace("$RUNNER_TEMP/sources/", "../release-sources/")
         script = script.replace("$RUNNER_TEMP/proofs", "../release-proofs")
+        script = script.replace(gate_command, 'if [[ "$FAULT" == anonymous ]]; then echo anonymous-denied >&2; exit 1; fi')
+        assert "anonymous_engine.py" not in script
         export = Path(tempfile.mkdtemp(dir=case)).name
         script = script.replace("$RUNNER_TEMP/verified/", export + "/")
         assert " push " not in script and "git@" not in script and "gh " not in script
@@ -253,6 +259,10 @@ done
         bare = case / "public.git"
         git(case, "clone", "-q", "--bare", str(root / "base"), str(bare))
         (case / STATE).write_text(json.dumps(dict(serial=0, record=None, assets={})))
+        if name == "first":
+            snapshot = git(bare, "show-ref")
+            denied = run("anonymous", "build", "anonymous-denied")
+            assert not denied["record"] and not denied["assets"] and git(bare, "show-ref") == snapshot
         if name == "race":
             rival = case / "rival"
             git(case, "clone", "-q", str(bare), "rival")
@@ -276,6 +286,8 @@ done
             draft = run("patch", "build draft atomic promote", "interrupted promotion")
             assert draft["record"]["draft"]
             snapshot = git(bare, "show-ref")
+            assert run("anonymous", "", "anonymous-denied") == draft
+            assert git(bare, "show-ref") == snapshot
             proof = root / "release-proofs" / dist.ZIP_SUMS
             original = proof.read_bytes()
             proof.write_bytes(original + b"changed")
@@ -313,6 +325,9 @@ done
             git(docs, "commit", "-qam", "next signed stable")
             git(bare, "fetch", "--no-tags", str(docs), "HEAD:refs/heads/main")
             snapshot = git(bare, "show-ref")
+            result, _ = step(inspect, "anonymous", HISTORICAL="true", CHANNEL_PIN=current_pin,
+                             BUILD_ALLOWED="false", ROTATION_TO=pin)
+            assert result.returncode != 0 and b"anonymous-denied" in result.stderr, result.stderr
             for approval, ok in ((pin, False), (current_pin, True)):
                 for command in (gate, inspect):
                     result, flag = step(command, "", HISTORICAL="true", CHANNEL_PIN=approval,

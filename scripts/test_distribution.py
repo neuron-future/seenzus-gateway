@@ -41,7 +41,8 @@ class PublicFixture:
         self.latest = None
         self.stable = self.tag
         self.downloads = []
-        for name, fn in (("gh", self.api), ("listing", self.listing), ("latest", lambda: self.latest),
+        self.engine_checks = []
+        for name, fn in (("check_engine", self.engine_checks.append), ("gh", self.api), ("listing", self.listing), ("latest", lambda: self.latest),
                          ("stable_tag", lambda: self.stable), ("build_opener", lambda *a: self)):
             replacement = patch.object(public, name, fn)
             replacement.start()
@@ -156,6 +157,36 @@ class Distribution(PublicFixture, unittest.TestCase):
         self.proofs = dist.validate_local(self.release, self.tag, self.proof, self.pin)
         self.image = json.loads((self.release / ota.MANIFEST).read_bytes())["engine_image"]
         self.install_public_api()
+
+    def test_anonymous_engine_gates_installer_and_latest_retries(self):
+        self.stage()
+        self.atomic()
+        writes = self.writes.copy()
+        with patch.object(public, "check_engine", side_effect=RuntimeError("denied")):
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                self.promote()
+        self.assertEqual(writes, self.writes)
+        with patch.object(public, "check_engine", side_effect=[None, RuntimeError("denied")]):
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                self.promote()
+        self.assertIsNone(self.latest)
+        self.assertFalse(self.records[self.tag]["draft"])
+        create = next(w for w in self.writes if "tag_name=" + self.tag in w)
+        notes = next(arg for arg in create if arg.startswith("body="))
+        self.assertIn("docs/INSTALL.md", notes)
+        for name in dist.archives(self.tag):
+            self.assertIn(f"/releases/download/{self.tag}/{name}", notes)
+        writes = self.writes.copy()
+        self.promote()
+        self.assertEqual(self.engine_checks, [self.image, self.image])
+        self.assertEqual(self.latest, self.tag)
+        self.assertEqual(self.writes[:-1], writes)
+        with patch.dict(public.os.environ, HISTORICAL="true"):
+            with patch.object(public, "check_engine", side_effect=RuntimeError("denied")) as gate:
+                with self.assertRaisesRegex(RuntimeError, "denied"):
+                    self.promote()
+                gate.assert_called_once_with(self.image)
+        self.assertEqual(self.writes[:-1], writes)
 
     def test_initial_release_and_restart_before_registry(self):
         self.stage()

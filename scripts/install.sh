@@ -12,6 +12,7 @@ url=
 digest=
 engine_image=
 retain_id=
+current_package=
 pinned=
 package=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
 dry=
@@ -20,6 +21,7 @@ while [ "$#" -gt 0 ]; do
         --binary-path) binary=$2; shift ;;
         --release-url) url=$2; shift ;;
         --sha256) digest=$2; shift ;;
+        --current-package) current_package=$2; shift ;;
         --retain-local-id) retain_id=$2; shift ;;
         --engine-image) engine_image=$2; shift ;;
         --client) client=$2; shift ;;
@@ -118,6 +120,8 @@ export SEENZUS_GATEWAY_INSTALL_ENGINE="${pinned:-}"
 if [ -n "$retain_id" ]; then
     [ -n "$pinned" ] && [ "$scope" = user ] || fail "Only a signed user package can retain a local rollback image."
 fi
+[ -z "$current_package" ] || [ -n "$retain_id" ] || fail "Current package requires the original retained ID."
+export SEENZUS_GATEWAY_CURRENT_PACKAGE="$current_package"
 export SEENZUS_GATEWAY_RETAIN_LOCAL_ID="$retain_id"
 if [ -z "$dry" ] && [ -z "$pinned" ]; then
     "$binary" install --scope "$scope" --yes --dry-run >/dev/null

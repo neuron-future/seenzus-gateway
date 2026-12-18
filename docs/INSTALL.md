@@ -79,14 +79,16 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 ### 原个人安装留存本地构建镜像
 
-仅适用于已核实的旧原装个人安装。旧引擎运行期间，在同一账户及 Docker 环境执行 `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1`。与可信原构建记录或原镜像归档的配置摘要核对完整的 `sha256:` 加 64 位小写十六进制 ID。再用 `docker container inspect --format '{{.Image}}' <原受管容器ID>` 确认一致。不要单凭现有标签、容器或镜像标签说明认定来源。无独立记录、旧配置指定了其他镜像、模板被修改、平台不符、来源不明或旧容器无法唯一确认时，保留运行中的安装并停止。
+仅限原装个人安装，Windows 服务和系统级安装不支持此选项。无同名本地构建冲突时省略下列参数。保持原程序和唯一受管引擎运行，在原账户和 Docker 环境核验。先按上文预取目标正式镜像，分别解压已核验的当前包和目标包。
 
-按上文预取正式镜像。把下方 `<旧ID>` 替换为刚核准的完整旧 ID。预检追加的参数在新包正式安装时也必须保留。不要传给旧包或卸载命令。
+用 `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` 读取旧标签的配置 ID，必须与可信原构建记录或可信原镜像归档中的配置 ID 一致。`<旧ID>` 为完整的 `sha256:` 加 64 位小写十六进制。另用 `docker container inspect --format '{{.Image}}' <当前受管容器ID>` 核对运行镜像。
 
-- Windows 计划任务运行 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -DryRun`。
-- macOS launchd、Linux systemd 用户服务运行 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --dry-run`。
+- **首次留存**。当前容器的 `.Image` 必须等于旧 ID。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --dry-run`。
+- **已留存后再次换包**。原独立记录、已安装程序旁 `.install.json` 收据的 `RollbackImage`、旧标签 ID 三者必须一致。当前程序必须匹配收据和当前正式 ZIP 内的程序摘要。取**当前在用版本** ZIP 内 `engine-image.txt` 的完整引用，执行 `docker image inspect --format '{{.Id}}' <当前正式完整引用>`，其配置 ID 必须等于当前容器的 `.Image`。旧标签和目标新包均不能证明当前运行镜像的身份。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -CurrentPackage "<当前正式包绝对解压目录>" -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --current-package "<当前正式包绝对解压目录>" --dry-run`。macOS launchd 和 Linux 用户级 systemd 均选 user。
 
-新包预检核对原收据、程序、数据目录、旧镜像和当前项目唯一在用引擎。仅允许保留未参与个人启动的旧原装 `compose.full.yml`。同名本地镜像留作回退，不会改标签或供新版启动。正式镜像必须另按 `engine-image.txt` 的摘要和本机平台核验。完成预检后按下节保留数据换装。重启后核对新容器的 `.Image` 等于 `docker image inspect --format '{{.Id}}' <正式完整引用>` 的结果，旧标签 ID 未变。Windows 服务和系统级安装不支持此选项。
+新包会检查收据、程序、原数据目录、镜像、平台和模板。旧模板仅接受已核实的全套原装 LF 或 CRLF 字节。缺记录、缺当前正式包、容器不唯一、配置冲突、混合换行、实质改动或其他不一致时，停止换装，保持当前安装运行。不要改收据、改标签或删除镜像。
+
+预检成功后按下节保留数据换装。只给目标包的预览与安装传递同一组参数，实际安装只去掉预览选项。卸载不传这些参数。重启后核对新容器的 `.Image` 等于 `docker image inspect --format '{{.Id}}' <目标正式完整引用>` 的结果，旧标签 ID 未变。保存目标 ZIP 和校验记录，供下次换装核对。回退到已留存的正式版时，在确认新程序已保留数据卸载且容器已停止后，用该正式包及原留存 ID 预演和重装。回退到最初本地构建时使用当时的包和选项。
 
 ## 同版本保留数据换包
 

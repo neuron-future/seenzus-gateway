@@ -7,7 +7,8 @@ param(
     [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $Sha256,
     [ValidateSet('auto','task','service')][string] $Mode = 'auto',
     [ValidateSet('codex','claude','agy','cursor','all')][string] $Client,
-    [switch] $ReadOnly, [switch] $NoHosts, [switch] $DryRun
+    [switch] $ReadOnly, [switch] $NoHosts, [switch] $DryRun,
+    [string] $CurrentPackage
 )
 $ErrorActionPreference = 'Stop'
 function Assert-SeenzusGatewayPrivilegedFile([string] $Path) {
@@ -51,6 +52,7 @@ if ((Test-Path -LiteralPath (Join-Path $package 'engine-image.txt')) -or
     (Test-Path -LiteralPath (Join-Path $package 'engine-debian-packages.tsv'))) {
     if ($ReleaseUrl -or $BinaryPath) { throw 'Use only the binary in the verified package.' }
 }
+$oldCurrentPackage = $env:SEENZUS_GATEWAY_CURRENT_PACKAGE
 $oldRetainId = $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID
 $oldInstallEngine = $env:SEENZUS_GATEWAY_INSTALL_ENGINE
 try {
@@ -101,6 +103,8 @@ try {
     } elseif (Test-Path -LiteralPath (Join-Path $package 'engine-debian-packages.tsv')) { throw 'Missing engine pin. Restore the verified ZIP.' }
     $env:SEENZUS_GATEWAY_INSTALL_ENGINE = if ($pinnedPackage) { $EngineImage } else { $null }
     if ($RetainLocalId -and (!$pinnedPackage -or $Mode -ne 'task')) { throw 'Retaining the original local engine requires a signed personal task package.' }
+    if ($CurrentPackage -and !$RetainLocalId) { throw 'Current package requires the original retained ID.' }
+    $env:SEENZUS_GATEWAY_CURRENT_PACKAGE = $CurrentPackage
     $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID = $RetainLocalId
     $options = @('install','--mode',$Mode.ToLowerInvariant(),'--yes','--json')
     if ($NoHosts) { $options += '--no-hosts' }
@@ -214,6 +218,7 @@ try {
     Write-Host "seenzus-gateway 已就绪。仪表盘 $dashboard"
     Write-Host '卸载请使用同一目录中的 uninstall.ps1 -Yes，并沿用安装时的 -Mode 和 -Client。默认保留数据。'
 } finally {
+    $env:SEENZUS_GATEWAY_CURRENT_PACKAGE = $oldCurrentPackage
     $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID = $oldRetainId
     $env:SEENZUS_GATEWAY_INSTALL_ENGINE = $oldInstallEngine
     if ($locked) { $locked.Dispose() }

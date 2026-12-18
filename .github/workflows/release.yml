@@ -188,6 +188,7 @@ jobs:
           current=$(git ls-remote --refs "$remote" "$tag")
           if [[ -n "$current" ]]; then
             [[ "$RESTORED" == true ]]
+            env -i /usr/bin/python3 -I -S -B scripts/anonymous_engine.py "$ENGINE_REF" --batch
             git init -q "$repo"
             git -C "$repo" remote add origin "$remote"
             git -C "$repo" fetch --depth=1 --no-tags origin "$tag:$tag"
@@ -208,7 +209,7 @@ jobs:
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Build and verify the tagged release
         run: |
-          /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py
+          /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py scripts/test_anonymous_engine.py
           npm --prefix web ci
           npm --prefix web run build
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
@@ -386,6 +387,7 @@ jobs:
         run: |
           set +x
           set -euo pipefail
+          env -i /usr/bin/python3 -I -S -B scripts/anonymous_engine.py "$ENGINE_REF" --batch
           export -n SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY GH_TOKEN
           umask 077
           tmp=$(mktemp -d "$RUNNER_TEMP/seenzus-gateway-pages.XXXXXXXX")

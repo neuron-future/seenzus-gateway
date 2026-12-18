@@ -163,6 +163,12 @@ def check_release_order(workflow):
             "Require guarded registry copies only")
     first = publish.index("skopeo copy")
     before = publish[:first]
+    anonymous = 'env -i /usr/bin/python3 -I -S -B scripts/anonymous_engine.py "$ENGINE_REF" --batch'
+    require(publish.count(anonymous) == 2 and
+            publish.index('[[ "$RESTORED" == true ]]') < publish.index(anonymous) < publish.index("private --recover") and
+            publish.index('publish_index "$control"') < publish.rindex(anonymous) < publish.index("git tag -a") <
+            publish.index("private --prepare") < publish.index("push --atomic"),
+            "Both public recovery and fresh Pages publication require full anonymous pulls")
     pos = -1
     for step in ("scripts/ota_release.py", "scripts/release_batch.py restore", "--fresh", "--check-channel",
                  "private --recover", "--proof-dir", "type=oci,", "scripts/engine_oci.py",

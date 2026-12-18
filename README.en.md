@@ -46,7 +46,12 @@ To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, 
 
 Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Prefetch the exact reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
 
-For an existing stock local build only, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with the original trusted build record and `docker container inspect --format '{{.Image}}' <managed-container>`. Use the full verified `sha256:` ID below. Omit the retention option if there is no conflicting local build. Stop on unknown provenance, mismatched settings, platform, container or templates. Never retag or delete the old image.
+For stock personal installations with a conflicting local build, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with an independent trusted original build or archive record. Use that full `sha256:` configuration ID as `<old-id>`. In the original Docker context, inspect the sole managed running container with `docker container inspect --format '{{.Image}}' <managed-container>`.
+
+- **First retention** requires the running image to match the old ID. Use the table below.
+- **Later replacements** require the original record, verified installation receipt `RollbackImage` and old tag ID to agree. Verify both ZIPs separately. Check the installed program against its receipt and the currently installed release ZIP. Its `engine-image.txt` gives the **current** official pin. Compare `docker image inspect --format '{{.Id}}' <current-pin>` with the running container's `.Image`. The target pin and old local ID cannot identify this container. Add `-CurrentPackage "<absolute extracted current ZIP directory>"` on Windows or `--current-package "<absolute extracted current ZIP directory>"` on Unix alongside the retention option in both target install commands.
+
+Omit both options when no conflicting local build exists. Never pass them to the uninstaller. Stop before uninstalling if any evidence is missing, settings or platform conflict, or the old templates differ from a complete stock LF or CRLF set. Keep the old image and tag intact. Follow `docs/INSTALL.md` inside the new ZIP and save the verified ZIP for the next replacement.
 
 | Original mode | Preview from new ZIP | Preview from old ZIP |
 |---|---|---|
