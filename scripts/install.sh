@@ -11,6 +11,7 @@ binary=
 url=
 digest=
 engine_image=
+retain_id=
 pinned=
 package=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
 dry=
@@ -19,6 +20,7 @@ while [ "$#" -gt 0 ]; do
         --binary-path) binary=$2; shift ;;
         --release-url) url=$2; shift ;;
         --sha256) digest=$2; shift ;;
+        --retain-local-id) retain_id=$2; shift ;;
         --engine-image) engine_image=$2; shift ;;
         --client) client=$2; shift ;;
         --scope) scope=$2; shift ;;
@@ -113,6 +115,10 @@ elif [ -f "$package/engine-debian-packages.tsv" ]; then
     fail "Missing engine pin. Restore the verified ZIP."
 fi
 export SEENZUS_GATEWAY_INSTALL_ENGINE="${pinned:-}"
+if [ -n "$retain_id" ]; then
+    [ -n "$pinned" ] && [ "$scope" = user ] || fail "Only a signed user package can retain a local rollback image."
+fi
+export SEENZUS_GATEWAY_RETAIN_LOCAL_ID="$retain_id"
 if [ -z "$dry" ] && [ -z "$pinned" ]; then
     "$binary" install --scope "$scope" --yes --dry-run >/dev/null
     docker info --format '{{.ServerVersion}}' >/dev/null || fail "Start Docker first."

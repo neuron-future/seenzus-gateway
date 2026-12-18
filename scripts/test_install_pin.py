@@ -20,13 +20,17 @@ function Assert-SeenzusGatewayPrivilegedFile($Path) {
 }
 $package = $PWD.Path
 $EngineImage = $env:SELECTED
-""" + ps + "\n[Console]::Write($env:SEENZUS_GATEWAY_INSTALL_ENGINE)"
+$RetainLocalId = $env:ROLLBACK
+$Mode = $env:MODE
+""" + ps + "\n[Console]::Write($env:SEENZUS_GATEWAY_INSTALL_ENGINE + $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID)"
         sh = """set -eu
 fail() { echo "$1" >&2; exit 1; }
 package=.
 pinned=
+retain_id=$ROLLBACK
+scope=$MODE
 engine_image=$SELECTED
-""" + sh + '\nprintf "%s" "$SEENZUS_GATEWAY_INSTALL_ENGINE"'
+""" + sh + '\nprintf "%s%s" "$SEENZUS_GATEWAY_INSTALL_ENGINE" "$SEENZUS_GATEWAY_RETAIN_LOCAL_ID"'
         pin = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a" * 64
         other = pin[:-1] + "b"
         bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
@@ -36,6 +40,9 @@ engine_image=$SELECTED
             for name, raw, override, want in (
                 ("normal", pin + "\n", "", pin),
                 ("same", pin + "\n", pin, pin),
+                ("retain", pin + "\n", "", pin),
+                ("machine", pin + "\n", "", None),
+                ("unsigned-retain", None, "", None),
                 ("conflict", pin + "\n", other, None),
                 ("origin", pin.replace("neuron-future", "other") + "\n", "", None),
                 ("extra", pin + "\n\n", "", None),
@@ -45,12 +52,16 @@ engine_image=$SELECTED
                 with self.subTest(shell=argv[0], case=name), tempfile.TemporaryDirectory() as work:
                     if raw is not None:
                         (Path(work) / "engine-image.txt").write_bytes(raw.encode())
-                    if name != "development":
+                    if name not in ("development", "unsigned-retain"):
                         (Path(work) / "engine-debian-packages.tsv").touch()
-                    env = dict(os.environ, SELECTED=override, SEENZUS_GATEWAY_INSTALL_ENGINE=other)
+                    rollback = "sha256:" + "b" * 64 if name in ("retain", "machine", "unsigned-retain") else ""
+                    mode = ("system" if argv[0] == bash else "service") if name == "machine" else (
+                        "user" if argv[0] == bash else "task")
+                    env = dict(os.environ, SELECTED=override, SEENZUS_GATEWAY_INSTALL_ENGINE=other,
+                               ROLLBACK=rollback, MODE=mode)
                     result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=30)
                     if want is None:
                         self.assertNotEqual(result.returncode, 0)
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(result.stdout, want.encode())
+                        self.assertEqual(result.stdout, (want + rollback).encode())

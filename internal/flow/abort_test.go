@@ -107,6 +107,52 @@ func TestLateCreateOwnership(t *testing.T) {
 	}
 }
 
+// A durable write may consume the entire shared budget on a slow disk.
+// Hold the same root lock until expiry to make this ordering deterministic.
+// No remote request is allowed after expiry. Restart must still retry.
+func TestAbortPendingRetryAfterRegistryDelay(t *testing.T) {
+	root := t.TempDir()
+	const key = "connect/demo/old"
+	if err := config.WritePrivate(root, "flows.json", sessions{key: {Domain: "demo", FlowID: "stale"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/stale" {
+			t.Error("unexpected request")
+		}
+		attempts.Add(1)
+		w.WriteHeader(404)
+	}))
+	defer api.Close()
+	port := api.Listener.Addr().(*net.TCPAddr).Port
+	unlock := config.LockFlowRegistry(root)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Abort(ctx, engine.New(root, "", port, 0), Target{Action: "connect", Domain: "demo", RequestID: "old", FlowID: "stale"})
+	}()
+	<-ctx.Done()
+	unlock()
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) || attempts.Load() != 0 {
+		t.Fatalf("late DELETE: %v", err)
+	}
+	var state sessions
+	if err := config.ReadPrivate(root, "flows.json", &state); err != nil || !state[key].Abandoned || !state[key].AbortPending || state[key].AbortAttempts != 0 {
+		t.Fatal("not safely pending", err)
+	}
+	if err := CleanupOrphans(t.Context(), engine.New(root, "", port, 0)); err != nil || attempts.Load() != 1 {
+		t.Fatal("restart did not retry", err)
+	}
+	if err := config.ReadPrivate(root, "flows.json", &state); err != nil || !state[key].Abandoned || state[key].AbortPending {
+		t.Fatal("retry not durably cleared", err)
+	}
+}
+
 func TestAbortPendingRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

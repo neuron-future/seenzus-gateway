@@ -107,7 +107,7 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		if loadErr != nil || settings.EngineImage != "" && settings.EngineImage != ReleaseEngine {
 			return "", errors.New("configured engine differs from signed build")
 		}
-		if err := deploy.CheckReleaseTemplates(c.Deploy); err != nil {
+		if err := deploy.CheckReleaseTemplates(c.Deploy, config.MachineGateway(c.Root)); err != nil {
 			return "", err
 		}
 		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))

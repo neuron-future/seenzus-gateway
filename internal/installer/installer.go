@@ -34,6 +34,7 @@ type plan struct {
 }
 
 type receipt struct {
+	RollbackImage                                                 string `json:",omitempty"`
 	Binary, Data, Mode, Scope, SHA256, UnitSHA256, LauncherSHA256 string
 	AddedPath                                                     bool
 	PathWasMissing                                                bool
@@ -150,7 +151,27 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		if ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE"); p.Mode == "service" && ref != "" && ref != engine.ReleaseEngine {
 			return nil, errors.New("service engine conflicts with release")
 		}
-		if err := engine.VerifyReleaseEngine(ctx, p.data, os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE"), p.Mode == "service" || p.Scope == "system"); err != nil {
+		verifyRunning := false
+		rollback := os.Getenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID")
+		if rollback != "" {
+			if !p.ownsData() {
+				return nil, bad("Rollback image requires the original managed data root.")
+			}
+			old, installed, err := p.load()
+			if err != nil {
+				return nil, err
+			}
+			if installed {
+				verifyRunning = old.RollbackImage == ""
+				if old.Deactivated || old.RollbackImage != "" && old.RollbackImage != rollback || p.verifyFiles(old) != nil {
+					return nil, bad("Original installation receipt or image identity differs.")
+				}
+				if b, err := config.ReadManagedFile(p.binary); err != nil || digest(b) != old.SHA256 {
+					return nil, bad("Original executable differs from its receipt.")
+				}
+			}
+		}
+		if err := engine.VerifyInstallEngine(ctx, p.data, os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE"), p.Mode == "service" || p.Scope == "system", rollback, verifyRunning); err != nil {
 			return nil, err
 		}
 		report["engine_image"] = engine.ReleaseEngine
@@ -304,6 +325,9 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		return err
 	}
 	r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest(binary), AddedPath: old.AddedPath, PathWasMissing: old.PathWasMissing, Hosts: old.Hosts}
+	if engine.ReleaseEngine != "" {
+		r.RollbackImage = os.Getenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID")
+	}
 	var undo changes
 	defer func() {
 		if err != nil {

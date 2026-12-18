@@ -40,8 +40,14 @@ jobs:
           echo "TMPDIR=$test_tmp" >> "$GITHUB_ENV"
           # The callback and engine tests bind the same port on two addresses.
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 netmask 255.255.255.255
+      # Windows flow tests persist every transition under real deadlines.
+      # Isolate package writers while retaining goroutine and race coverage.
       - run: go test -count=1 ./...
+        env:
+          GOFLAGS: ${{ runner.os == 'Windows' && '-p=1' || '' }}
       - run: go test -race -count=1 ./...
+        env:
+          GOFLAGS: ${{ runner.os == 'Windows' && '-p=1' || '' }}
       - if: runner.os == 'Linux'
         run: |
           docker compose -f deploy/compose.full.yml --profile '*' config -q

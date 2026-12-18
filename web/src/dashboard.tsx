@@ -77,7 +77,7 @@ export function Dashboard({
     hasUpdate =
       update?.latest_version &&
       ((update.mode === "native" && update.state === "ready") ||
-        (update.mode === "notify_only" && update.state === "available")),
+        ((update.mode === "notify_only" || update.manual_install_required) && update.state === "available")),
     services = status?.services || [],
     accounts = (status?.integrations || []).map((a) => {
       const owner = a.managed_by_service ||

@@ -95,3 +95,36 @@ legal, proof and installer bytes. No signing credentials are in the set.
 If a draft is incomplete, missing after publication, or inconsistent, stop.
 Recover the exact original from restricted backup under separate approval.
 Never rebuild to fill holes or delete an existing draft or tag.
+
+### Rotation and immutable image builds
+
+Before retiring a key, independently retain the verified SHA-256 of each
+original `recovery-v1.json` and its tag, private commit and approved public key.
+An authorized operator must confirm protected variable access, backup,
+restore tests, runner capacity, retention, support window and rerun eligibility.
+The proposed `SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS` is a JSON object keyed by
+`vX.Y.Z`. Each entry contains exactly `commit` (40 lowercase hex), `public_key`
+and `header_sha256` (64 lowercase hex each). Never derive approvals from
+the batch being recovered. Use only an approved workflow revision that
+supports this path. Missing original bytes, an absent public tag, an invalid
+current signature or a stable version no newer than the historical target
+blocks historical repair. This mode never requests the old seed or sets latest.
+
+Each engine build uses `<engine>-gateway-<gateway>`. Both destination tags
+must be absent or match the restored bytes before publishing sources.
+Require serialized exclusive registry writers and immutable tags. An
+ambiguous registry error or a digest change stops the run. A new build may
+change the engine digest and require a manual ZIP replacement even when
+the upstream engine version is unchanged.
+
+### Isolating flow deadline tests on Windows
+
+Run `go test -p=1 -count=1 ./...` and `go test -p=1 -race -count=1 ./...`
+separately on an idle local disk when comparing deadline behavior. Keep the
+original failing parallel run. The tests use real durable writes before
+issuing a DELETE and after each attempt. A delayed flush can exhaust the
+300 ms parent or the per-item share of the four-second batch. Run
+`go test -race -count=3 -run 'Test(AbortPendingRetry|LargeOrphanBatchPrioritizesUntriedAfterRestart)' ./internal/flow`
+to check the original scenarios and the delayed registry transition.
+Account for untried records on restart. Never raise the cleanup deadlines
+or discard pending entries to make a run pass.

@@ -139,7 +139,11 @@ Windows 计划任务（task）、Linux systemd 和 macOS launchd 支持一键原
 
 管理员须通过独立渠道核实签发公钥，将 64 位小写十六进制值存入仓库变量 `SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX`，与签名 Secret 分开管理。首次发布也必须核对。之后还要验证当前 stable 清单签名和公钥连续性。仅当有意轮换时，将 `SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO` 临时设置为已批准的新公钥，完成后立即清空。布尔值不能授权轮换。旧客户端需要从独立可信渠道重新安装带新公钥的程序。
 
-发布流程在 inspect 和 publish 阶段分别验证签名种子、独立批准公钥和公开仓 main 上的 stable 状态，在远端写入前再次核对。脚本 `ota_pages.py` 必须接收 `--expected-public-key`，轮换时另传 `--allow-key-rotation-to`。公开仓应预先存在 main 分支、开启 Issues 并允许匿名下载。为公开 Release 及源码标签单独配置 `SEENZUS_GATEWAY_OTA_RELEASE_TOKEN`，仅限公开发行仓的 Contents 读写。SSH 部署密钥负责 Pages 主分支与正式版标签的原子推送。
+新签发在 inspect 和 publish 阶段分别验证签名种子、独立批准公钥和公开仓 main 上的 stable 状态，在远端写入前再次核对。脚本 `ota_pages.py` 必须接收 `--expected-public-key`，轮换时另传 `--allow-key-rotation-to`。公开仓应预先存在 main 分支、开启 Issues 并允许匿名下载。为公开 Release 及源码标签单独配置 `SEENZUS_GATEWAY_OTA_RELEASE_TOKEN`，仅限公开发行仓的 Contents 读写。SSH 部署密钥负责 Pages 主分支与正式版标签的原子推送。
+
+历史标签只读核验和缺失发行的恢复须由受保护的 `SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS` 独立登记版本、原提交、公钥与原始签名批次目录摘要。只允许有原始标签、完整原批次及独立核验的更新 stable 的历史版本。不读取旧签名种子，不构建、不重签、不改 latest。新版本及当前通道仍使用当前批准公钥。恢复窗口、受限备份和额度需另行确认。
+
+引擎构建标签为 `<引擎版本>-gateway-<网关版本>`，例如 `2026.12.1-gateway-0.3.2`。安装始终使用签名固定的多架构摘要。公开源码前先核对引擎、控制面两个目标标签；上传前后再次核验。冲突或未知状态停止。同一版本重试只用原批次，新版本有独立标签和对应源码证明，即使底层引擎版本相同也可能需要手动换包。
 
 工作流把两架构引擎导出为本地 OCI，验证索引、各架构配置和层摘要。容器内按精确版本下载 Debian 源码，必要时查询 Snapshot。校验每个 .dsc 的完整 SHA-256 列表后，归档源码、补丁、构建文件、两架构元数据及镜像摘要清单，并读回校验。单文件大于 1900 MiB 时按 part-aa、part-ab 顺序分卷。任何缺包或摘要不符都会停止发布。首次公开写入前核对 stable 严格递增和批准公钥。先在已核对的公开仓 main 提交上发布独立源码标签，显式关闭 latest，逐个匿名下载并核验全部附件，再用 skopeo 保留已审计 OCI 摘要推送。版本目录保存两份校验清单和 `distribution-v1.sig`。签名覆盖版本、引擎引用和 OTA 清单、源码清单、安装包清单的摘要。原子发布 Pages 和标签后，重新校验标签、签名、私有附件和公开源码，再发布安装包。安装包先设为非 latest，匿名核验全部五件后才允许提升并回读 latest。下一 stable 须先检查前版签名映射、五件和 latest。历史版本按原标签恢复，不能倒退 latest。中断后只续传匹配草稿缺少的文件。公开版本只核验，同名异哈希、损坏或已公开但缺件时停止。若重建的 OCI 摘要变化，须恢复原始受信制品或换新版本。
 

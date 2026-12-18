@@ -341,6 +341,8 @@ class DistributionChecks(unittest.TestCase):
         policy.check_release_order(workflow)
         for marker in ["--check-channel", "scripts/engine_sources.py verify", "scripts/engine_sources.py build",
                        "scripts/ota_release.py", "--expected-public-key", "--stage", "--proof-dir", "--public-commit", "--source-sums",
+                       "scripts/release_batch.py trust", "vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS",
+                       'preflight_index "$engine_target"', "$engine-gateway-${GITHUB_REF_NAME#v}",
                        "scripts/release_batch.py restore", "--fresh", "--previous", "--source-base",
                        "scripts/release_batch.py seal", "scripts/release_batch.py store", "scripts/release_batch.py compare"]:
             with self.assertRaises(ValueError):

@@ -38,6 +38,44 @@ class MemoryStore:
 
 
 class Batch(PublicFixture, unittest.TestCase):
+    def test_protected_history_is_restore_only(self):
+        tag, commit = "v" + policy.version(), "a" * 40
+        current, old, header = "b" * 64, "d" * 64, "e" * 64
+        approvals = {tag: dict(commit=commit, public_key=old, header_sha256=header)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True), \
+                patch.object(batch.subprocess, "check_output", return_value=commit.encode()), \
+                patch.object(ota, "signer", side_effect=AssertionError("seed requested")), \
+                patch.object(batch, "Draft") as draft:
+            env, output = Path(tmp) / "approval", Path(tmp) / "output"
+            os.environ.update(GITHUB_REF_NAME=tag, GITHUB_SHA=commit, RUNNER_TEMP=tmp,
+                              SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX=current,
+                              HISTORICAL_KEYS=json.dumps(approvals), GITHUB_ENV=str(env),
+                              GITHUB_OUTPUT=str(output), GH_TOKEN="fixture")
+            with patch.object(sys, "argv", ["release_batch.py", "trust"]):
+                batch.main()
+            self.assertEqual(output.read_text().strip(), "historical=true")
+            values = dict(line.split("=", 1) for line in env.read_text().splitlines())
+            self.assertEqual(values, dict(HISTORICAL="true", ORIGINAL_HEADER_SHA=header,
+                                          CHANNEL_PIN=current, OTA_PUBLIC_KEY_HEX=old))
+            os.environ.update(values)
+            for operation in ("seal", "store"):
+                with patch.object(sys, "argv", ["release_batch.py", operation]), \
+                        self.assertRaisesRegex(ValueError, "restore-only"):
+                    batch.main()
+            draft.assert_not_called()
+            draft.return_value.record = None
+            with patch.object(sys, "argv", ["release_batch.py", "restore"]), \
+                    self.assertRaisesRegex(ValueError, "Missing approved historical batch"):
+                batch.main()
+            os.environ["GH_TOKEN"] = "fixture"
+            draft.return_value.record = (123, True)
+            with patch.object(sys, "argv", ["release_batch.py", "restore"]), \
+                    patch.object(batch, "restore", return_value=("image", "base")) as restore:
+                batch.main()
+            self.assertEqual(restore.call_args.args[2:], (tag, commit, old.encode()))
+            self.assertEqual(restore.call_args.kwargs, {"approved_header": header})
+            self.assertIn("restored=true", output.read_text())
+
     def test_private_draft_identity(self):
         api = Mock()
         tag, commit = "v" + policy.version(), "c" * 40
@@ -158,6 +196,10 @@ class Batch(PublicFixture, unittest.TestCase):
                     self.assertEqual(self.latest, tag)
                     public.check_previous(previous)
                 else:
+                    with patch.dict(os.environ, HISTORICAL="true"):
+                        self.latest = None
+                        self.promote()
+                        self.assertIsNone(self.latest)
                     self.latest = self.stable = "v0.3.3"
                     writes = list(self.writes)
                     self.promote()
@@ -173,6 +215,30 @@ class Batch(PublicFixture, unittest.TestCase):
             batch.parse(header, tag, commit, ota.public_hex(ota.signer(io.BytesIO(os.urandom(32)))).encode())
         with patch.object(batch, "CAPACITY", 1024), self.assertRaisesRegex(ValueError, "storage budget"):
             batch.parse(header, tag, commit, pin)
+        # A later runner has the new approval, not the old seed or checkout.
+        del key
+        current = ota.public_hex(ota.signer(io.BytesIO(os.urandom(32))))
+        row = dict(commit=commit, public_key=pin.decode(), header_sha256=policy.sha(header))
+        approval = json.dumps({tag: row})
+        self.assertEqual(batch.trust(tag, commit, current, ""), (current.encode(), None))
+        with self.assertRaises(ValueError):
+            batch.trust(tag, "e" * 40, current, approval)
+        with self.assertRaises(ValueError):
+            batch.trust(tag, commit, current, approval[:-1] + "," + approval[1:])
+        old, expected = batch.trust(tag, commit, current, approval)
+        self.assertEqual(old, pin)
+        from cryptography.exceptions import InvalidSignature
+        for chosen, digest_pin, error in ((current.encode(), expected, InvalidSignature),
+                                           (old, "0" * 64, ValueError), (old, expected, None)):
+            with tempfile.TemporaryDirectory() as workspace, patch.object(batch, "LIMIT", 128 << 10), \
+                    patch.object(ota, "signer", side_effect=AssertionError("seed requested")):
+                root = Path(workspace)
+                fresh = batch.layout(root, root / "out")
+                if error:
+                    with self.assertRaises(error):
+                        batch.restore(store, fresh, tag, commit, chosen, approved_header=digest_pin)
+                else:
+                    self.assertEqual(batch.restore(store, fresh, tag, commit, chosen, approved_header=digest_pin)[1], base)
         for fault in ("missing", "tampered", "incomplete", "extra"):
             with tempfile.TemporaryDirectory() as workspace, patch.object(batch, "LIMIT", 128 << 10):
                 root = Path(workspace)
@@ -187,4 +253,4 @@ class Batch(PublicFixture, unittest.TestCase):
                 else:
                     store.files["payload-0001"] = b"x" * len(store.files["payload-0001"])
                 with self.assertRaises(ValueError):
-                    batch.restore(store, fresh, tag, commit, pin)
+                    batch.restore(store, fresh, tag, commit, old, approved_header=expected)

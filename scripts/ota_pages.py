@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,7 @@ def check_channel(repo, expected, rotation=None):
     except InvalidSignature:
         raise ValueError("Invalid existing channel signature") from None
     policy.require(json.loads(raw)["channel"] == CHANNEL, "Unexpected existing channel")
+    return json.loads(raw).get("version")
 
 
 def stage(repo, files, expected, rotation=None, *, new_release=False):
@@ -383,7 +385,12 @@ def main():
     if rotation:
         policy.require(rotation == pin, "Wrong key rotation target")
     if args.check_channel:
-        check_channel(args.check_channel, pin, rotation)
+        current = check_channel(args.check_channel, pin, rotation)
+        if os.environ.get("HISTORICAL") == "true":
+            policy.require(not rotation and pin == ota.parse_pin(os.environ["CHANNEL_PIN"]) and
+                           isinstance(current, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", current) and
+                           tuple(map(int, current.split("."))) > tuple(map(int, args.tag[1:].split("."))),
+                           "Historical recovery requires a newer independently verified stable channel")
         return
     folder = policy.OUTPUT / "release"
     if args.prepare or args.recover:

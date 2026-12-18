@@ -1495,6 +1495,13 @@ try {
       }
       checks.push("update toast light / dark, mobile layout, version-specific dismissal, safe release URL and inert summary");
 
+      update = { ...prepared, mode: "native", state: "available", manual_install_required: true };
+      await click("刷新数据");
+      await toast.getByText(/引擎摘要已变化/).waitFor();
+      assert.equal(await toast.getByRole("button", {name: /^(更新|下载更新)$/}).count(), 0);
+      assert.equal(await toast.getByRole("link", {name: "发行说明"}).getAttribute("href"), releaseNotes);
+      await checkEntry("v0.3.0", "good");
+      checks.push("changed engine offers only the verified release and manual ZIP replacement");
       const upgradeCommand = "export SEENZUS_GATEWAY_IMAGE=ghcr.io/neuron-future/seenzus-gateway:0.4.0 && docker compose -f deploy/compose.full.yml pull && docker compose -f deploy/compose.full.yml up -d";
       update = { ...prepared, mode: "notify_only", state: "available", upgrade_hint: upgradeCommand };
       await click("刷新数据");

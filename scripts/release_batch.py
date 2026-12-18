@@ -166,7 +166,30 @@ def copy_n(src, out, left):
         left -= len(chunk)
 
 
-def restore(store, roots, tag, commit, pin, compare=None):
+def trust(tag, commit, current, history):
+    """Only protected approvals can select an old key. Never read it from a draft."""
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "Ambiguous historical approval")
+        return result
+
+    pin = ota.parse_pin(current)
+    approvals = json.loads(history or "{}", object_pairs_hook=unique)
+    require(isinstance(approvals, dict), "Invalid approval map")
+    for version, row in approvals.items():
+        require(re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) and
+                isinstance(row, dict) and set(row) == {"commit", "public_key", "header_sha256"} and
+                re.fullmatch("[0-9a-f]{40}", row["commit"]) and
+                re.fullmatch("[0-9a-f]{64}", row["header_sha256"]), "Invalid historical approval")
+        ota.parse_pin(row["public_key"])
+    if tag not in approvals:
+        return pin, None
+    approval = approvals[tag]
+    require(approval["commit"] == commit, "Wrong historical revision")
+    return ota.parse_pin(approval["public_key"]), approval["header_sha256"]
+
+
+def restore(store, roots, tag, commit, pin, compare=None, *, approved_header=None):
     assets = store.inventory()
     require(HEADER in assets and assets[HEADER][1] <= 2 << 20, "Missing sealed original batch")
     with tempfile.TemporaryFile() as stream:
@@ -174,6 +197,8 @@ def restore(store, roots, tag, commit, pin, compare=None):
         stream.seek(0)
         header = stream.read()
     require(compare is None or header == compare, "Different batch header")
+    require(not approved_header or hashlib.sha256(header).hexdigest() == approved_header,
+            "Different historical header")
     doc = parse(header, tag, commit, pin)
     payload = parts(doc)
     require(set(assets) == {HEADER, *(part[0] for part in payload)}, "Incomplete private recovery set")
@@ -208,12 +233,28 @@ def restore(store, roots, tag, commit, pin, compare=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("seal", "store", "restore", "compare"))
+    parser.add_argument("mode", choices=("trust", "seal", "store", "restore", "compare"))
     args = parser.parse_args()
     tag, tmp = os.environ["GITHUB_REF_NAME"], Path(os.environ["RUNNER_TEMP"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
     require(commit == os.environ["GITHUB_SHA"] and tag == "v" + policy.version(), "Wrong source revision")
+    if args.mode == "trust":
+        current = os.environ["SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX"]
+        pin, digest = trust(tag, commit, current, os.environ.get("HISTORICAL_KEYS"))
+        historical = "true" if digest else "false"
+        with open(os.environ["GITHUB_ENV"], "a") as env:
+            print("CHANNEL_PIN=" + current, file=env)
+            print("OTA_PUBLIC_KEY_HEX=" + pin.decode(), file=env)
+            print("ORIGINAL_HEADER_SHA=" + (digest or ""), file=env)
+            print("HISTORICAL=" + historical, file=env)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("historical=" + historical, file=output)
+        return
     pin = ota.expected_pin()
+    historical = os.environ["HISTORICAL"] == "true"
+    approved_header = os.environ["ORIGINAL_HEADER_SHA"]
+    require(os.environ["HISTORICAL"] in ("true", "false") and historical == bool(approved_header) and
+            (not historical or args.mode in ("restore", "compare")), "Historical batches are restore-only")
     roots = layout(tmp, policy.OUTPUT)
     marker = tmp / HEADER
     if args.mode == "seal":
@@ -229,9 +270,10 @@ def main():
         save(store, marker.read_bytes(), roots, tag, commit, pin)
     elif args.mode == "restore":
         if not store.record:
+            require(not historical, "Missing approved historical batch")
             require(not store.api.find(tag, optional=True), "Private release exists without sealed batch")
         else:
-            image, base = restore(store, roots, tag, commit, pin)
+            image, base = restore(store, roots, tag, commit, pin, approved_header=approved_header)
             with open(os.environ["GITHUB_ENV"], "a") as env:
                 print("ENGINE_REF=" + image, file=env)
                 print("SOURCE_BASE=" + base, file=env)

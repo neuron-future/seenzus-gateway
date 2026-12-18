@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -136,7 +137,7 @@ def publish(tag, folder, expected, oid, notes, *, source):
         check(result["id"] == rid and result["tag_name"] == tag and result["draft"] is False,
               "Public promotion failed")
     validate_release(tag, oid, expected)
-    if not source:
+    if not source and os.environ.get("HISTORICAL") != "true":
         current = latest()
         if current is not None and version(current) >= version(tag):
             check(current != tag or ref(tag) == oid, "Latest tag changed")

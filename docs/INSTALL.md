@@ -42,7 +42,7 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 ## 从发布包安装
 
-先核验同版 ZIP 和清单并完整解压。正式包的 `engine-image.txt` 必须是 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写摘要。Windows x64、Linux x64 选择 `linux/amd64`，Apple 芯片、Linux ARM64 选择 `linux/arm64`。使用安装账户和目标 Docker，预览发现缺镜像时，经确认后执行 `docker pull --platform linux/amd64 <完整引用>`（ARM64 改用 `linux/arm64`），再重新预览。不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.1` 指向不同内容或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
+先核验同版 ZIP 和清单并完整解压。正式包的 `engine-image.txt` 必须是 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写摘要。Windows x64、Linux x64 选择 `linux/amd64`，Apple 芯片、Linux ARM64 选择 `linux/arm64`。使用安装账户和目标 Docker，预览发现缺镜像时，经确认后执行 `docker pull --platform linux/amd64 <完整引用>`（ARM64 改用 `linux/arm64`），再重新预览。不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.1` 指向不同内容且不符合下节保留条件，或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
 
 ```powershell
 .\scripts\install.ps1 -DryRun -Client codex
@@ -77,6 +77,17 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 两种系统服务都先在无网络容器内创建引擎管理员，核验落盘后才启动常驻引擎。系统服务关闭回环免登录。在管理员终端将 `SEENZUS_GATEWAY_HOME` 指向 `%ProgramFiles%\seenzus-gateway\data` 或 `/var/lib/seenzus-gateway`，用对应安装目录的 `seenzus-gateway ui` 生成短时链接，仅在本人浏览器中打开。
 
+### 原个人安装留存本地构建镜像
+
+仅适用于已核实的旧原装个人安装。旧引擎运行期间，在同一账户及 Docker 环境执行 `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1`。与可信原构建记录或原镜像归档的配置摘要核对完整的 `sha256:` 加 64 位小写十六进制 ID。再用 `docker container inspect --format '{{.Image}}' <原受管容器ID>` 确认一致。不要单凭现有标签、容器或镜像标签说明认定来源。无独立记录、旧配置指定了其他镜像、模板被修改、平台不符、来源不明或旧容器无法唯一确认时，保留运行中的安装并停止。
+
+按上文预取正式镜像。把下方 `<旧ID>` 替换为刚核准的完整旧 ID。预检追加的参数在新包正式安装时也必须保留。不要传给旧包或卸载命令。
+
+- Windows 计划任务运行 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -DryRun`。
+- macOS launchd、Linux systemd 用户服务运行 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --dry-run`。
+
+新包预检核对原收据、程序、数据目录、旧镜像和当前项目唯一在用引擎。仅允许保留未参与个人启动的旧原装 `compose.full.yml`。同名本地镜像留作回退，不会改标签或供新版启动。正式镜像必须另按 `engine-image.txt` 的摘要和本机平台核验。完成预检后按下节保留数据换装。重启后核对新容器的 `.Image` 等于 `docker image inspect --format '{{.Id}}' <正式完整引用>` 的结果，旧标签 ID 未变。Windows 服务和系统级安装不支持此选项。
+
 ## 同版本保留数据换包
 
 即使都显示 0.3.2，未内置批准公钥的测试程序也要手动换正式包。旧程序仍在登记时，新程序不能覆盖旧收据。整个过程使用原系统账户和安装模式。
@@ -107,6 +118,8 @@ seenzus-gateway update status --json
 seenzus-gateway update check --download
 seenzus-gateway update apply --dry-run
 ```
+
+若更新状态显示 `manual_install_required=true`，签名清单的引擎摘要与本机内置摘要不一致。查看该版本的发行说明，按上文手动验证 ZIP、预取镜像并保数据换装。不会预下载或自动应用该版本。
 
 原生托管安装显示 `ready` 后，在适合短暂中断的时间运行 `seenzus-gateway update apply --version X.Y.Z --yes`，将 `X.Y.Z` 替换成已核对的版本。重启后再查一次状态。若新版本在健康确认前退出或超时，网关会自动恢复原程序和安装收据，显示 `rolled_back`。如需撤回最近一次已确认的更新，请先用 `seenzus-gateway update rollback --dry-run` 检查可用备份，再确认执行 `seenzus-gateway update rollback --yes`。回滚范围限于网关程序与收据。引擎镜像需另行确认，设备配置与集成数据保留。
 

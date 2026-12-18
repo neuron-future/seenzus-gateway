@@ -150,7 +150,9 @@ def check_release_order(workflow):
     active = "\n".join(l for l in workflow.splitlines() if not l.lstrip().startswith("#"))
     inspect, publish = active.split("\n  publish:\n")
     for job in (inspect, publish):
-        for marker in ("vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX", "scripts/ota_release.py",
+        for marker in ("vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS", "scripts/release_batch.py trust",
+                       "steps.trust.outputs.historical != 'true'", 'OTA_PUBLIC_KEY_HEX="$CHANNEL_PIN"',
+                       "vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX", "scripts/ota_release.py",
                        "--expected-public-key", "--allow-key-rotation-to", "--check-channel"):
             require(marker in job, "Missing OTA approval step: " + marker)
     require("vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO" in active, "Missing rotation control")
@@ -167,7 +169,8 @@ def check_release_order(workflow):
                  "scripts/engine_sources.py download", "scripts/engine_sources.py build",
                  "scripts/engine_sources.py verify", "--ota-sign-stdin", "--build-arg OTA_PUBLIC_KEY_HEX=",
                  "--check-channel", "--source-sums", "--proof-dir", "--previous", "PUBLIC_COMMIT=", "scripts/release_batch.py seal",
-                 "scripts/release_batch.py store", "scripts/engine_source_release.py", "--stage", "--public-commit",
+                 "scripts/release_batch.py store", "preflight_index()", "$engine-gateway-${GITHUB_REF_NAME#v}",
+                 'preflight_index "$engine_target"', 'preflight_index "ghcr.io/', "scripts/engine_source_release.py", "--stage", "--public-commit",
                  "--source-base", "--previous"):
         pos = before.find(step, pos + 1)
         require(pos >= 0, "Missing or misordered pre-publication check: " + step)

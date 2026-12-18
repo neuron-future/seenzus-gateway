@@ -349,6 +349,9 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 		// Never swap the signed program or alter settings unless its pinned
 		// engine can be verified before the transaction. A different pin
 		// requires the matching ZIP's independent preflight.
+		if manualInstall(doc) {
+			return nil, config.NewError(4, "update_manual_install", manualInstallHint)
+		}
 		if engine.ReleaseEngine != "" {
 			if err := engine.VerifyReleaseEngine(ctx, m.root, doc.EngineImage, config.MachineGateway(m.root)); err != nil {
 				return nil, failure("engine")

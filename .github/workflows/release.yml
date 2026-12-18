@@ -21,13 +21,12 @@ jobs:
         shell: bash
         env:
           HAS_RELEASE_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN != '' }}
-          HAS_SIGNER: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 != '' }}
           HAS_DEPLOY_KEY: ${{ secrets.SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY != '' }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == neuron-future/seenzus-gateway && "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]
-          if [[ "$HAS_RELEASE_TOKEN" != true || "$HAS_SIGNER" != true || "$HAS_DEPLOY_KEY" != true ]]; then
-            echo "::error::Signing, Pages deployment and public Release credentials are required"
+          if [[ "$HAS_RELEASE_TOKEN" != true || "$HAS_DEPLOY_KEY" != true ]]; then
+            echo "::error::Pages deployment and public Release credentials are required"
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -37,7 +36,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Resolve independently approved revision and trust root
+        id: trust
+        env:
+          SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
+          HISTORICAL_KEYS: ${{ vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS }}
+        run: /usr/bin/python3 -B scripts/release_batch.py trust
       - name: Validate the signing seed and derive the release public key
+        if: steps.trust.outputs.historical != 'true'
         shell: bash
         env:
           SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
@@ -73,11 +79,16 @@ jobs:
           remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
-          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          if [[ "$HISTORICAL" != true && -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
           git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
-          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          if [[ "$HISTORICAL" == true ]]; then
+            OTA_PUBLIC_KEY_HEX="$CHANNEL_PIN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" --expected-public-key "$CHANNEL_PIN"
+          else
+            /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          fi
           current=$(git ls-remote --refs "$remote" "$tag")
           if [[ -z "$current" ]]; then
+            [[ "$HISTORICAL" == false ]]
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -106,7 +117,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Resolve independently approved revision and trust root
+        id: trust
+        env:
+          SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
+          HISTORICAL_KEYS: ${{ vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS }}
+        run: /usr/bin/python3 -B scripts/release_batch.py trust
       - name: Validate the signing seed and derive the release public key
+        if: steps.trust.outputs.historical != 'true'
         shell: bash
         env:
           SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX: ${{ vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX }}
@@ -157,12 +175,16 @@ jobs:
           remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
-          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          if [[ "$HISTORICAL" != true && -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
           private() {
             TMPDIR="$tmp" GH_TOKEN="$GH_TOKEN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "${pins[@]}" "$@"
           }
           git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
-          /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          if [[ "$HISTORICAL" == true ]]; then
+            OTA_PUBLIC_KEY_HEX="$CHANNEL_PIN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" --expected-public-key "$CHANNEL_PIN"
+          else
+            /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
+          fi
           current=$(git ls-remote --refs "$remote" "$tag")
           if [[ -n "$current" ]]; then
             [[ "$RESTORED" == true ]]
@@ -172,7 +194,7 @@ jobs:
             [[ "$(git -C "$repo" rev-parse "$tag")" == "${current%%$'\t'*}" ]]
             private --recover "$repo" --proof-dir "$RUNNER_TEMP/proofs" --export "$RUNNER_TEMP/verified/installers"
           else
-            [[ "$BUILD_ALLOWED" == true ]]
+            [[ "$BUILD_ALLOWED" == true && "$HISTORICAL" == false ]]
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
@@ -261,7 +283,7 @@ jobs:
           remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
-          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          if [[ "$HISTORICAL" != true && -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
           git clone --depth=1 --branch main --single-branch --no-tags --no-checkout "$remote" "$tmp/channel"
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --check-channel "$tmp/channel" "${pins[@]}"
           [[ -z "$(git ls-remote --refs "$remote" "$tag")" ]]
@@ -287,6 +309,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -B scripts/release_batch.py store
       - if: steps.pages.outputs.build == 'true'
+        name: Preflight both immutable registry destinations before source publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          engine=$(jq -er .engine output/m3/release/manifest.json)
+          preflight_index() {
+            local target="$1" digest="$2" raw="$RUNNER_TEMP/preflight.json"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+            if skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$target" > "$raw" 2> "$raw.err"; then
+              [[ "sha256:$(sha256sum "$raw" | cut -d' ' -f1)" == "$digest" ]] || return 1
+            else
+              [[ "$(wc -l < "$raw.err")" == 1 ]] || return 1
+              if grep -Eiq 'unauthorized|access denied|forbidden|timeout|transport error' "$raw.err"; then return 1; fi
+              grep -Eq '(^|: )(manifest unknown|MANIFEST_UNKNOWN)"?$' "$raw.err" || return 1
+            fi
+          }
+          engine_target="${ENGINE_REF%@*}:$engine-gateway-${GITHUB_REF_NAME#v}"
+          preflight_index "$engine_target" "${ENGINE_REF#*@}"
+          skopeo inspect --raw "oci-archive:$RUNNER_TEMP/control.tar" > "$RUNNER_TEMP/control.json"
+          preflight_index "ghcr.io/neuron-future/seenzus-gateway:${GITHUB_REF_NAME#v}" \
+            "sha256:$(sha256sum "$RUNNER_TEMP/control.json" | cut -d' ' -f1)"
+          echo "ENGINE_TARGET=$engine_target" >> "$GITHUB_ENV"
+      - if: steps.pages.outputs.build == 'true'
         name: Publish non-latest sources and verify all anonymous downloads
         env:
           GH_TOKEN: ${{ secrets.SEENZUS_GATEWAY_OTA_RELEASE_TOKEN }}
@@ -302,7 +351,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends skopeo
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          engine=$(jq -er .engine output/m3/release/manifest.json)
           # The stable job is serialized. Never repoint an existing registry tag on a retry.
           publish_index() {
             local src="$1" target="$2" digest="$3" raw="$RUNNER_TEMP/registry.json"
@@ -312,7 +360,9 @@ jobs:
               [[ "sha256:$(sha256sum "$raw" | cut -d' ' -f1)" == "$digest" ]] || return 1
             else
               # Auth, transport and ambiguous errors must never be treated as missing.
-              grep -Eq 'manifest unknown|MANIFEST_UNKNOWN' "$raw.err" || return 1
+              [[ "$(wc -l < "$raw.err")" == 1 ]] || return 1
+              if grep -Eiq 'unauthorized|access denied|forbidden|timeout|transport error' "$raw.err"; then return 1; fi
+              grep -Eq '(^|: )(manifest unknown|MANIFEST_UNKNOWN)"?$' "$raw.err" || return 1
               skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/registry.digest" \
                 --authfile "$auth" "$src" "docker://$target"
               [[ "$(cat "$RUNNER_TEMP/registry.digest")" == "$digest" ]] || return 1
@@ -322,7 +372,7 @@ jobs:
               [[ "sha256:$(sha256sum "$raw" | cut -d' ' -f1)" == "$digest" ]] || return 1
             done
           }
-          publish_index "oci:$RUNNER_TEMP/oci" "${ENGINE_REF%@*}:$engine" "${ENGINE_REF#*@}"
+          publish_index "oci:$RUNNER_TEMP/oci" "$ENGINE_TARGET" "${ENGINE_REF#*@}"
           control="oci-archive:$RUNNER_TEMP/control.tar"
           skopeo inspect --raw "$control" > "$RUNNER_TEMP/control.json"
           publish_index "$control" "ghcr.io/neuron-future/seenzus-gateway:${GITHUB_REF_NAME#v}" \
@@ -351,7 +401,7 @@ jobs:
           remote=git@github.com:neuron-future/seenzus-gateway-releases.git
           tag="refs/tags/$GITHUB_REF_NAME"
           pins=(--expected-public-key "$OTA_PUBLIC_KEY_HEX")
-          if [[ -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
+          if [[ "$HISTORICAL" != true && -n "$ROTATION_TO" ]]; then pins+=(--allow-key-rotation-to "$ROTATION_TO"); fi
           private() {
             TMPDIR="$tmp" GH_TOKEN="$GH_TOKEN" /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" "${pins[@]}" "$@"
           }

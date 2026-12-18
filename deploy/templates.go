@@ -3,8 +3,10 @@ package deploy
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -19,13 +21,33 @@ func VerifyMachine(dir string) error {
 	return verifyFiles(dir, "compose.machine.yml", "engine_guard.py")
 }
 
-// Check existing managed templates before installation. Missing templates
-// are supplied by Materialize, never substituted for an edited file.
-func CheckReleaseTemplates(dir string) error {
+// LegacyFull identifies only the unused, stock personal-install template
+// shipped by 02e3b168 and 17a1bf03. It is never passed to Compose.
+func LegacyFull(dir string) bool {
+	path := filepath.Join(dir, "compose.full.yml")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256(b))
+	return sum == "cb98d4841f9fe813aa49ed6289eac0085bc2e7f76e2d49e8a1c585124b6acc25" ||
+		sum == "1e276c0b440a805c42d1529f3027345e4b5a6c14cc6c3cd57b118ad349049080"
+}
+
+// CheckReleaseTemplates accepts missing files that Materialize supplies.
+func CheckReleaseTemplates(dir string, machine bool) error {
 	if info, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return errors.New("unsafe deployment directory")
+	}
+	// Compose implicitly reads this file even with explicit -f arguments.
+	if _, err := os.Lstat(filepath.Join(dir, ".env")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unexpected Compose environment file")
 	}
 	names, err := fs.Glob(templates, "*.yml")
 	if err != nil {
@@ -33,6 +55,9 @@ func CheckReleaseTemplates(dir string) error {
 	}
 	for _, name := range append(names, "engine_guard.py") {
 		if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if name == "compose.full.yml" && !machine && LegacyFull(dir) {
 			continue
 		}
 		if err := verifyFiles(dir, name); err != nil {

@@ -108,9 +108,15 @@ func TestMQTTServiceObservationOnWire(t *testing.T) {
 
 func TestMQTTStateWindowOnWire(t *testing.T) {
 	for _, tc := range []struct {
-		name, op string
-		size     int
-	}{{"under", "readback", 65527}, {"at", "diff", 65536}, {"over", "diff", 65537}} {
+		name, op       string
+		size, reserved int
+	}{
+		// Exercise the original three on-wire lengths at full precision.
+		{"under", "readback", 65527, 65527}, {"at", "diff", 65536, 65536}, {"over", "diff", 65537, 65537},
+		// At whole seconds these exact original reservations now stay
+		// large across the boundary, or shrink without changing class.
+		{"padded-first", "readback", 65537, 65537}, {"padded-last", "diff", 65546, 65546}, {"always-large", "diff", 65537, 65547},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, fence, broker, b := fencedPipe(t, nil)
@@ -123,7 +129,10 @@ func TestMQTTStateWindowOnWire(t *testing.T) {
 					t.Fatal("catalog rejected")
 				}
 				first := readPipePublish(t, broker)
-				j := boundaryStateJob(t, ctx, pub, tc.op, tc.size+10)
+				if tc.name == "under" || tc.name == "at" || tc.name == "over" {
+					time.Sleep(time.Nanosecond)
+				}
+				j := boundaryStateJob(t, ctx, pub, tc.op, tc.reserved)
 				sent := make(chan sendDecision, 1)
 				go func() { sent <- pub.send(ctx, j) }()
 				synctest.Wait()
@@ -144,6 +153,10 @@ func TestMQTTStateWindowOnWire(t *testing.T) {
 				ackPipe(t, broker, msg)
 				if <-sent != admitted || !j.wait(ctx) {
 					t.Fatal("state unconfirmed")
+				}
+				var body object
+				if json.Unmarshal(msg.Payload, &body) != nil || body["ts"] != j.stamp.Format(time.RFC3339Nano) {
+					t.Fatal("wrong on-wire timestamp")
 				}
 				if raw.Len() != tc.size || msg.TopicName != j.topic || j.size != raw.Len() || j.queueDeadline.Sub(j.queued) != queue || j.wireDeadline.Sub(j.handoff) != wire {
 					t.Fatalf("wire=%d job=%d queue=%s wire budget=%s", raw.Len(), j.size, j.queueDeadline.Sub(j.queued), j.wireDeadline.Sub(j.handoff))

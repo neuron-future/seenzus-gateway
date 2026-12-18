@@ -3,6 +3,7 @@ package seenzus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"sync"
@@ -322,20 +323,11 @@ func (p *sessionPublisher) stateJob(ctx context.Context, op string, s stateSnaps
 	}
 	j := p.job(ctx, op, p.topics.path("state/"+d.entity.ID), false, raw)
 	j.watch = &stateWatch{view: s, entity: d.entity, source: source, id: id, stateChanged: d.stateChanged}
-	if j.qos == 1 {
-		j.unstampedBytes = len(raw) - len(ts)
-		// Only frames straddling the window threshold need a clock wakeup.
-		// At whole seconds UTC has no fraction. A tenth adds ".1" or
-		// similar. Bound the cadence even if shorter fractions also fit.
-		if j.large() {
-			short := j.unstampedBytes + len("2006-01-02T15:04:05Z")
-			switch {
-			case mqttFrameBytes(j.topic, short+2, j.qos) <= 64<<10:
-				j.widthStep = 100 * time.Millisecond
-			case mqttFrameBytes(j.topic, short, j.qos) <= 64<<10:
-				j.widthStep = time.Second
-			}
-		}
+	// A live UTC timestamp can lose up to ten bytes (dot plus nine
+	// digits). Stabilize only frames that would cross the large-slot
+	// boundary. This does not change the encoded timestamp or its precision.
+	if j.large() && mqttFrameBytes(j.topic, len(raw)-10, j.qos) <= 64<<10 {
+		j.fixedPayload = len(raw)
 	}
 	if op == "full" {
 		j.fullSeq = s.sequence
@@ -594,8 +586,7 @@ type mqttJob struct {
 	queueDeadline, wireDeadline time.Time
 	wireTimeout                 time.Duration
 	size                        int
-	unstampedBytes              int
-	widthStep                   time.Duration
+	fixedPayload                int
 	watch                       *stateWatch
 	done                        chan bool
 	ack                         func()
@@ -610,35 +601,17 @@ func (j *mqttJob) wait(_ context.Context) bool {
 
 func (j *mqttJob) large() bool { return j.qos == 1 && j.size > 64<<10 }
 
-func (j *mqttJob) stateSizeAt(now time.Time) int {
-	n := j.unstampedBytes + len(now.UTC().Format(time.RFC3339Nano))
-	return mqttFrameBytes(j.topic, n, j.qos)
-}
-
-// Admission for a frame that can fit the small window is bounded by
-// the small queue budget even if every timer wakes just after a short
-// RFC3339Nano boundary. Never extend this bound on recheck. Actual wire
-// size still controls the large slot and the ACK budget.
-func (j *mqttJob) admitBy() time.Time {
-	if j.widthStep != 0 {
-		if limit := j.queued.Add(20 * time.Second); limit.Before(j.queueDeadline) {
-			return limit
-		}
+// JSON permits insignificant whitespace before the closing object brace.
+// The published bytes, not a hypothetical clock edge, determine both budgets.
+func (j *mqttJob) encodeLive(raw []byte) []byte {
+	if j.fixedPayload <= len(raw) {
+		return raw
 	}
-	return j.queueDeadline
-}
-
-// Use the existing wait timer. A wake only prompts a fresh measurement:
-// an OS timer may fire late, so never use its target as the send timestamp.
-func (j *mqttJob) queueDelay(now time.Time) time.Duration {
-	deadline := j.admitBy()
-	if j.widthStep != 0 && j.large() {
-		next := now.Add(j.widthStep - time.Duration(now.Nanosecond())%j.widthStep)
-		if next.Before(deadline) {
-			deadline = next
-		}
+	raw[len(raw)-1] = ' '
+	for len(raw)+1 < j.fixedPayload {
+		raw = append(raw, ' ')
 	}
-	return time.Until(deadline)
+	return append(raw, '}')
 }
 
 func (j *mqttJob) urgent() bool {
@@ -702,16 +675,8 @@ func (q *sendQueue) next(now time.Time) (*mqttJob, time.Duration) {
 		if j.urgent() {
 			urgentWaiting = true
 		}
-		if q.large {
-			// Compare all candidates at the same instant. Timer wake order
-			// must not reorder two frames that just became eligible together.
-			large := j.large()
-			if j.widthStep != 0 {
-				large = j.stateSizeAt(now) > 64<<10
-			}
-			if large {
-				continue
-			}
+		if q.large && j.large() {
+			continue
 		}
 		if j.op == "refusal" && q.refusals >= 8 || j.op == "diff" && q.diffs >= statePublishWindow {
 			continue
@@ -832,7 +797,7 @@ func (p *sessionPublisher) setBudget(ctx context.Context, j *mqttJob) {
 		queueTimeout, j.wireTimeout = 20*time.Second, 12*time.Second
 	}
 	j.queueDeadline = j.queued.Add(queueTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(j.admitBy()) {
+	if d, ok := ctx.Deadline(); ok && d.Before(j.queueDeadline) {
 		j.queueDeadline = d
 	}
 }
@@ -900,15 +865,6 @@ func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, 
 	}
 }
 
-// Only the owner updates the job, under the queue lock or during its turn.
-func (p *sessionPublisher) sizeQueuedState(ctx context.Context, j *mqttJob, now time.Time) {
-	if j.unstampedBytes == 0 {
-		return
-	}
-	j.size = j.stateSizeAt(now)
-	p.setBudget(ctx, j)
-}
-
 func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 	q := &p.queue
 	q.mu.Lock()
@@ -920,40 +876,27 @@ func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 	if j.resultSeq > q.barrier {
 		q.barrier = j.resultSeq
 	}
-	p.sizeQueuedState(ctx, j, time.Now())
 	q.waiting = append(q.waiting, j)
 	q.notify()
 	q.mu.Unlock()
-	for {
-		if state := p.turn(ctx, j); state != queued {
-			return state
-		}
-		state := p.sendTurn(ctx, j)
-		if state != queued {
-			// The gate has already been released and the transport fenced.
-			// Offline cleanup joins outside its one-second send budget.
-			if p.abandoned.Load() && j.op != "offline" {
-				p.handoffs.Wait()
-			}
-			q.release(j, state == admitted)
-			if state == admitted {
-				p.acks.Go(func() { p.confirm(ctx, j) })
-			}
-			return state
-		}
-		// The live timestamp grew across the window boundary. Keep
-		// our original FIFO position and queue clock, but yield the turn.
-		q.mu.Lock()
-		q.busy = false
-		q.notify()
-		q.mu.Unlock()
+	if state := p.turn(ctx, j); state != queued {
+		return state
 	}
+	state := p.sendTurn(ctx, j)
+	if p.abandoned.Load() && j.op != "offline" {
+		p.handoffs.Wait()
+	}
+	q.release(j, state == admitted)
+	if state == admitted {
+		p.acks.Go(func() { p.confirm(ctx, j) })
+	}
+	return state
 }
 
 func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 	q := &p.queue
 	hard := p.hardContext(ctx, j)
-	timer := time.NewTimer(time.Until(j.admitBy()))
+	timer := time.NewTimer(time.Until(j.queueDeadline))
 	defer timer.Stop()
 	for {
 		state, _ := j.recheck(p, queued)
@@ -967,10 +910,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			return stopped
 		}
 		now := time.Now()
-		if now.Before(j.admitBy()) {
-			p.sizeQueuedState(ctx, j, now)
-		}
-		if !now.Before(j.admitBy()) {
+		if !now.Before(j.queueDeadline) {
 			q.remove(j)
 			q.mu.Unlock()
 			if j.op == "startup" {
@@ -984,17 +924,11 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 		next, pause := q.next(now)
 		if next == j && pause == 0 {
 			q.busy = true
-			// Only a live state competing with a large frame can need
-			// its place back. While busy, next never inspects that job.
-			if q.large && j.widthStep != 0 {
-				q.notify()
-			} else {
-				q.remove(j)
-			}
+			q.remove(j)
 			q.mu.Unlock()
 			return queued
 		}
-		delay := j.queueDelay(now)
+		delay := time.Until(j.queueDeadline)
 		if next == j {
 			delay = min(delay, pause)
 		}
@@ -1025,7 +959,7 @@ func (q *sendQueue) superseded(j *mqttJob) (bool, <-chan struct{}) {
 func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecision {
 	hard := p.hardContext(ctx, j)
 	if w := j.watch; w != nil && w.entity.ID != "" {
-		timer := time.NewTimer(j.queueDelay(time.Now()))
+		timer := time.NewTimer(time.Until(j.queueDeadline))
 		defer timer.Stop()
 	gate:
 		for {
@@ -1040,16 +974,6 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			case <-hard.Done():
 				return stopped
 			case <-timer.C:
-				p.queue.mu.Lock()
-				now := time.Now()
-				if now.Before(j.admitBy()) {
-					p.sizeQueuedState(ctx, j, now)
-				}
-				p.queue.mu.Unlock()
-				if now.Before(j.admitBy()) {
-					timer.Reset(j.queueDelay(now))
-					continue
-				}
 				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
 				return stopped
 			case <-j.revision():
@@ -1078,7 +1002,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 		if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
 			return stopped
 		}
-		if !time.Now().Before(j.admitBy()) {
+		if !time.Now().Before(j.queueDeadline) {
 			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
 			return stopped
 		}
@@ -1090,18 +1014,16 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 				p.stopJob(j, "publish:"+j.op+":encode", "queue", err, false)
 				return stopped
 			}
+			j.raw = j.encodeLive(j.raw)
+			wasLarge := j.large()
 			j.size = mqttFrameBytes(j.topic, len(j.raw), 1)
-			p.setBudget(ctx, j)
-			if !time.Now().Before(j.admitBy()) {
-				continue // Enforce the shorter deadline before another attempt.
+			if j.large() != wasLarge {
+				p.stopJob(j, "publish:"+j.op+":encode", "queue", errors.New("state payload changed during admission"), false)
+				return stopped
 			}
-			if j.large() {
-				p.queue.mu.Lock()
-				blocked := p.queue.large
-				p.queue.mu.Unlock()
-				if blocked {
-					return queued
-				}
+			p.setBudget(ctx, j)
+			if !time.Now().Before(j.queueDeadline) {
+				continue
 			}
 		}
 		state := p.handoff(ctx, hard, j)
@@ -1131,7 +1053,7 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	var phase atomic.Uint32
 	result := make(chan mqtt.Token, 1)
 	decided := make(chan struct{})
-	grantBy := j.admitBy()
+	grantBy := j.queueDeadline
 	callerDeadline, bounded := ctx.Deadline()
 	revision := j.revision()
 	p.handoffs.Go(func() {

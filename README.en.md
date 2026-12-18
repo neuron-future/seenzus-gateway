@@ -42,6 +42,19 @@ Do not ask me to send you a password.
 
 To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, with commands). Keep the extracted directory for uninstallation.
 
+### Replacing a personal installation
+
+Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Prefetch the exact reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
+
+For an existing stock local build only, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with the original trusted build record and `docker container inspect --format '{{.Image}}' <managed-container>`. Use the full verified `sha256:` ID below. Omit the retention option if there is no conflicting local build. Stop on unknown provenance, mismatched settings, platform, container or templates. Never retag or delete the old image.
+
+| Original mode | Preview from new ZIP | Preview from old ZIP |
+|---|---|---|
+| Windows task | `.\scripts\install.ps1 -Mode task -RetainLocalId <old-id> -DryRun` | `.\scripts\uninstall.ps1 -Mode task -DryRun` |
+| macOS launchd or Linux user systemd | `sh scripts/install.sh --scope user --retain-local-id <old-id> --dry-run` | `sh scripts/uninstall.sh --scope user --dry-run` |
+
+After both previews succeed, pause clients, uninstall from the old directory with `-Yes` or `--yes` instead of the preview flag and keep data. Preserve original hosts options. With processes stopped, securely back up the entire data directory and client configuration. Repeat the new install without the preview flag, keeping all original options and the verified ID. Verify the new executable checksum, `status --json`, `doctor --json`, `update status --json`, `signing_key_configured=true`, binding and running image after restart. On failure, check the receipt, preview and remove any registered new installation without purging, then preview and reinstall the old package with its original options. Stop if state is uncertain. Restore offline data only under separate approval. The retention option is unavailable for services and system installs.
+
 ## How it works
 
 1. **Install.** Your AI checks the machine and explains the changes. It installs after you approve.

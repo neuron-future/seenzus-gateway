@@ -92,6 +92,15 @@ def rehearse(root):
     bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
     workflow = yaml.load(policy.read(".github/workflows/release.yml"), Loader=yaml.BaseLoader)
     jobs = workflow["jobs"]
+    ci = yaml.load(policy.read(".github/workflows/ci.yml"), Loader=yaml.BaseLoader)
+    commands = "\n".join(s.get("run", "") for s in ci["jobs"]["test"]["steps"])
+    assert "scripts/test_ota_recovery.py" in commands and "scripts/test_release_batch.py" in commands
+    for job in (jobs["inspect"], jobs["publish"]):
+        trust = next(i for i, step in enumerate(job["steps"]) if step.get("id") == "trust")
+        before, seed = job["steps"][trust:trust+2]
+        assert "release_batch.py trust" in before["run"] and "SIGNING_KEY" not in str(before)
+        assert "SIGNING_KEY" in str(seed) and seed["if"] == "steps.trust.outputs.historical != 'true'"
+
     gate = jobs["inspect"]["steps"][-1]["run"]
     steps = jobs["publish"]["steps"]
     check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
@@ -103,9 +112,12 @@ def rehearse(root):
     # Extract only the registry helper. Replace skopeo with local bytes, including errors.
     registry = next(s["run"] for s in steps if "publish_index()" in s.get("run", ""))
     helper = registry[registry.index("publish_index()"):registry.index('publish_index "oci:')]
+    preflight = next(s["run"] for s in steps if "preflight_index()" in s.get("run", ""))
+    read_only = preflight[preflight.index("preflight_index()"):]
+    assert "copy " not in read_only and "docker login" not in read_only
     assert "docker login" not in helper and "gh " not in helper
     for mode, ok, writes in (("new", True, 1), ("same", True, 0), ("changed", False, 0),
-                             ("offline", False, 0), ("bad_readback", False, 1)):
+                             ("offline", False, 0), ("ambiguous", False, 0), ("bad_readback", False, 1)):
         case = root / mode
         case.mkdir()
         fixture = r"""
@@ -115,6 +127,11 @@ skopeo() {
   if [[ "$1" == copy ]]; then
     echo copy >> writes
     echo "$wanted" > registry.digest
+  elif [[ "$3" == oci-archive:* ]]; then
+    printf 'image'
+  elif [[ "$MODE" == ambiguous ]]; then
+    echo "unauthorized: manifest unknown" >&2
+    return 1
   elif [[ "$MODE" == offline ]]; then
     echo "authorization failed" >&2
     return 1
@@ -129,13 +146,36 @@ skopeo() {
 }
 wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
 """
+        probe = fixture + """
+export GITHUB_ENV=environment
+engine=2026.12.1
+ENGINE_REF="example.invalid/engine@$wanted"
+for GITHUB_REF_NAME in v0.3.2 v0.3.3; do
+""" + read_only + """
+  [[ "$engine_target" == "example.invalid/engine:2026.12.1-gateway-${GITHUB_REF_NAME#v}" ]]
+done
+"""
+        result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=probe.encode(),
+                                capture_output=True, env=dict(os.environ, MODE=mode))
+        assert (result.returncode == 0) == (mode in ("same", "new", "bad_readback")), (mode, result.stderr)
+        assert not (case / "writes").exists()
+        if mode == "same":
+            assert (case / "environment").read_text().splitlines() == [
+                "ENGINE_TARGET=example.invalid/engine:2026.12.1-gateway-" + v for v in ("0.3.2", "0.3.3")]
+            # A drift on the second tag alone must also stop the transaction.
+            conflict = probe.replace('elif [[ "$MODE" == ambiguous ]]; then',
+                                     'elif [[ "${!#}" == docker://ghcr.io/* ]]; then printf other; '
+                                     'elif [[ "$MODE" == ambiguous ]]; then')
+            result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=conflict.encode(),
+                                    capture_output=True, env=dict(os.environ, MODE=mode))
+            assert result.returncode != 0 and not (case / "writes").exists()
         probe = fixture + helper + '\npublish_index oci:fixture example.invalid/image:1 "$wanted"\n'
         result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=probe.encode(),
                                 capture_output=True, env=dict(os.environ, MODE=mode))
         assert (result.returncode == 0) == ok, (mode, result.stderr)
         log = case / "writes"
         assert (log.read_text().split() if log.exists() else []) == ["copy"] * writes
-    print("PASS registry initial, same, changed, offline and bad readback", flush=True)
+    print("PASS preflight two gateway versions, control drift, registry initial, same, changed, offline, ambiguous and bad readback", flush=True)
     inspect = steps[check]["run"]
     publish = steps[-3]["run"]
     atomic = 'git -C "$repo" push --atomic origin HEAD:refs/heads/main "$tag:$tag"'
@@ -171,7 +211,7 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
     rival_proofs = signed_sources("other")
     git(root, "init", "-q", "-b", "main", "base")
     git(root / "base", "commit", "-qm", "base", "--allow-empty")
-    env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, ROTATION_TO="", RESTORED="true",
+    env = dict(os.environ, HARNESS=Path(__file__).resolve().as_posix(), OTA_PUBLIC_KEY_HEX=pin, HISTORICAL="false", CHANNEL_PIN=pin, ROTATION_TO="", RESTORED="true",
                GITHUB_REF_NAME=TAG, GH_TOKEN="fixture", SEENZUS_GATEWAY_OTA_PAGES_DEPLOY_KEY="fixture",
                PUBLIC_COMMIT=git(root / "base", "rev-parse", "HEAD").decode().strip(),
                RUNNER_TEMP=".", GITHUB_OUTPUT="result", PYTHON=sys.executable.replace("\\", "/"))
@@ -258,6 +298,28 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
             previous = pages.previous_release(case / "next")
             assert previous["oid"] == git(bare, "rev-parse", REF).decode().strip()
             assert previous["tag"] == TAG and len(previous["assets"]) == 5
+            # Rotation advances stable independently. The immutable old tag
+            # and private attachment set are still verified with the old pin.
+            del key
+            current = ota.signer(io.BytesIO(os.urandom(32)))
+            current_pin = ota.public_hex(current)
+            channel = docs / "ota/stable"
+            manifest = json.loads((channel / ota.MANIFEST).read_bytes())
+            manifest["version"] = "99.0.0"
+            raw = json.dumps(manifest).encode()
+            (channel / ota.MANIFEST).write_bytes(raw)
+            (channel / ota.SIGNATURE).write_bytes(current.sign(raw))
+            (channel / ota.PUBLIC).write_bytes((current_pin + "\n").encode())
+            git(docs, "commit", "-qam", "next signed stable")
+            git(bare, "fetch", "--no-tags", str(docs), "HEAD:refs/heads/main")
+            snapshot = git(bare, "show-ref")
+            for approval, ok in ((pin, False), (current_pin, True)):
+                for command in (gate, inspect):
+                    result, flag = step(command, "", HISTORICAL="true", CHANNEL_PIN=approval,
+                                        BUILD_ALLOWED="false", ROTATION_TO=pin)
+                    assert (result.returncode == 0) == ok and flag != "build=true", result.stderr
+            assert git(bare, "show-ref") == snapshot and json.loads((case / STATE).read_text()) == state
+            print("PASS historical recovery without old seed, independent current pin and unchanged refs", flush=True)
 
 
 if __name__ == "__main__":

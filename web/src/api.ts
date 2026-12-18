@@ -75,6 +75,7 @@ export type Update = {
   checked_at?: string;
   last_error?: string;
   upgrade_hint?: string;
+  manual_install_required?: boolean;
   current_version: string;
   mode: "native" | "notify_only";
   state:

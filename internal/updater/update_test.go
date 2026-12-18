@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"errors"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 func fixture(t *testing.T) (*Manager, ed25519.PrivateKey) {
@@ -77,6 +79,78 @@ func signed(doc manifest, key ed25519.PrivateKey) proof {
 func document(url string, payload []byte) manifest {
 	return manifest{Version: "2.0.0", Channel: "stable", Targets: map[string]artifact{target: {URL: url, Size: int64(len(payload)), SHA: sum(payload)}}, NotesURL: "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v2.0.0", NotesSummary: "Release"}
 }
+func TestManualEngineOffer(t *testing.T) {
+	old := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = old }()
+	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("1", 64)
+	m, key := fixture(t)
+	body := header(runtime.GOOS, runtime.GOARCH)
+	var p proof
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest":
+			w.Write(p.Raw)
+		case "/manifest.sig":
+			w.Write(p.Signature)
+		case "/binary":
+			hits.Add(1)
+			w.Write(body)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer server.Close()
+	m.cfg.ManifestURL = server.URL + "/manifest"
+	m.cfg.AutoDownload = true
+	m.cfg.AutoApply = true
+	if err := config.Update(m.root, func(s *config.Settings) { s.Update = m.cfg }); err != nil {
+		t.Fatal(err)
+	}
+	m.transport = server.Client().Transport.(*http.Transport)
+	doc := document(server.URL+"/binary", body)
+	doc.EngineImage = engine.ReleaseEngine
+	p = signed(doc, key)
+	if err := m.Check(t.Context()); err != nil || hits.Load() != 1 || m.Status()["state"] != "ready" {
+		t.Fatal("matching pin", err)
+	}
+	doc.EngineImage = config.EngineRepository + "@sha256:" + strings.Repeat("2", 64)
+	p = signed(doc, key)
+	for _, download := range []bool{false, true} {
+		if err := m.check(t.Context(), download); err != nil {
+			t.Fatal(err)
+		}
+		view := m.Status()
+		if view["state"] != "available" || view["manual_install_required"] != true || view["staged_sha256"] != "" || view["notes_url"] != doc.NotesURL || hits.Load() != 1 {
+			t.Fatal("offered native update", view)
+		}
+	}
+	st, _ := m.snapshot()
+	st.Phase = "ready"
+	if err := m.save(st); err != nil {
+		t.Fatal(err)
+	}
+	if m.Status()["state"] == "ready" {
+		t.Fatal("trusted stale cache")
+	}
+	m.init()
+	if m.st.Phase != "available" {
+		t.Fatal("restarted with incompatible cached download", m.st.Phase)
+	}
+	m.mode = "native"
+	for _, args := range []map[string]any{{"dry_run": true}, {"yes": true}, {"engine": true, "yes": true}} {
+		_, err := m.Do(t.Context(), "apply", args)
+		var fault *config.Fault
+		if !errors.As(err, &fault) || fault.Code != "update_manual_install" {
+			t.Fatal(err)
+		}
+	}
+	var fault *config.Fault
+	if _, err := m.Do(t.Context(), "rollback", map[string]any{"dry_run": true}); !errors.As(err, &fault) || fault.Code != "update_no_backup" {
+		t.Fatal("rollback incorrectly gated", err)
+	}
+}
+
 func TestSignedCheck(t *testing.T) {
 	for _, mode := range []string{"good", "blocked", "replaced", "wrong-key", "signature", "downgrade", "equal", "invalid", "redirect", "too-large", "hash", "magic", "channel", "missing", "size", "bad-url", "notify", "manual", "tamper", "state-link", "stage-link", "pending-link", "receipt-link"} {
 		t.Run(mode, func(t *testing.T) {

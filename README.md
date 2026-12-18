@@ -33,7 +33,7 @@
 请帮我安装 seenzus Gateway。
 从 https://github.com/neuron-future/seenzus-gateway-releases/releases 选取正式版 vX.Y.Z。
 下载对应平台的 ZIP 和同版 SHA256SUMS.txt，核对 ZIP 摘要再解压，阅读包内 README 和 SKILL.md。
-若同版本已经安装，也先核对更新公钥状态及旧程序摘要，按包内 docs/INSTALL.md 的保数据换包流程操作。
+若同版本已经安装，也先核对更新公钥状态及旧程序摘要，按包内 docs/INSTALL.md 的保数据换包流程操作。旧个人安装与同名本地镜像冲突时，先核对原构建记录、镜像 ID 和运行容器，按说明显式保留旧镜像，预检通过前不要卸载。更新提示引擎摘要变化时须手动换包。
 检查这台电脑符不符合条件，告诉我会改动什么，等我同意再安装。
 装好后，带我接入第一台设备。
 需要登录账号时，给我本机页面的链接，不要让我把密码发给你。

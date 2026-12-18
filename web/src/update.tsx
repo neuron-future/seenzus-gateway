@@ -70,10 +70,11 @@ export function UpdateCard({
     current_version: current,
   } = update;
   const native = mode === "native",
-    ready = native && state === "ready" && !!version,
+    replacePackage = native && update.manual_install_required === true && !!version && (state === "available" || state === "ready"),
+    ready = native && !replacePackage && state === "ready" && !!version,
     upgrade = update.upgrade_hint || "",
     container = mode === "notify_only" && state === "available" && !!version,
-    offer = ready || container,
+    offer = ready || container || replacePackage,
     rollback = state === "rolled_back",
     applying = !!restarting || state === "applying",
     waiting = state === "checking" || state === "downloading",
@@ -81,7 +82,7 @@ export function UpdateCard({
     key = rollback ? "rollback/" + update.failed_version : version,
     dismissed = key === hidden || (offer && version === update.dismissed_version),
     href = releaseLink(update.notes_url);
-  const stage = native && state === "available" && !!version;
+  const stage = native && !replacePackage && state === "available" && !!version;
   const checking = !applying && (pending === "check" || pending === "download" || waiting);
   const manual = pending === "check" || pending === "download";
   const downloading = checking && (pending === "download" || state === "downloading" ||
@@ -116,7 +117,7 @@ export function UpdateCard({
     }
     // An offer read during an explicit native download may predate the
     // request, even in the same second. Only the check reply can confirm it.
-    if (check.nativeDownload && next.state === "available") return false;
+    if (check.nativeDownload && !next.manual_install_required && next.state === "available") return false;
     const { start, running } = check;
     const stamp = Date.parse(next.checked_at || "");
     if (stamp < Date.parse((running || start).checked_at || "")) return false;
@@ -325,7 +326,7 @@ export function UpdateCard({
         setConfirmed(latest ? result.checked_at || "" : "");
         const nextVersion = result.latest_version;
         if (nextVersion && nextVersion !== hidden && nextVersion !== result.dismissed_version &&
-            (result.state === "ready" || (result.mode === "notify_only" && result.state === "available")))
+            (result.state === "ready" || ((result.mode === "notify_only" || result.manual_install_required) && result.state === "available")))
           setOpen(true);
       }
     } catch (e) {
@@ -449,6 +450,8 @@ export function UpdateCard({
                 {update.failed_version && "v" + update.failed_version + " "}
                 {tr("未能正常启动，已保留原有配置与数据。", "failed to start. Your settings and data were preserved.")}
               </p>
+            ) : replacePackage ? (
+              <p>{tr("引擎摘要已变化。请从发行说明下载并核验对应 ZIP，按包内安装指南保留数据手动换装。", "The engine digest changed. Download and verify the matching ZIP from the release notes. Follow the included guide to reinstall while keeping your data.")}</p>
             ) : (offer || stage || applying) && (
               <p>{tr("更新期间你的设备配置与数据不会丢失", "Your device settings and data will be preserved.")}</p>
             )}
@@ -490,7 +493,7 @@ export function UpdateCard({
         <button class="btn wide" disabled={busy} onClick={() => void perform("check", stage)}>
           {rollback ? tr("重新检查", "Check again") : tr("重试", "Retry")}
         </button>
-      ) : container ? (
+      ) : replacePackage ? null : container ? (
         upgrade && <CopyButton value={upgrade} label={tr("复制升级命令", "Copy upgrade command")} />
       ) : (
         <button
