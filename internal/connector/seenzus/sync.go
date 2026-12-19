@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	publishTimeout     = 10 * time.Second
-	snapshotBatchSize  = 12
-	snapshotBatchBytes = 16 << 10
-	snapshotBatchPause = 75 * time.Millisecond
-	statePublishWindow = 4
+	publishTimeout      = 10 * time.Second
+	wsSmallQueueTimeout = 20 * time.Second
+	snapshotBatchSize   = 12
+	snapshotBatchBytes  = 16 << 10
+	snapshotBatchPause  = 75 * time.Millisecond
+	statePublishWindow  = 4
 )
 
 type poolView struct {
@@ -794,7 +795,7 @@ func (p *sessionPublisher) setBudget(ctx context.Context, j *mqttJob) {
 	case j.large():
 		queueTimeout, j.wireTimeout = 45*time.Second, 20*time.Second
 	default:
-		queueTimeout, j.wireTimeout = 20*time.Second, 12*time.Second
+		queueTimeout, j.wireTimeout = wsSmallQueueTimeout, 12*time.Second
 	}
 	j.queueDeadline = j.queued.Add(queueTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(j.queueDeadline) {
@@ -959,7 +960,16 @@ func (q *sendQueue) superseded(j *mqttJob) (bool, <-chan struct{}) {
 func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecision {
 	hard := p.hardContext(ctx, j)
 	if w := j.watch; w != nil && w.entity.ID != "" {
-		timer := time.NewTimer(time.Until(j.queueDeadline))
+		// A padded boundary frame must wait for the large slot. Once it
+		// owns the turn, waiting on stateGate stalls even small traffic.
+		// Limit that wait separately, without extending the queue deadline.
+		gateDeadline := j.queueDeadline
+		if p.ws && j.fixedPayload != 0 {
+			if limit := time.Now().Add(wsSmallQueueTimeout); limit.Before(gateDeadline) {
+				gateDeadline = limit
+			}
+		}
+		timer := time.NewTimer(time.Until(gateDeadline))
 		defer timer.Stop()
 	gate:
 		for {
@@ -985,6 +995,11 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			}
 		}
 		defer func() { <-p.stateGate }()
+		// The gate and an expired timer can become ready together.
+		if gateDeadline.Before(j.queueDeadline) && !time.Now().Before(gateDeadline) {
+			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+			return stopped
+		}
 		if j.op == "readback" {
 			if prev, ok := p.committed[w.entity.ID]; ok && prev.generation == w.view.generation {
 				if cmp, valid := compareUpdated(w.entity.LastUpdated, prev.latestUpdated()); valid && cmp < 0 {

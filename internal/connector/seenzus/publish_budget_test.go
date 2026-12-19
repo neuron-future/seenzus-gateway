@@ -280,7 +280,7 @@ func TestMQTTStateWidthWaitDeadline(t *testing.T) {
 		timeout  time.Duration
 	}{
 		{"busy", 65546, 45 * time.Second},
-		{"gate", 65546, 45 * time.Second},
+		{"gate", 65546, 20 * time.Second},
 		{"caller", 65546, 2 * time.Second},
 		{"always-large", 65547, 45 * time.Second},
 		{"always-small", 65536, 20 * time.Second},
@@ -303,11 +303,38 @@ func TestMQTTStateWidthWaitDeadline(t *testing.T) {
 				if (tc.reserved == 65546) != (j.fixedPayload > 0) {
 					t.Fatal("fixed width should be limited to boundary frames")
 				}
-				if pub.send(ctx, j) != stopped || !j.handoff.IsZero() || len(m.take()) != 0 || time.Since(j.queued) != tc.timeout || j.queueDeadline.Sub(j.queued) != tc.timeout {
+				queue := tc.timeout
+				if tc.name == "gate" {
+					queue = 45 * time.Second
+				}
+				if pub.send(ctx, j) != stopped || !j.handoff.IsZero() || len(m.take()) != 0 || time.Since(j.queued) != tc.timeout || j.queueDeadline.Sub(j.queued) != queue {
 					t.Fatalf("elapsed=%s deadline=%s", time.Since(j.queued), j.queueDeadline.Sub(j.queued))
 				}
 				if pub.queue.busy != busy || pub.queue.large || len(pub.queue.waiting) != 0 {
 					t.Fatal("timeout leaked a turn or released another job")
+				}
+				<-pub.stateGate
+			})
+		})
+	}
+}
+
+func TestMQTTBoundaryGateAfterCatalog(t *testing.T) {
+	for _, wait := range []time.Duration{10 * time.Second, 30 * time.Second} {
+		t.Run(wait.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &syncClient{}
+				pub := &sessionPublisher{client: m, ws: true, stateGate: make(chan struct{}, 1)}
+				pub.queue.large = true
+				pub.stateGate <- struct{}{}
+				j := boundaryStateJob(t, t.Context(), pub, "diff", 65537)
+				done := make(chan sendDecision, 1)
+				go func() { done <- pub.send(t.Context(), j) }()
+				time.Sleep(wait)
+				pub.queue.complete(pub.job(t.Context(), "catalog", "held", true, make([]byte, 70000)))
+				want := min(wait+20*time.Second, 45*time.Second)
+				if <-done != stopped || time.Since(j.queued) != want || !j.handoff.IsZero() || pub.queue.busy || len(m.take()) != 0 {
+					t.Fatalf("gate after catalog took %s total, want %s", time.Since(j.queued), want)
 				}
 				<-pub.stateGate
 			})
