@@ -866,6 +866,19 @@ func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, 
 	}
 }
 
+// A deadline can race with cancellation or a pool revision, even when
+// the gate was acquired. Only a still-current job can fail the session.
+func (p *sessionPublisher) queueTimeout(ctx, hard context.Context, j *mqttJob) sendDecision {
+	if state, _ := j.recheck(p, queued); state != queued {
+		return state
+	}
+	if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
+		return stopped
+	}
+	p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+	return stopped
+}
+
 func (p *sessionPublisher) send(ctx context.Context, j *mqttJob) sendDecision {
 	q := &p.queue
 	q.mu.Lock()
@@ -918,7 +931,7 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 				return retryStartup
 			}
 			if j.qos != 0 {
-				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
+				return p.queueTimeout(ctx, hard, j)
 			}
 			return stopped
 		}
@@ -984,8 +997,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			case <-hard.Done():
 				return stopped
 			case <-timer.C:
-				p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
-				return stopped
+				return p.queueTimeout(ctx, hard, j)
 			case <-j.revision():
 				if state, _ := j.recheck(p, queued); state != queued {
 					return state
@@ -997,8 +1009,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 		defer func() { <-p.stateGate }()
 		// The gate and an expired timer can become ready together.
 		if gateDeadline.Before(j.queueDeadline) && !time.Now().Before(gateDeadline) {
-			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
-			return stopped
+			return p.queueTimeout(ctx, hard, j)
 		}
 		if j.op == "readback" {
 			if prev, ok := p.committed[w.entity.ID]; ok && prev.generation == w.view.generation {
@@ -1018,8 +1029,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 			return stopped
 		}
 		if !time.Now().Before(j.queueDeadline) {
-			p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
-			return stopped
+			return p.queueTimeout(ctx, hard, j)
 		}
 		if w := j.watch; w != nil && w.entity.ID != "" && j.qos == 1 {
 			j.stamp = time.Now().UTC()

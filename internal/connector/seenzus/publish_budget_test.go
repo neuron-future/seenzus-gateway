@@ -520,3 +520,115 @@ func TestMQTTSlowBoundaryAck(t *testing.T) {
 		}
 	})
 }
+
+// Pause select evaluation after the gate timer is armed. The turn is
+// immediately available, so sendTurn is the first caller of Done.
+type pausedGateContext struct {
+	context.Context
+	resume chan struct{}
+}
+
+func (c pausedGateContext) Done() <-chan struct{} {
+	<-c.resume
+	return c.Context.Done()
+}
+
+func TestMQTTBoundaryGateLateSelect(t *testing.T) {
+	for _, cause := range []string{"generation", "caller", "session", "timeout"} {
+		for _, available := range []bool{false, true} {
+			name := "timer"
+			if available {
+				name = "timer-and-gate"
+			}
+			t.Run(cause+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const rounds = 48
+					acquired, wrong, wrongAcquired := 0, 0, 0
+					for range rounds {
+						took, ok := runLateGateSelect(t, cause, available)
+						if took {
+							acquired++
+						}
+						if !ok {
+							wrong++
+							if took {
+								wrongAcquired++
+							}
+						}
+					}
+					t.Logf("rounds=%d acquired=%d wrong=%d wrongAfterAcquire=%d", rounds, acquired, wrong, wrongAcquired)
+					if wrong != 0 || available && acquired == 0 {
+						t.Fatal("wrong timeout outcome or missing gate coverage")
+					}
+				})
+			})
+		}
+	}
+}
+
+func runLateGateSelect(t *testing.T, cause string, available bool) (acquired, correct bool) {
+	t.Helper()
+	caller, cancelCaller := context.WithCancel(t.Context())
+	session, cancelSession := context.WithCancel(t.Context())
+	defer cancelCaller()
+	defer cancelSession()
+	ctx := pausedGateContext{caller, make(chan struct{})}
+	m := &syncClient{}
+	pool := &syncFixturePool{view: fixtureSnapshot(1), changed: make(chan struct{})}
+	pub := &sessionPublisher{
+		connector: &Connector{pool: pool}, client: m, ws: true,
+		stateGate: make(chan struct{}), sessionCtx: session, sessionCancel: cancelSession,
+		attempt: newAttempt(Binding{Broker: "wss://localhost/mqtt"}),
+	}
+	j := boundaryStateJob(t, ctx, pub, "readback", 65546)
+	j.watch.view.revision = pool.changed
+	done := make(chan sendDecision, 1)
+	go func() { done <- pub.send(ctx, j) }()
+	synctest.Wait()
+	time.Sleep(19 * time.Second)
+	if !pub.queue.busy {
+		t.Fatal("missing gate waiter")
+	}
+	want := stopped
+	switch cause {
+	case "generation":
+		next := fixtureSnapshot(1)
+		next.Generation++
+		pool.replace(next)
+		want = invalidated
+	case "caller":
+		cancelCaller()
+	case "session":
+		cancelSession()
+	}
+	time.Sleep(2 * time.Second)
+	// A rendezvous makes the gate selectable and records whether it
+	// won, including the matching release on the expired path.
+	stop := make(chan struct{})
+	tookGate := make(chan bool, 1)
+	if available {
+		go func() {
+			select {
+			case <-pub.stateGate:
+				pub.stateGate <- struct{}{}
+				tookGate <- true
+			case <-stop:
+				tookGate <- false
+			}
+		}()
+		synctest.Wait()
+	}
+	close(ctx.resume)
+	got := <-done
+	close(stop)
+	took := available && <-tookGate
+	trigger := ""
+	if cause == "timeout" {
+		trigger = "publish:readback:queue_timeout"
+	}
+	canceled := cause == "timeout" || cause == "session"
+	if pub.queue.busy || pub.queue.large || len(pub.queue.waiting) != 0 || !j.handoff.IsZero() || len(m.take()) != 0 || len(pub.committed) != 0 {
+		t.Fatal("leaked turn or admitted stale state")
+	}
+	return took, got == want && pub.attempt.row.Trigger == trigger && (session.Err() != nil) == canceled
+}
