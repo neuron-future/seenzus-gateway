@@ -602,26 +602,10 @@ func runLateGateSelect(t *testing.T, cause string, available bool) (acquired, co
 		cancelSession()
 	}
 	time.Sleep(2 * time.Second)
-	// A rendezvous makes the gate selectable and records whether it
-	// won, including the matching release on the expired path.
-	stop := make(chan struct{})
-	tookGate := make(chan bool, 1)
-	if available {
-		go func() {
-			select {
-			case <-pub.stateGate:
-				pub.stateGate <- struct{}{}
-				tookGate <- true
-			case <-stop:
-				tookGate <- false
-			}
-		}()
-		synctest.Wait()
-	}
+	finish := observeGate(t, pub, available)
 	close(ctx.resume)
 	got := <-done
-	close(stop)
-	took := available && <-tookGate
+	took := finish()
 	trigger := ""
 	if cause == "timeout" {
 		trigger = "publish:readback:queue_timeout"
@@ -631,4 +615,153 @@ func runLateGateSelect(t *testing.T, cause string, available bool) (acquired, co
 		t.Fatal("leaked turn or admitted stale state")
 	}
 	return took, got == want && pub.attempt.row.Trigger == trigger && (session.Err() != nil) == canceled
+}
+
+// A rendezvous makes the gate selectable and records whether it won,
+// including the matching release on the expired path.
+func observeGate(t *testing.T, pub *sessionPublisher, available bool) func() bool {
+	t.Helper()
+	if !available {
+		return func() bool { return false }
+	}
+	stop := make(chan struct{})
+	took := make(chan bool, 1)
+	go func() {
+		select {
+		case <-pub.stateGate:
+			pub.stateGate <- struct{}{}
+			took <- true
+		case <-stop:
+			took <- false
+		}
+	}()
+	synctest.Wait()
+	return func() bool { close(stop); return <-took }
+}
+
+func TestMQTTBoundaryContextDeadline(t *testing.T) {
+	for _, stage := range []string{"queue", "gate", "gate-ready", "before-grant"} {
+		budget := 45 * time.Second
+		if stage == "gate" {
+			budget = 20 * time.Second
+		}
+		const later = time.Minute
+		for _, tc := range []struct {
+			name                  string
+			caller, session, want time.Duration
+			internal              bool
+		}{
+			{"caller", time.Second, later, time.Second, false},
+			{"session", later, time.Second, time.Second, false},
+			{"caller-equal", budget, later, budget, false},
+			{"session-equal", later, budget, budget, false},
+			{"internal", later, later, budget, true},
+		} {
+			if (stage == "gate-ready" || stage == "before-grant") && tc.want != time.Second {
+				continue
+			}
+			t.Run(stage+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const rounds = 48
+					wrong, acquired := 0, 0
+					for range rounds {
+						took, ok := runBoundaryDeadline(t, stage, tc.caller, tc.session, tc.want, tc.internal)
+						if took {
+							acquired++
+						}
+						if !ok {
+							wrong++
+						}
+					}
+					t.Logf("rounds=%d acquired=%d wrong=%d", rounds, acquired, wrong)
+					if wrong != 0 || stage == "gate-ready" && acquired == 0 {
+						t.Fatal("incorrect deadline attribution or no gate acquisition")
+					}
+				})
+			})
+		}
+	}
+}
+
+func runBoundaryDeadline(t *testing.T, stage string, callerLimit, sessionLimit, want time.Duration, internal bool) (acquired, correct bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), callerLimit)
+	defer cancel()
+	session, end := context.WithTimeout(t.Context(), sessionLimit)
+	defer end()
+	canceled := false
+	m := &syncClient{}
+	pub := &sessionPublisher{
+		client: m, ws: true, stateGate: make(chan struct{}, 1), sessionCtx: session,
+		sessionCancel: func() { canceled = true; end() }, attempt: newAttempt(Binding{Broker: "wss://localhost/mqtt"}),
+	}
+	j := boundaryStateJob(t, ctx, pub, "readback", 65546)
+	var got sendDecision
+	switch stage {
+	case "queue":
+		pub.queue.large = true
+		got = pub.send(ctx, j)
+	case "gate":
+		pub.stateGate <- struct{}{}
+		got = pub.send(ctx, j)
+		<-pub.stateGate
+	case "gate-ready", "before-grant":
+		// Deschedule a turn owner until the deadline. A catalog goes
+		// directly to the pre-handoff loop without selecting on stateGate.
+		if stage == "before-grant" {
+			j = pub.job(ctx, "catalog", "catalog", true, []byte("{}"))
+		}
+		pub.queue.waiting = []*mqttJob{j}
+		if pub.turn(ctx, j) != queued {
+			t.Fatal("turn denied")
+		}
+		pub.stateGate = make(chan struct{})
+		finish := observeGate(t, pub, stage == "gate-ready")
+		time.Sleep(want)
+		got = pub.sendTurn(ctx, j)
+		pub.queue.release(j, got == admitted)
+		acquired = finish()
+	}
+	if got != stopped || time.Since(j.queued) != want || pub.queue.busy || pub.queue.large != (stage == "queue") || len(pub.queue.waiting) != 0 || len(pub.stateGate) != 0 || !j.handoff.IsZero() || len(m.take()) != 0 || len(pub.committed) != 0 {
+		t.Fatal("incorrect stop time, leaked turn or unexpected publish")
+	}
+	trigger := ""
+	if internal {
+		trigger = "publish:readback:queue_timeout"
+	}
+	return acquired, canceled == internal && pub.attempt.row.Trigger == trigger && (sessionLimit <= want || (session.Err() != nil) == internal)
+}
+
+// Once a QoS 1 publication is in Paho, an expired caller still requires
+// fencing an unresolved write. It must not be counted as a wire timeout.
+func TestMQTTBoundaryPendingDeadline(t *testing.T) {
+	for _, phase := range []string{"admit", "write_pending"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				session, end := context.WithCancel(t.Context())
+				defer end()
+				m := &syncClient{}
+				release := make(chan struct{})
+				m.setHook(func(publication) mqtt.Token {
+					if phase == "admit" {
+						<-release
+					}
+					return &syncToken{done: make(chan struct{})}
+				})
+				pub := &sessionPublisher{client: m, ws: true, sessionCtx: session, sessionCancel: end, attempt: newAttempt(Binding{Broker: "wss://localhost/mqtt"})}
+				j := pub.job(ctx, "catalog", "catalog", true, []byte("{}"))
+				pub.fenceTransport = func() { close(release) }
+				got := pub.send(ctx, j)
+				pub.handoffs.Wait()
+				if phase == "admit" && got != stopped || phase == "write_pending" && (got != admitted || j.wait(ctx)) {
+					t.Fatal("unexpected Paho admission result")
+				}
+				if !pub.abandoned.Load() || pub.attempt.row.Trigger != "abandon:shutdown:"+phase || len(m.take()) != 1 || time.Since(j.queued) != time.Second {
+					t.Fatal("unresolved publish was not fenced as shutdown")
+				}
+			})
+		})
+	}
 }

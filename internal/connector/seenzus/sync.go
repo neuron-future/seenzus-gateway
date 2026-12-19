@@ -866,13 +866,22 @@ func (p *sessionPublisher) stopJob(j *mqttJob, reason, phase string, err error, 
 	}
 }
 
+// The context's timer callback can run after our timer. At an exact tie
+// the context has already expired, even if Err still returns nil.
+func contextExpired(ctx context.Context, now time.Time) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() != nil || ok && !now.Before(deadline)
+}
+
 // A deadline can race with cancellation or a pool revision, even when
 // the gate was acquired. Only a still-current job can fail the session.
 func (p *sessionPublisher) queueTimeout(ctx, hard context.Context, j *mqttJob) sendDecision {
 	if state, _ := j.recheck(p, queued); state != queued {
 		return state
 	}
-	if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
+	stale, _ := p.queue.superseded(j)
+	now := time.Now()
+	if stale || contextExpired(ctx, now) || contextExpired(hard, now) || p.abandoned.Load() {
 		return stopped
 	}
 	p.stopJob(j, "publish:"+j.op+":queue_timeout", "queue", context.DeadlineExceeded, false)
@@ -915,7 +924,8 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 	for {
 		state, _ := j.recheck(p, queued)
 		q.mu.Lock()
-		if state != queued || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() || j.op == "full" && j.fullSeq < q.barrier {
+		now := time.Now()
+		if state != queued || contextExpired(ctx, now) || contextExpired(hard, now) || p.abandoned.Load() || j.op == "full" && j.fullSeq < q.barrier {
 			q.remove(j)
 			q.mu.Unlock()
 			if state != queued {
@@ -923,7 +933,6 @@ func (p *sessionPublisher) turn(ctx context.Context, j *mqttJob) sendDecision {
 			}
 			return stopped
 		}
-		now := time.Now()
 		if !now.Before(j.queueDeadline) {
 			q.remove(j)
 			q.mu.Unlock()
@@ -1008,7 +1017,7 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 		}
 		defer func() { <-p.stateGate }()
 		// The gate and an expired timer can become ready together.
-		if gateDeadline.Before(j.queueDeadline) && !time.Now().Before(gateDeadline) {
+		if !time.Now().Before(gateDeadline) {
 			return p.queueTimeout(ctx, hard, j)
 		}
 		if j.op == "readback" {
@@ -1025,11 +1034,13 @@ func (p *sessionPublisher) sendTurn(ctx context.Context, j *mqttJob) sendDecisio
 		if state, _ := j.recheck(p, queued); state != queued {
 			return state
 		}
-		if stale, _ := p.queue.superseded(j); stale || ctx.Err() != nil || hard.Err() != nil || p.abandoned.Load() {
-			return stopped
-		}
-		if !time.Now().Before(j.queueDeadline) {
+		stale, _ := p.queue.superseded(j)
+		now := time.Now()
+		if !now.Before(j.queueDeadline) {
 			return p.queueTimeout(ctx, hard, j)
+		}
+		if stale || contextExpired(ctx, now) || contextExpired(hard, now) || p.abandoned.Load() {
+			return stopped
 		}
 		if w := j.watch; w != nil && w.entity.ID != "" && j.qos == 1 {
 			j.stamp = time.Now().UTC()
@@ -1080,6 +1091,11 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 	decided := make(chan struct{})
 	grantBy := j.queueDeadline
 	callerDeadline, bounded := ctx.Deadline()
+	// The job budget already includes the caller. The independent session
+	// can expire while this grant is waiting for the queue mutex.
+	if d, ok := hard.Deadline(); ok && d.Before(grantBy) {
+		grantBy = d
+	}
 	revision := j.revision()
 	p.handoffs.Go(func() {
 		// Linearize the last revocable point with the result sequence barrier.
@@ -1142,9 +1158,10 @@ func (p *sessionPublisher) handoff(ctx, hard context.Context, j *mqttJob) sendDe
 			soft = nil
 		}
 		if _, reason = j.recheck(p, handingOff); reason == "" {
-			if hard.Err() != nil || (j.qos == 1 && ctx.Err() != nil) {
+			now := time.Now()
+			if contextExpired(hard, now) || (j.qos == 1 && contextExpired(ctx, now)) {
 				reason = "shutdown"
-			} else if !time.Now().Before(j.wireDeadline) {
+			} else if !now.Before(j.wireDeadline) {
 				reason = "publish_deadline"
 			} else {
 				continue
@@ -1212,9 +1229,10 @@ func (p *sessionPublisher) confirm(ctx context.Context, j *mqttJob) {
 			_, reason = j.recheck(p, admitted)
 		}
 		if reason == "" {
-			if hard.Err() != nil || (j.qos == 1 && ctx.Err() != nil) {
+			now := time.Now()
+			if contextExpired(hard, now) || (j.qos == 1 && contextExpired(ctx, now)) {
 				reason = "shutdown"
-			} else if !time.Now().Before(j.wireDeadline) {
+			} else if !now.Before(j.wireDeadline) {
 				reason = "publish_deadline"
 			}
 		}
