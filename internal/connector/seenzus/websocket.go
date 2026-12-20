@@ -171,9 +171,18 @@ type mqttWebsocket struct {
 func (c *mqttWebsocket) UnderlyingConn() net.Conn { return c.socket.Conn }
 
 func (c *mqttWebsocket) Close() error {
-	c.socket.mu.Lock()
-	c.socket.closing = true
-	c.socket.mu.Unlock()
+	s := c.socket
+	s.mu.Lock()
+	if !s.closing {
+		s.closing = true
+		// A completed reply may still own the frame limit. Retire it once,
+		// before TLS installs its own deadline, even if Close races Close.
+		if !s.frame.IsZero() {
+			s.frame = time.Time{}
+			_ = s.applyLocked()
+		}
+	}
+	s.mu.Unlock()
 	return c.Conn.Close()
 }
 

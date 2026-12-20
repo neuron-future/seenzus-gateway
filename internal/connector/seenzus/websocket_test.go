@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -419,6 +420,66 @@ func TestMQTTWebsocketSocketCutoff(t *testing.T) {
 				t.Fatal("unexpected close diagnostic")
 			}
 		})
+	}
+}
+
+func TestMQTTWebsocketCloseAfterPong(t *testing.T) {
+	conn, f, peer := dialWSLoopback(t, "wss")
+	ws := f.conn.Conn.(*mqttWebsocket)
+	s := ws.socket
+	raw := s.Conn
+	defer func() { s.Conn = raw }()
+	var records bytes.Buffer
+	var closeErr error
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		s.Conn = a
+		drained := make(chan error, 1)
+		go func() {
+			_, err := records.ReadFrom(b)
+			drained <- err
+		}()
+		err := s.reply(func() error {
+			if err := ws.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second)); err != nil {
+				return err
+			}
+			// Pause after the successful Pong, before reply clears its limit.
+			closed := make(chan error, 1)
+			go func() {
+				time.Sleep(2 * time.Second)
+				closed <- conn.Close()
+			}()
+			closeErr = <-closed
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Close()
+		if err := <-drained; err != nil {
+			t.Fatal(err)
+		}
+	})
+	if closeErr != nil {
+		t.Errorf("close after Pong: %v", closeErr)
+	}
+	// Let the original TLS peer authenticate both records. With TCP still
+	// open, only a complete close-notify can yield EOF after the Pong.
+	if _, err := records.WriteTo(raw); err != nil {
+		t.Fatal(err)
+	}
+	tlsPeer := peer.UnderlyingConn()
+	if err := tlsPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var pong [6]byte // masked empty client frame
+	if _, err := io.ReadFull(tlsPeer, pong[:]); err != nil || pong[0] != 0x8a || pong[1] != 0x80 {
+		t.Fatalf("missing Pong: %v", err)
+	}
+	if n, err := tlsPeer.Read(pong[:]); n != 0 || err != io.EOF {
+		t.Fatalf("missing close-notify: n=%d err=%v", n, err)
 	}
 }
 
