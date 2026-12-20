@@ -72,6 +72,11 @@ type websocketSocket struct {
 func (s *websocketSocket) SetWriteDeadline(d time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Gorilla sets a frame deadline before TLS rejects a concurrent write.
+	// During Close, only tighten the limit so close-notify stays bounded.
+	if s.closing && !s.frame.IsZero() && (d.IsZero() || d.After(s.frame)) {
+		return s.stopped
+	}
 	if !d.IsZero() {
 		s.frameLimits++
 	}

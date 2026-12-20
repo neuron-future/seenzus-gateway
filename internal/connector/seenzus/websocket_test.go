@@ -421,3 +421,59 @@ func TestMQTTWebsocketSocketCutoff(t *testing.T) {
 		})
 	}
 }
+
+func TestMQTTWebsocketCloseNotifyDeadline(t *testing.T) {
+	for _, mode := range []string{"data", "later", "fence"} {
+		t.Run(mode, func(t *testing.T) {
+			conn, f, _ := dialWSLoopback(t, "wss")
+			ws := f.conn.Conn.(*mqttWebsocket)
+			// After the real handshake, replace only TCP with a pipe whose peer
+			// never reads. Keep Gorilla and TLS on the actual production path.
+			s := ws.socket
+			raw := s.Conn
+			defer func() { s.Conn = raw }()
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				defer a.Close()
+				defer b.Close()
+				s.Conn = a
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() { done <- conn.Close() }()
+				synctest.Wait()
+				limit := start.Add(5 * time.Second)
+				s.mu.Lock()
+				closing, frame := s.closing, s.frame
+				s.mu.Unlock()
+				if !closing || !frame.Equal(limit) {
+					t.Fatal("TLS did not install its close-notify deadline")
+				}
+				// Gorilla sets the frame deadline before TLS rejects the write.
+				if mode == "later" {
+					ws.Conn.SetWriteDeadline(start.Add(time.Minute))
+				}
+				if _, err := conn.Write([]byte{1}); !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("concurrent write: %v", err)
+				}
+				s.mu.Lock()
+				frame = s.frame
+				s.mu.Unlock()
+				if !frame.Equal(limit) {
+					t.Errorf("frame changed close-notify deadline from %v to %v", limit, frame)
+				}
+				if mode == "fence" {
+					f.Fence()
+					limit = start
+				}
+				select {
+				case <-done:
+					if !time.Now().Equal(limit) {
+						t.Fatalf("close took %v, want %v", time.Since(start), limit.Sub(start))
+					}
+				case <-time.After(6 * time.Second):
+					t.Fatal("close-notify still blocked after five seconds")
+				}
+			})
+		})
+	}
+}
