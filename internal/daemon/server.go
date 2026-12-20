@@ -21,6 +21,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/backup"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -63,6 +64,12 @@ func (s *Server) reset() error {
 	settings, err := config.Load(s.root)
 	if err != nil {
 		return err
+	}
+	if settings.Language == "" {
+		settings.Language, err = config.EngineLanguage(s.root)
+		if err != nil {
+			return err
+		}
 	}
 	if settings.InstallID == "" {
 		if err = config.EnsureInstallID(s.root); err != nil {
@@ -131,11 +138,17 @@ func (s *Server) start(ctx context.Context) error {
 
 // CLI and web confirmations already hold gate exclusively. Once published,
 // finish activation even if the browser disconnects, bounded by daemon lifetime.
-func (s *Server) activateIntegration() error {
+func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Minute)
-	defer cancel()
-	s.client.ServiceMu.Lock()
-	defer s.client.ServiceMu.Unlock()
+	mu := &s.client.ServiceMu
+	mu.Lock()
+	return ctx, func() {
+		mu.Unlock()
+		cancel()
+	}
+}
+
+func (s *Server) restartIntegrationEngine(ctx context.Context) error {
 	resync := s.pool.RestartBarrier()
 	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
 		return err
@@ -227,7 +240,16 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 		}
 	}
+	if cmd.Group == "integration" && cmd.Action == "connect" {
+		// A preview must not promise a connection this release withholds.
+		if err := availability.Check(s.root, control.Str(args, "domain")); err != nil {
+			return nil, err
+		}
+	}
 	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && cmd.Action == "install") && cmd.Group != "backup" && cmd.Group != "update" {
+		if cmd.Group == "connector" && cmd.Action == "unbind" {
+			return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action, "local_only": control.Bool(args, "force")}, nil
+		}
 		return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action}, nil
 	}
 	switch cmd.Group {
@@ -288,7 +310,10 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		if cmd.Action == "search" || cmd.Action == "install" {
 			c := catalog.New(s.root)
 			if cmd.Action == "install" && s.workers != nil && !config.ExternalEngine(s.root) {
-				c.Activate = s.activateIntegration
+				c.BeginActivation = s.beginIntegrationActivation
+				c.Activate = func(a catalog.Activation) error {
+					return activatePublished(a.Context, a, s.client, s.restartIntegrationEngine)
+				}
 			}
 			return c.Do(ctx, cmd.Action, args)
 		}
@@ -298,6 +323,16 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "service":
 		return service.Run(ctx, s.client, cmd.Action, args)
 	case "connector":
+		if cmd.Action == "unbind" {
+			// Validate has checked the command envelope. Only pass connector options.
+			options := map[string]any{"force": control.Bool(args, "force")}
+			for _, key := range []string{"bridge_id", "binding_id"} {
+				if id, ok := args[key]; ok {
+					options[key] = id
+				}
+			}
+			args = options
+		}
 		if cmd.Action == "bind" && control.Str(args, "kind") != "seenzus" {
 			return nil, config.NewError(2, "kind", "Select the seenzus connector.")
 		}
@@ -359,7 +394,6 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		}
 		mgr := backup.New(s.root, s.templates, stop, start)
 		mgr.PrepareRestore = func(staging string) error {
-			// Never import a backup's update source, unattended policy or engine image.
 			current, err := config.Load(s.root)
 			if err != nil {
 				return err
@@ -370,7 +404,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 			if err = config.Update(staging, func(c *config.Settings) {
 				c.Listen = s.listen
-				c.Update, c.EngineImage = current.Update, current.EngineImage
+				keepOperatorChoices(c, current)
 				desiredRuntime(c, target)
 			}); err != nil {
 				return err
@@ -462,11 +496,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	args := map[string]any{}
 	if r.Method == http.MethodPost {
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-		if e := d.Decode(&args); e != nil || args == nil {
+		if group == "device" && action == "call" {
+			if !decodeCommand(w, d, &args) {
+				return
+			}
+		} else if e := d.Decode(&args); e != nil || args == nil {
 			fail(w, 2, 400, "request", "Expected a JSON object.")
 			return
-		}
-		if d.Decode(new(any)) != io.EOF {
+		} else if d.Decode(new(any)) != io.EOF {
 			fail(w, 2, 400, "request", "Expected one JSON object.")
 			return
 		}
@@ -527,6 +564,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
+	if (group == "connector" || group == "") && action == "status" && s.localSocket(r) {
+		ctx = seenzus.WithLocalDiagnostics(ctx)
+		ctx = seenzus.WithLocalBindingID(ctx)
+	}
 	if group == "connector" && action == "bind" {
 		ctx = s.pairingContext(ctx, principal{"local-admin", access.Admin}, "cli", "")
 	}
@@ -535,11 +576,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.audit.record("cli", cmd.Group, cmd.Action, e)
 	}
 	res, n := control.Result(data, e)
+	if note := s.searchNote(group, action, args, e); note != "" {
+		res.Warnings = []string{note}
+	}
 	status := map[int]int{0: 200, 1: 500, 2: 400, 3: 409, 4: 503}[n]
 	respond(w, res, n, status)
 	if group == "" && action == "down" && e == nil && !control.Bool(args, "dry_run") {
 		s.quit()
 	}
+}
+
+// keepOperatorChoices never imports a backup's update source, unattended
+// policy, engine image or choice of deferred integrations. It does not bring
+// back a suggestion that the user has seen or declined.
+func keepOperatorChoices(restored *config.Settings, current config.Settings) {
+	restored.Update, restored.EngineImage = current.Update, current.EngineImage
+	restored.OfferDeferred = current.OfferDeferred
+	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
+		restored.SeenzusTip = current.SeenzusTip
+	}
+}
+
+// searchNote explains a result list that leaves out a withheld integration.
+func (s *Server) searchNote(group, action string, args map[string]any, err error) string {
+	if err != nil || group != "integration" || action != "search" {
+		return ""
+	}
+	if note := availability.Search(s.root, control.Str(args, "query")); note != nil {
+		return note.Error()
+	}
+	return ""
 }
 
 func (s *Server) configurePublicURL() error {

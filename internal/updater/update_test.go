@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"errors"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 func fixture(t *testing.T) (*Manager, ed25519.PrivateKey) {
@@ -75,8 +77,80 @@ func signed(doc manifest, key ed25519.PrivateKey) proof {
 	return proof{raw, ed25519.Sign(key, raw)}
 }
 func document(url string, payload []byte) manifest {
-	return manifest{Version: "2.0.0", Channel: "stable", Targets: map[string]artifact{target: {URL: url, Size: int64(len(payload)), SHA: sum(payload)}}, NotesURL: "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v2.0.0", NotesSummary: "Release"}
+	return manifest{Version: "2.0.0", Channel: "stable", Targets: map[string]artifact{target: {URL: url, Size: int64(len(payload)), SHA: sum(payload)}}, NotesURL: "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v2.0.0", NotesSummary: "Release"}
 }
+func TestManualEngineOffer(t *testing.T) {
+	old := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = old }()
+	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("1", 64)
+	m, key := fixture(t)
+	body := header(runtime.GOOS, runtime.GOARCH)
+	var p proof
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest":
+			w.Write(p.Raw)
+		case "/manifest.sig":
+			w.Write(p.Signature)
+		case "/binary":
+			hits.Add(1)
+			w.Write(body)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer server.Close()
+	m.cfg.ManifestURL = server.URL + "/manifest"
+	m.cfg.AutoDownload = true
+	m.cfg.AutoApply = true
+	if err := config.Update(m.root, func(s *config.Settings) { s.Update = m.cfg }); err != nil {
+		t.Fatal(err)
+	}
+	m.transport = server.Client().Transport.(*http.Transport)
+	doc := document(server.URL+"/binary", body)
+	doc.EngineImage = engine.ReleaseEngine
+	p = signed(doc, key)
+	if err := m.Check(t.Context()); err != nil || hits.Load() != 1 || m.Status()["state"] != "ready" {
+		t.Fatal("matching pin", err)
+	}
+	doc.EngineImage = config.EngineRepository + "@sha256:" + strings.Repeat("2", 64)
+	p = signed(doc, key)
+	for _, download := range []bool{false, true} {
+		if err := m.check(t.Context(), download); err != nil {
+			t.Fatal(err)
+		}
+		view := m.Status()
+		if view["state"] != "available" || view["manual_install_required"] != true || view["staged_sha256"] != "" || view["notes_url"] != doc.NotesURL || hits.Load() != 1 {
+			t.Fatal("offered native update", view)
+		}
+	}
+	st, _ := m.snapshot()
+	st.Phase = "ready"
+	if err := m.save(st); err != nil {
+		t.Fatal(err)
+	}
+	if m.Status()["state"] == "ready" {
+		t.Fatal("trusted stale cache")
+	}
+	m.init()
+	if m.st.Phase != "available" {
+		t.Fatal("restarted with incompatible cached download", m.st.Phase)
+	}
+	m.mode = "native"
+	for _, args := range []map[string]any{{"dry_run": true}, {"yes": true}, {"engine": true, "yes": true}} {
+		_, err := m.Do(t.Context(), "apply", args)
+		var fault *config.Fault
+		if !errors.As(err, &fault) || fault.Code != "update_manual_install" {
+			t.Fatal(err)
+		}
+	}
+	var fault *config.Fault
+	if _, err := m.Do(t.Context(), "rollback", map[string]any{"dry_run": true}); !errors.As(err, &fault) || fault.Code != "update_no_backup" {
+		t.Fatal("rollback incorrectly gated", err)
+	}
+}
+
 func TestSignedCheck(t *testing.T) {
 	for _, mode := range []string{"good", "blocked", "replaced", "wrong-key", "signature", "downgrade", "equal", "invalid", "redirect", "too-large", "hash", "magic", "channel", "missing", "size", "bad-url", "notify", "manual", "tamper", "state-link", "stage-link", "pending-link", "receipt-link"} {
 		t.Run(mode, func(t *testing.T) {
@@ -255,7 +329,7 @@ func TestExistingInstallManifestRequests(t *testing.T) {
 	const mirror = "https://mirror.example.com/ota/stable/ota-manifest.json"
 	for _, tc := range []struct{ source, channel, want string }{
 		{config.DefaultManifest, "stable", config.DefaultManifest},
-		{config.DefaultManifest, "beta", "https://neuron-future.github.io/seenzus-gateway-ota/ota/beta/ota-manifest.json"},
+		{config.DefaultManifest, "beta", "https://neuron-future.github.io/seenzus-gateway-releases/ota/beta/ota-manifest.json"},
 		{mirror, "stable", mirror},
 		{mirror, "beta", mirror},
 	} {
@@ -295,11 +369,31 @@ type manifestTransport func(*http.Request) (*http.Response, error)
 
 func (f manifestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestLegacyManifestRequests(t *testing.T) {
+	const old = "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json"
+	for _, tc := range []struct{ url, channel, want string }{
+		{old, "stable", config.DefaultManifest},
+		{old, "beta", strings.Replace(config.DefaultManifest, "/stable/", "/beta/", 1)},
+		{old + ".custom", "beta", old + ".custom"},
+		{"https://updates.example.org/stable/channel", "beta", "https://updates.example.org/stable/channel"},
+	} {
+		var got []string
+		m := Manager{transport: &http.Transport{}}
+		m.transport.RegisterProtocol("https", manifestTransport(func(r *http.Request) (*http.Response, error) {
+			got = append(got, r.URL.String())
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data"))}, nil
+		}))
+		if _, err := m.fetch(t.Context(), config.UpdateSettings{ManifestURL: tc.url, Channel: tc.channel}); err != nil || len(got) != 2 || got[0] != tc.want || got[1] != tc.want+".sig" {
+			t.Fatal(got, err)
+		}
+	}
+}
+
 func TestPublicDistribution(t *testing.T) {
-	if config.DefaultUpdate().ManifestURL != "https://neuron-future.github.io/seenzus-gateway-ota/ota/stable/ota-manifest.json" {
+	if config.DefaultUpdate().ManifestURL != "https://neuron-future.github.io/seenzus-gateway-releases/ota/stable/ota-manifest.json" {
 		t.Fatal("unexpected distribution origin")
 	}
-	const releases = "https://github.com/neuron-future/seenzus-gateway-ota/releases"
+	const releases = "https://github.com/neuron-future/seenzus-gateway-releases/releases"
 	for _, url := range []string{releases, releases + "/tag/v0.3.0"} {
 		if safeNotes(url) != url {
 			t.Fatal(url)
@@ -323,7 +417,7 @@ func TestPolicy(t *testing.T) {
 	if !newer("1.10.0", "1.9.9999") {
 		t.Fatal("numeric order")
 	}
-	for _, s := range []string{"javascript:alert(1)", "https://github.com@x.invalid/", "https://github.com/neuron-future/seenzus-gateway-ota/releases/../x", "https://github.com/neuron-future/seenzus-gateway-ota/releases/\n"} {
+	for _, s := range []string{"javascript:alert(1)", "https://github.com@x.invalid/", "https://github.com/neuron-future/seenzus-gateway-releases/releases/../x", "https://github.com/neuron-future/seenzus-gateway-releases/releases/\n"} {
 		if safeNotes(s) != "" {
 			t.Fatal(s)
 		}

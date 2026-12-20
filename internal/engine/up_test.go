@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 	up := filepath.Join(dir, "up")
 	switch args[0] {
 	case "compose":
+		if os.Getenv("UV_INDEX_URL") != "https://packages.example.invalid/simple" {
+			os.Exit(1)
+		}
 		if !slices.Equal(args[len(args)-2:], []string{"up", "--detach"}) ||
 			!slices.Contains(args, filepath.Join(dir, "compose.zigbee2mqtt.yml")) || os.WriteFile(up, nil, 0600) != nil {
 			os.Exit(1)
@@ -68,6 +71,8 @@ func TestUpInvalidatesCompanions(t *testing.T) {
 			}
 			t.Setenv("PATH", dir)
 			t.Setenv("SEENZUS_GATEWAY_TEST_UP_DIR", dir)
+			t.Setenv("SEENZUS_GATEWAY_UV_INDEX_URL", "https://packages.example.invalid/simple")
+			t.Setenv("UV_INDEX_URL", "https://pypi.org/simple")
 			t.Setenv("SEENZUS_GATEWAY_TEST_UP_STATE", state)
 			t.Setenv("GORACE", "atexit_sleep_ms=0")
 			if bin, err := engine.DockerPath(); err != nil || !strings.EqualFold(bin, stub) {

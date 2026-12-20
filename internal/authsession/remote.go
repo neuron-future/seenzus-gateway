@@ -13,6 +13,8 @@ import (
 	"unicode/utf16"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
+	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
 )
@@ -57,14 +59,14 @@ func (m *Manager) remoteFor(binding context.Context, owner string) *session {
 	return nil
 }
 
-func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*session, error) {
+func (m *Manager) remoteStart(binding context.Context, owner, domain, lang string) (*session, error) {
 	id, err := config.Random()
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed || len(m.sessions) >= 128 || binding.Err() != nil {
+		m.mu.Unlock()
 		return nil, missing()
 	}
 	count := 0
@@ -74,11 +76,14 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*s
 		}
 	}
 	if count >= 16 {
+		m.mu.Unlock()
 		return nil, missing()
 	}
 	limit := time.Now().Add(m.ttl)
 	life, cancel := context.WithDeadline(binding, limit)
-	lang := m.DefaultLanguage
+	if lang == "" {
+		lang = m.DefaultLanguage
+	}
 	if lang == "" {
 		lang = "en"
 	}
@@ -91,10 +96,12 @@ func (m *Manager) remoteStart(binding context.Context, owner, domain string) (*s
 		return fn()
 	}
 	if life.Err() != nil {
+		m.mu.Unlock()
 		cancel()
 		return nil, missing()
 	}
 	m.sessions[id] = s
+	m.mu.Unlock()
 	access.RegisterBindingBarrier(life, s.remote.clearInputs)
 	context.AfterFunc(life, func() { m.expireRemote(s) })
 	return s, nil
@@ -107,7 +114,11 @@ func (m *Manager) expireRemote(s *session) {
 	// derive the receipt from the immutable deadline and last revision.
 	keep := s.ctx.Err() == context.DeadlineExceeded && s.remote.binding.Err() == nil
 	if keep {
-		m.remoteChanged()
+		m.mu.Lock()
+		if m.sessions[s.id] == s {
+			m.remoteChanged()
+		}
+		m.mu.Unlock()
 	}
 	m.backgroundGate.Lock()
 	defer m.backgroundGate.Unlock()
@@ -118,12 +129,14 @@ func (m *Manager) expireRemote(s *session) {
 	}
 	s.timerMu.Unlock()
 	m.expiredView(s)
-	if keep {
+	m.mu.Lock()
+	if keep && m.sessions[s.id] == s {
 		v := s.remoteSnapshot(remoteFailure("expired"), s.view.Revision)
 		s.remote.snapshot.Store(&v)
 	} else {
 		s.remote.snapshot.Store(nil)
 	}
+	m.mu.Unlock()
 	m.release(s)
 	m.mu.Lock()
 	if remaining := time.Until(s.limit.Add(time.Minute)); keep && remaining > 0 && !m.closed && m.sessions[s.id] == s {
@@ -140,13 +153,63 @@ func (m *Manager) expireRemote(s *session) {
 	m.mu.Unlock()
 }
 
-// The caller serializes mutations with the daemon gate. A stale submission
-// cannot enqueue a second job. All background work rechecks binding lifetime.
+// Detach before signalling cancellation. The lifetime callback owns flow
+// cleanup under backgroundGate, which may still be held by the cancelled job.
+func (m *Manager) cancelRemote(s *session, owner string, body object) (object, error) {
+	if owner == "" || body["owner"] != owner {
+		return nil, invalid()
+	}
+	id, specified := body["sessionId"]
+	if specified {
+		if len(body) != 2 || !validID.MatchString(stringAt(body, "sessionId")) {
+			return nil, invalid()
+		}
+	} else if len(body) != 1 {
+		return nil, invalid()
+	}
+	if s == nil || specified && id != s.id {
+		return object{"cancelled": false}, nil
+	}
+	m.mu.Lock()
+	if m.sessions[s.id] != s {
+		m.mu.Unlock()
+		return object{"cancelled": false}, nil
+	}
+	delete(m.sessions, s.id)
+	snap := s.remote.snapshot.Swap(nil)
+	active := s.ctx.Err() == nil && !s.remoteExpired()
+	if snap != nil {
+		kind := mapAt((*snap)["step"])["kind"]
+		active = active && kind != "done" && kind != "failed"
+	}
+	m.mu.Unlock()
+
+	s.cancel()
+	s.remote.clearInputs()
+	s.timerMu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.timerMu.Unlock()
+	m.remoteChanged()
+	return object{"cancelled": active}, nil
+}
+
+// Only short-lived commands serialize here. Status and cancellation never
+// have to wait on a background operation holding the session lock.
 func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string, body object) (object, error) {
+	if action != "status" {
+		m.remoteMu.Lock()
+		defer m.remoteMu.Unlock()
+	}
 	if ctx.Err() != nil || binding.Err() != nil {
 		return nil, missing()
 	}
 	s := m.remoteFor(binding, owner)
+	if action == "cancel" {
+		return m.cancelRemote(s, owner, body)
+	}
 	if action == "status" {
 		if len(body) != 1 {
 			return nil, invalid()
@@ -168,7 +231,15 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 	}
 	if action == "start" {
 		domain := stringAt(body, "domain")
-		if len(body) != 2 || !domainID.MatchString(domain) {
+		if body["owner"] != owner || !domainID.MatchString(domain) {
+			return nil, invalid()
+		}
+		lang := stringAt(body, "language")
+		if _, present := body["language"]; present {
+			if len(body) != 3 || (lang != "zh-Hans" && lang != "en") {
+				return nil, invalid()
+			}
+		} else if len(body) != 2 {
 			return nil, invalid()
 		}
 		if s != nil && s.remoteExpired() {
@@ -185,25 +256,30 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 			kind := mapAt((*snap)["step"])["kind"]
 			if kind != "done" && kind != "failed" {
 				if domain != s.req.Domain {
-					return nil, invalid()
+					return nil, config.NewError(3, "authorization_conflict", "An authorization session is active for another integration.")
 				}
 				return *snap, nil
 			}
 			s.cancel()
 		}
 		var err error
-		s, err = m.remoteStart(binding, owner, domain)
+		s, err = m.remoteStart(binding, owner, domain, lang)
 		if err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
 		defer m.release(s)
+		if err := availability.Check(m.root, domain); err != nil {
+			return m.refuseRemote(s, err), nil
+		}
 		return m.scheduleRemote(s, Input{Action: "start"}), nil
 	}
 	if s == nil || len(body) != 5 || (action != "submit" && action != "callback") {
 		return nil, invalid()
 	}
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return nil, invalid()
+	}
 	defer m.release(s)
 	v := s.remote.snapshot.Load()
 	if v == nil || s.ctx.Err() != nil || s.remoteExpired() || body["sessionId"] != s.id || body["revision"] != float64(s.view.Revision) || body["stepId"] != (*v)["stepId"] {
@@ -240,6 +316,20 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 	}
 	s.view.Revision++
 	return m.scheduleRemote(s, in), nil
+}
+
+// The peer accepts a closed set of failure codes. Use the closest one and let
+// the detail name the actual reason.
+func (m *Manager) refuseRemote(s *session, reason error) object {
+	s.fail("unsupported_step")
+	s.view.Revision++
+	s.view.State = "failed"
+	step := remoteFailure("unsupported_step")
+	step["detail"] = reason.Error()
+	v := m.remotePublish(s, step)
+	m.cleanup(s)
+	m.publish(s)
+	return v
 }
 
 func (m *Manager) scheduleRemote(s *session, in Input) object {
@@ -286,8 +376,14 @@ func (m *Manager) remotePublish(s *session, step object) object {
 		s.fail("unsupported_step")
 		v = s.remoteSnapshot(remoteFailure("unsupported_step"), s.view.Revision)
 	}
-	s.remote.snapshot.Store(&v)
-	m.remoteChanged()
+	// Serialize publication with detachment so a late worker cannot restore
+	// a dismissed card or signal a change for a replacement session.
+	m.mu.Lock()
+	if m.sessions[s.id] == s && s.ctx.Err() == nil {
+		s.remote.snapshot.Store(&v)
+		m.remoteChanged()
+	}
+	m.mu.Unlock()
 	return v
 }
 
@@ -311,8 +407,12 @@ func (s *session) remoteStep() object {
 		return object{"kind": "waiting"}
 	case "license", "xiaomi_login":
 		if v.License != nil && !s.remote.approved {
-			text := strings.TrimSpace(v.License.Notice + "\n" + v.License.Text)
-			if text != "" && len(utf16.Encode([]rune(text))) <= 16000 && !s.remote.echoesInput(text) {
+			notice := s.local(catalog.LicenseNotice, "安装前请先阅读下方原始上游许可条款。")
+			if v.License.Noncommercial {
+				notice = s.local(catalog.NoncommercialNotice, "此集成包含非商业或仅限个人使用限制，请先阅读下方原始许可条款。")
+			}
+			text := notice + "\n" + v.License.Text
+			if v.License.Text != "" && len(utf16.Encode([]rune(text))) <= 16000 && !s.remote.echoesInput(text) {
 				return object{"kind": "license", "text": text}
 			}
 		} else if v.Stage == "xiaomi_login" {

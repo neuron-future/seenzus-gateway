@@ -77,7 +77,7 @@ export function Dashboard({
     hasUpdate =
       update?.latest_version &&
       ((update.mode === "native" && update.state === "ready") ||
-        (update.mode === "notify_only" && update.state === "available")),
+        ((update.mode === "notify_only" || update.manual_install_required) && update.state === "available")),
     services = status?.services || [],
     accounts = (status?.integrations || []).map((a) => {
       const owner = a.managed_by_service ||
@@ -105,6 +105,10 @@ export function Dashboard({
             if (c.signal.aborted) return;
             poolReady = !!value.pool?.ready;
             setStatus(value);
+            setConfirm((item) => item?.localUnbind &&
+              (!value.connector?.bound || value.connector.bridge_id !== item.localUnbind.bridgeID ||
+                value.connector.binding_id !== item.localUnbind.bindingID)
+              ? null : item);
           })
           .catch((e) => {
             if (!c.signal.aborted) statusError = message(e);
@@ -527,7 +531,7 @@ export function Dashboard({
           }}
         />
       )}{" "}
-      {confirm && <Confirm item={confirm} close={() => setConfirm(null)} />}
+      {confirm && <Confirm item={confirm} close={() => setConfirm((item) => item === confirm ? null : item)} />}
     </div>
   );
 }

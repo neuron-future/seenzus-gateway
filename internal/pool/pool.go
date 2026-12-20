@@ -42,6 +42,7 @@ type Entity struct {
 	LastUpdated string `json:"last_updated,omitempty"`
 	registryID  string
 	indirect    bool
+	risk        risk
 	track       string
 }
 type Device struct {
@@ -70,6 +71,7 @@ type dataset struct {
 	version  string
 }
 type Snapshot struct {
+	Generation    uint64 `json:"-"` // Changes on invalidation, not ordinary state updates.
 	Ready         bool
 	Devices       []Device
 	EngineVersion string
@@ -202,6 +204,7 @@ func build(registry, devices, configs, states any, version string) dataset {
 	dr := index(entries(devices), "id")
 	cr := index(entries(configs), "entry_id")
 	sr := index(entries(states), "entity_id")
+	risks := deviceRisks(registry, sr)
 	sources := map[string]Source{}
 	for id, c := range cr {
 		domain := str(c["domain"])
@@ -231,6 +234,7 @@ func build(registry, devices, configs, states any, version string) dataset {
 		e := Entity{ID: id, registryID: str(r["id"]), StableID: first(str(r["id"]), str(r["unique_id"])), DeviceID: did, Domain: strings.SplitN(id, ".", 2)[0], Source: src, AreaID: first(str(r["area_id"]), str(d["area_id"]))}
 		e.MainFeature = r["has_entity_name"] == true && r["name"] == nil
 		e = withState(e, s)
+		e.risk = entityRisk(risks[did], r, d, s)
 		e.Name = first(str(r["name"]), str(r["original_name"]), str(e.Attributes["friendly_name"]), id)
 		data.entities[id] = e
 		dev, ok := data.devices[did]
@@ -269,10 +273,13 @@ func withState(e Entity, s object) Entity {
 	e.Available = e.State != "unavailable"
 	raw := obj(s["attributes"])
 	e.Attributes = cleanAttrs(raw)
-	_, group := raw["entity_id"]
-	_, children := raw["children"]
-	_, members := raw["group_members"]
-	e.indirect = group || children || members
+	e.indirect = false
+	for _, key := range []string{"entity_id", "entity_ids", "children", "group_members", "members"} {
+		if _, present := raw[key]; present {
+			e.indirect = true
+			break
+		}
+	}
 	e.track = ""
 	if track := str(raw["media_content_id"]); track != "" {
 		sum := sha256.Sum256([]byte(track))
@@ -527,7 +534,7 @@ func (p *Pool) RestartBarrier() func(context.Context) error {
 func (p *Pool) View() (Snapshot, <-chan struct{}) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	v := Snapshot{Ready: p.ready, EngineVersion: p.data.version, Devices: []Device{}}
+	v := Snapshot{Generation: p.generation, Ready: p.ready, EngineVersion: p.data.version, Devices: []Device{}}
 	if p.ready {
 		for _, d := range p.data.devices {
 			v.Devices = append(v.Devices, d)

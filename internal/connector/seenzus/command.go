@@ -6,15 +6,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type command struct {
 	Method, Path, MsgID, OperationKey string
 	Body                              object
+	Person, Ambiguous                 bool
 }
 
 func parseCommand(topicID string, raw []byte) (command, bool) {
@@ -29,10 +33,13 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		return command{}, false
 	}
 	if path, ok := v["path"].(string); ok && strings.HasPrefix(path, gatewayPrefix) {
-		// Unmarshal silently replaces lone surrogate escapes. Validate the
-		// original bytes before forwarding operator input to the gateway.
-		if (path == gatewayPrefix+"auth/submit" || path == gatewayPrefix+"auth/callback") && !jsontext.Value(raw).IsValid() {
-			return command{}, false
+		// Unmarshal merges duplicate names and replaces lone surrogate escapes.
+		// Check the original bytes before forwarding operator input.
+		switch path {
+		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel", gatewayPrefix + "lan/grant":
+			if !jsontext.Value(raw).IsValid() {
+				return command{}, false
+			}
 		}
 		if len(v) != 4 || v["msgId"] != topicID || (v["method"] != "GET" && v["method"] != "POST") || obj(v["body"]) == nil || len(path) > 128 {
 			return command{}, false
@@ -49,7 +56,12 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 	if !segment.MatchString(id) {
 		return command{}, false
 	}
-	c := command{strings.ToUpper(first(str(v["method"]), "GET")), first(str(v["path"]), "/"), id, strings.TrimSpace(str(v["operationKey"])), obj(v["body"])}
+	c := command{
+		Method: strings.ToUpper(first(str(v["method"]), "GET")), Path: first(str(v["path"]), "/"),
+		MsgID: id, OperationKey: strings.TrimSpace(str(v["operationKey"])), Body: obj(v["body"]),
+		Ambiguous: !jsontext.Value(raw).IsValid(),
+	}
+	c.Person = !c.Ambiguous && directMark(v, "msgId", "correlationId", "method", "path", "operationKey", "body")
 	if len(c.OperationKey) > 512 || len(c.Path) > 512 {
 		return command{}, false
 	}
@@ -81,9 +93,46 @@ func digest(v any) string {
 
 type response struct {
 	outcome
-	states   []pool.Entity
-	catalog  object
-	revision <-chan struct{}
+	states            []pool.Entity
+	stateGeneration   uint64
+	fullSnapshotReady bool
+	fullSnapshot      stateSnapshot
+	catalog           object
+	catalogSnapshot   poolView
+}
+
+// The service sets this envelope field only when the user pressed the control in
+// the seenzus interface. It sits beside method and path, where no action
+// argument can reach it. Anything else, or nothing, means an agent.
+const initiatorField = "initiator"
+const initiatorUser = "user_direct"
+
+// Unknown envelope fields may carry a second selector or scene context.
+// Retain ordinary controls, but never infer a manual press in that case.
+func directMark(fields object, allowed ...string) bool {
+	if fields[initiatorField] != initiatorUser {
+		return false
+	}
+	for key := range fields {
+		if key != initiatorField && !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// A host can opt a custom environment into gateway management. That does
+// not make it an official issuer of user gestures.
+func officialIssuer(b Binding) bool {
+	return environments[b.Environment] != "" && trustedGateway(b)
+}
+
+func manualRefusal(err error) bool {
+	var f *config.Fault
+	return errors.As(err, &f) && f.Code == pool.ManualCode
+}
+func manualOnly() response {
+	return response{outcome: outcome{Status: 403, Error: pool.ManualCode, Data: object{"message": pool.ManualMessage}}}
 }
 
 func denied(status int, reason string) response {
@@ -106,7 +155,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return response{outcome: outcome{Status: 202}}
 	}
 	path := strings.TrimSuffix(req.Path, "/")
-	s, revision := c.pool.View()
+	s := captureView(c.pool)
 	if req.Method == "POST" && path == "/api/template" {
 		return denied(403, "Template rendering disabled by bridge security policy")
 	}
@@ -114,18 +163,31 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return denied(403, "Events unavailable for device-scoped bridges")
 	}
 	if req.Method == "POST" && strings.HasPrefix(path, "/api/services/") {
+		// A repeated body or selector might otherwise leave only the
+		// ordinary target after JSON decoding.
+		if req.Ambiguous {
+			return manualOnly()
+		}
 		parts := strings.Split(strings.TrimPrefix(path, "/api/services/"), "/")
 		if len(parts) != 2 {
 			return denied(404, "Endpoint unavailable")
 		}
-		allowed, _ := pool.Services()[parts[0]].(object)
-		if _, ok := allowed[parts[1]]; !ok {
+		// A user gesture can only attest to one explicit control. Pass
+		// ordinary batches through the same policy as an unmarked request.
+		person := req.Person && officialIssuer(b) && pool.SingleControlTarget(parts[0], req.Body["entity_id"])
+		if err := pool.CheckService(parts[0], parts[1], req.Body, person); err != nil {
+			if manualRefusal(err) {
+				return manualOnly()
+			}
 			return denied(403, "Service blocked by bridge security policy")
 		}
 		if !s.Ready {
 			return denied(503, "Device pool unavailable")
 		}
-		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body)
+		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body, person)
+		if manualRefusal(e) {
+			return manualOnly()
+		}
 		if e != nil {
 			return denied(403, "Service or target outside the device pool")
 		}
@@ -135,16 +197,30 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		}
 		value, e := execute(ctx)
 		var r response
-		if e != nil {
+		if manualRefusal(e) {
+			r = manualOnly()
+		} else if e != nil {
 			r = denied(503, "Service execution could not be confirmed")
 		} else {
 			r = response{outcome: outcome{Status: 200, Data: []any{}}}
+			// A service can finish across a rebuild. Keep the confirmed
+			// result, but never project its rows onto a replacement pool.
+			v, _ := c.pool.View()
 			rows, _ := obj(value)["states"].([]map[string]any)
+			if !v.Ready || v.Generation != s.Generation {
+				rows = nil
+			}
+			r.stateGeneration = v.Generation
 			for _, row := range rows {
-				raw, err := c.pool.Do(ctx, "get", object{"id": str(row["entity_id"])})
-				if entity, ok := raw.(pool.Entity); ok && err == nil {
+				if entity, ok := snapshotMember(v, str(row["entity_id"])); ok {
 					entity.State = str(row["state"])
 					entity.Attributes = obj(row["attributes"])
+					if changed := str(row["last_changed"]); changed != "" {
+						entity.LastChanged = changed
+					}
+					// Only the service observation can date this state. The
+					// cached entity may still describe an earlier event.
+					entity.LastUpdated = str(row["last_updated"])
 					entity.Available = entity.State != "unavailable"
 					r.states = append(r.states, entity)
 				}
@@ -171,8 +247,8 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 	case "/api/services":
 		data = pool.Services()
 	case "/api/seenzus/device-catalog", "/api/seenzus/devices":
-		cat := catalog(b, s, "command", req.MsgID)
-		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, revision: revision}
+		cat := catalog(b, s.Snapshot, "command", req.MsgID)
+		return response{outcome: outcome{Status: 200, Data: cat}, catalog: cat, catalogSnapshot: s}
 	case "/api/states":
 		rows := []object{}
 		for _, d := range s.Devices {
@@ -181,18 +257,17 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 				touched = append(touched, e)
 			}
 		}
-		data = rows
+		return response{outcome: outcome{Status: 200, Data: rows}, fullSnapshotReady: true, fullSnapshot: s.states(touched)}
 	default:
 		if !strings.HasPrefix(path, "/api/states/") {
 			return denied(404, "Endpoint unavailable")
 		}
-		raw, err := c.pool.Do(ctx, "get", object{"id": strings.TrimPrefix(path, "/api/states/")})
-		e, ok := raw.(pool.Entity)
-		if err != nil || !ok {
+		e, ok := snapshotMember(s.Snapshot, strings.TrimPrefix(path, "/api/states/"))
+		if !ok {
 			return denied(404, "Entity not found")
 		}
 		data = e.WireState()
 		touched = []pool.Entity{e}
 	}
-	return response{outcome: outcome{Status: 200, Data: data}, states: touched}
+	return response{outcome: outcome{Status: 200, Data: data}, states: touched, stateGeneration: s.Generation}
 }

@@ -3,10 +3,12 @@ param(
     [Parameter(ParameterSetName='Local')][string] $BinaryPath,
     [Parameter(ParameterSetName='Remote', Mandatory)][string] $ReleaseUrl,
     [string] $EngineImage,
+    [ValidatePattern('\Asha256:[a-f0-9]{64}\z')][string] $RetainLocalId,
     [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string] $Sha256,
     [ValidateSet('auto','task','service')][string] $Mode = 'auto',
     [ValidateSet('codex','claude','agy','cursor','all')][string] $Client,
-    [switch] $ReadOnly, [switch] $NoHosts, [switch] $DryRun
+    [switch] $ReadOnly, [switch] $NoHosts, [switch] $DryRun,
+    [string] $CurrentPackage
 )
 $ErrorActionPreference = 'Stop'
 function Assert-SeenzusGatewayPrivilegedFile([string] $Path) {
@@ -46,6 +48,13 @@ if ($Client -and $Mode -eq 'service') { throw '系统服务和个人 Agent 请�
 $download = $null
 $locked = $null
 $package = Split-Path -Parent $PSScriptRoot
+if ((Test-Path -LiteralPath (Join-Path $package 'engine-image.txt')) -or
+    (Test-Path -LiteralPath (Join-Path $package 'engine-debian-packages.tsv'))) {
+    if ($ReleaseUrl -or $BinaryPath) { throw 'Use only the binary in the verified package.' }
+}
+$oldCurrentPackage = $env:SEENZUS_GATEWAY_CURRENT_PACKAGE
+$oldRetainId = $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID
+$oldInstallEngine = $env:SEENZUS_GATEWAY_INSTALL_ENGINE
 try {
     if ($PSCmdlet.ParameterSetName -eq 'Remote') {
         if (!$Sha256 -or $ReleaseUrl -cnotmatch '\Ahttps://github\.com/[\w-]+/[\w.-]+/releases/download/[\w.-]+/seenzus-gateway-windows-amd64\.exe\z') {
@@ -66,7 +75,8 @@ try {
         if ($checks.Count -ne 1 -or $checks[0] -cnotmatch '\A([0-9a-f]{64})  seenzus-gateway\.exe\z') {
             throw '找不到有效的发布包校验值。使用本地构建产物请显式指定 -BinaryPath。'
         }
-        if (!$Sha256) { $Sha256 = $Matches[1] }
+        if ($Sha256 -and $Sha256 -ine $Matches[1]) { throw 'Conflicting binary checksum.' }
+        $Sha256 = $Matches[1]
     }
     $file = Get-Item -LiteralPath $BinaryPath
     if ($file -isnot [IO.FileInfo] -or $file.Extension -ine '.exe' -or
@@ -79,6 +89,23 @@ try {
     if ($Sha256 -and (Get-FileHash -Algorithm SHA256 -InputStream $locked).Hash -ine $Sha256) {
         throw 'SHA-256 不匹配，安装已终止。'
     }
+    $refFile = Join-Path $package 'engine-image.txt'
+    $pinnedPackage = Test-Path -LiteralPath $refFile
+    if ($pinnedPackage) {
+        Assert-SeenzusGatewayPrivilegedFile $refFile
+        $item = Get-Item -LiteralPath $refFile -Force
+        if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid engine reference file.' }
+        $pin = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($refFile))
+        if ($pin -cnotmatch '\Aghcr\.io/neuron-future/seenzus-gateway-engine@sha256:[a-f0-9]{64}\n\z') { throw 'Invalid engine pin.' }
+        $pin = $pin.TrimEnd([char]10)
+        if ($EngineImage -and $EngineImage -cne $pin) { throw 'Explicit engine conflicts with package.' }
+        $EngineImage = $pin
+    } elseif (Test-Path -LiteralPath (Join-Path $package 'engine-debian-packages.tsv')) { throw 'Missing engine pin. Restore the verified ZIP.' }
+    $env:SEENZUS_GATEWAY_INSTALL_ENGINE = if ($pinnedPackage) { $EngineImage } else { $null }
+    if ($RetainLocalId -and (!$pinnedPackage -or $Mode -ne 'task')) { throw 'Retaining the original local engine requires a signed personal task package.' }
+    if ($CurrentPackage -and !$RetainLocalId) { throw 'Current package requires the original retained ID.' }
+    $env:SEENZUS_GATEWAY_CURRENT_PACKAGE = $CurrentPackage
+    $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID = $RetainLocalId
     $options = @('install','--mode',$Mode.ToLowerInvariant(),'--yes','--json')
     if ($NoHosts) { $options += '--no-hosts' }
     if ($DryRun) {
@@ -92,7 +119,7 @@ try {
         }
         return
     }
-    if ($Mode -eq 'auto') {
+    if ($Mode -eq 'auto' -or !$pinnedPackage) {
         $preview = & $exe @options --dry-run
         if ($LASTEXITCODE) { throw '无法确定启动方式。' }
         $Mode = ($preview | ConvertFrom-Json).data.mode
@@ -103,59 +130,51 @@ try {
     }
     if ($Mode -eq 'service') {
         if (!$elevated) { throw '系统服务需要使用管理员终端和权限受保护的本地发布包。' }
-        $refFile = Join-Path $package 'engine-image.txt'
-        if (!$EngineImage -and (Test-Path -LiteralPath $refFile)) {
-            Assert-SeenzusGatewayPrivilegedFile $refFile
-            $EngineImage = [IO.File]::ReadAllText($refFile).TrimEnd([char[]]"`r`n")
-        }
         if ($EngineImage -and $EngineImage -cnotmatch '\Aghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}\z') {
             throw '需要包含可信 SHA-256 摘要的 GHCR 引擎引用。'
         }
         # Docker, Compose and image preparation run under the service account.
     } else {
         if ($elevated) { throw '个人任务安装请使用普通用户终端。' }
-        $locations = @(
-            (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Docker\Docker\resources\bin\docker.exe')
-        )
-        $locations += Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DockerDesktop\resources\bin\docker.exe'
-        $docker = $locations | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if (!$docker) {
-            $docker = (Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-        }
-        if (!$docker) { throw '请安装 Docker Desktop。' }
-        & $docker info --format '{{.ServerVersion}}' | Out-Null
-        if ($LASTEXITCODE) { throw '请先启动 Docker。' }
-        & $docker compose version | Out-Null
-        if ($LASTEXITCODE) { throw '请安装 Docker Compose。' }
-        $engine = 'seenzus-gateway-engine:2026.12.1'
-        $localImage = & $docker image ls --quiet $engine
-        if ($LASTEXITCODE) { throw '无法查询本地镜像。' }
-        if (!$localImage) {
-            $refFile = Join-Path $package 'engine-image.txt'
-            if (!$EngineImage -and (Test-Path -LiteralPath $refFile)) {
-                $EngineImage = [IO.File]::ReadAllText($refFile).TrimEnd([char[]]"`r`n")
-                if (!$EngineImage) { throw '引擎镜像引用为空。' }
+        if (!$pinnedPackage) {
+            $locations = @(
+                (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Docker\Docker\resources\bin\docker.exe')
+            )
+            $locations += Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DockerDesktop\resources\bin\docker.exe'
+            $docker = $locations | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (!$docker) {
+                $docker = (Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
             }
-            if ($EngineImage) {
-                if ($EngineImage -cnotmatch '\Aghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}\z') {
-                    throw '需要包含可信 SHA-256 摘要的 GHCR 引擎引用。'
-                }
-                & $docker pull $EngineImage
-                if ($LASTEXITCODE) { throw '引擎镜像拉取失败。' }
-                $refs = & $docker image inspect --format '{{json .RepoDigests}}' $EngineImage
-                if ($LASTEXITCODE -or ($refs | ConvertFrom-Json) -cnotcontains $EngineImage) { throw '引擎镜像摘要不匹配。' }
-                & $docker image tag $EngineImage $engine
-                if ($LASTEXITCODE) { throw '无法标记引擎镜像。' }
-            } elseif (!$ReleaseUrl -and (Test-Path -LiteralPath (Join-Path $package 'engine\Dockerfile') -PathType Leaf)) {
-                & $docker build -t $engine -f (Join-Path $package 'engine\Dockerfile') $package
-                if ($LASTEXITCODE) { throw '引擎构建失败。' }
-            } else { throw '请使用完整发布包，或使用 -EngineImage 指定可信引擎摘要。' }
+            if (!$docker) { throw '请安装 Docker Desktop。' }
+            & $docker info --format '{{.ServerVersion}}' | Out-Null
+            if ($LASTEXITCODE) { throw '请先启动 Docker。' }
+            & $docker compose version | Out-Null
+            if ($LASTEXITCODE) { throw '请安装 Docker Compose。' }
+            $engine = 'seenzus-gateway-engine:2026.12.1'
+            $localImage = & $docker image ls --quiet $engine
+            if ($LASTEXITCODE) { throw '无法查询本地镜像。' }
+            if (!$localImage) {
+                if ($EngineImage) {
+                    if ($EngineImage -cnotmatch '\Aghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}\z') {
+                        throw '需要包含可信 SHA-256 摘要的 GHCR 引擎引用。'
+                    }
+                    & $docker pull $EngineImage
+                    if ($LASTEXITCODE) { throw '引擎镜像拉取失败。' }
+                    $refs = & $docker image inspect --format '{{json .RepoDigests}}' $EngineImage
+                    if ($LASTEXITCODE -or ($refs | ConvertFrom-Json) -cnotcontains $EngineImage) { throw '引擎镜像摘要不匹配。' }
+                    & $docker image tag $EngineImage $engine
+                    if ($LASTEXITCODE) { throw '无法标记引擎镜像。' }
+                } elseif (!$ReleaseUrl -and (Test-Path -LiteralPath (Join-Path $package 'engine\Dockerfile') -PathType Leaf)) {
+                    & $docker build -t $engine -f (Join-Path $package 'engine\Dockerfile') $package
+                    if ($LASTEXITCODE) { throw '引擎构建失败。' }
+                } else { throw '请使用完整发布包，或使用 -EngineImage 指定可信引擎摘要。' }
+            }
+            & $docker image inspect $engine --format '{{.Id}}' | Out-Null
+            if ($LASTEXITCODE) { throw '引擎镜像校验失败。' }
         }
-        & $docker image inspect $engine --format '{{.Id}}' | Out-Null
-        if ($LASTEXITCODE) { throw '引擎镜像校验失败。' }
     }
     if (!$NoHosts) {
-        Write-Host '将检查小米登录所需的本机回环映射。需要修改 hosts 时，Windows 可能会请求一次管理员确认。'
+        Write-Host '将检查部分授权登录所需的本机回环映射。需要修改 hosts 时，Windows 可能会请求一次管理员确认。'
     }
     $oldRef = $env:SEENZUS_GATEWAY_SERVICE_ENGINE
     try {
@@ -199,6 +218,9 @@ try {
     Write-Host "seenzus-gateway 已就绪。仪表盘 $dashboard"
     Write-Host '卸载请使用同一目录中的 uninstall.ps1 -Yes，并沿用安装时的 -Mode 和 -Client。默认保留数据。'
 } finally {
+    $env:SEENZUS_GATEWAY_CURRENT_PACKAGE = $oldCurrentPackage
+    $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID = $oldRetainId
+    $env:SEENZUS_GATEWAY_INSTALL_ENGINE = $oldInstallEngine
     if ($locked) { $locked.Dispose() }
     if ($download -and (Test-Path -LiteralPath $download)) { Remove-Item -LiteralPath $download }
 }

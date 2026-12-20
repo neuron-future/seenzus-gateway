@@ -12,19 +12,22 @@ import (
 	"strings"
 
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
 )
 
 type License struct {
-	SHA        string `json:"license_sha256,omitempty"`
-	Repository string `json:"repository"`
-	Commit     string `json:"commit"`
-	License    string `json:"license"`
-	URL        string `json:"license_url"`
-	Text       string `json:"license_text"`
-	Notice     string `json:"noncommercial_notice,omitempty"`
+	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
+	SHA           string `json:"license_sha256,omitempty"`
+	Repository    string `json:"repository"`
+	Commit        string `json:"commit"`
+	License       string `json:"license"`
+	URL           string `json:"license_url"`
+	Text          string `json:"license_text"`
+	Notice        string `json:"noncommercial_notice,omitempty"`
+	Noncommercial bool   `json:"-"`
 }
 type object = map[string]any
 
@@ -97,6 +100,12 @@ func (m *Manager) advance(ctx context.Context, s *session, in Input) error {
 			return m.install(ctx, s, false)
 		} else {
 			value, e := m.call(ctx, "integration", "search", object{"query": s.req.Domain, "limit": 1})
+			var fault *config.Fault
+			if errors.As(e, &fault) && fault.Code == availability.Code {
+				// Create already refused the withheld domains. This is another
+				// component of that vendor which the operator installed.
+				value, e = []object{}, nil
+			}
 			var items []object
 			if e != nil || !decode(value, &items) {
 				s.fail("engine_unavailable")
@@ -241,8 +250,12 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		a["approved_commit"] = s.view.License.Commit
 		a["ref"] = s.view.License.Commit
 		a["approved_license_sha256"] = s.licenseHash
+		a["approved_archive_sha256"] = s.view.License.ArchiveSHA256
 	}
 	raw, e := m.call(ctx, "integration", "install", a)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	var plan object
 	if e != nil || !decode(raw, &plan) {
 		s.fail("install_failed")
@@ -259,7 +272,13 @@ func (m *Manager) install(ctx context.Context, s *session, confirm bool) error {
 		}
 		return m.flow(ctx, s, nil)
 	}
-	license := &License{Repository: stringAt(plan, "repository"), Commit: stringAt(plan, "commit"), License: stringAt(plan, "license"), URL: stringAt(plan, "license_url"), Text: stringAt(plan, "license_text"), Notice: stringAt(plan, "notice")}
+	license := &License{
+		ArchiveSHA256: stringAt(plan, "archive_sha256"),
+		Repository:    stringAt(plan, "repository"), Commit: stringAt(plan, "commit"),
+		License: stringAt(plan, "license"), URL: stringAt(plan, "license_url"),
+		Text: stringAt(plan, "license_text"), Notice: stringAt(plan, "notice"),
+		Noncommercial: plan["noncommercial"] == true,
+	}
 	s.licenseHash = stringAt(plan, "license_sha256")
 	if !safeHTTP(license.URL) || license.Text == "" || license.Commit == "" || s.licenseHash == "" {
 		s.fail("install_failed")
@@ -295,6 +314,11 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 		a["data"] = data
 	}
 	s.startedFlow = true
+	if s.remote != nil && action == "connect" && s.flowID == "" {
+		// If cancellation wins before the first reply, the flow reader owns
+		// the eventual ID. Do not also run an ID-less Abort under the gate.
+		ctx = flow.WithRemoteCreate(ctx, func() { s.startedFlow = false })
+	}
 	var prompt flow.Prompt
 	raw, err := m.call(flow.WithPrompt(ctx, &prompt), "integration", action, a)
 	if err != nil && flow.IsProgressCheck(ctx) {

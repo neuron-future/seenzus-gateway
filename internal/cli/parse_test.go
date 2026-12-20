@@ -4,9 +4,52 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
+
+func TestConnectorForceUnbind(t *testing.T) {
+	for _, argv := range []string{"connector status --force", "connector bind seenzus --force", "connector unbind --force=true", "connector unbind --stdin", "connector unbind --manual"} {
+		if _, err := parse(strings.Fields(argv), strings.NewReader(`{"force":true}`)); err == nil {
+			t.Fatal("accepted", argv)
+		}
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var args map[string]any
+		if r.URL.Path != "/v1/connector/unbind" || json.NewDecoder(r.Body).Decode(&args) != nil || args["force"] != true || (args["dry_run"] != true && args["yes"] != true) {
+			t.Error("invalid CLI unbind request")
+		}
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"ok":true,"data":{"local_only":true}}`)
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		flags     string
+		exit      int
+		wantCalls int32
+	}{{"--read-only", 3, 0}, {"", 3, 0}, {"--dry-run", 0, 1}, {"--yes", 0, 2}} {
+		v, err := parse(strings.Fields("connector unbind seenzus --force --target local --json "+tc.flags), strings.NewReader(""))
+		if err != nil || !v.jsonOut {
+			t.Fatal("CLI parse", err)
+		}
+		res, exit := execute(t.Context(), v, strings.NewReader(""), io.Discard, false)
+		if exit != tc.exit || calls.Load() != tc.wantCalls || exit == 0 && res.Data.(map[string]any)["local_only"] != true {
+			t.Fatalf("exit %d and %d calls for %q", exit, calls.Load(), tc.flags)
+		}
+	}
+}
 
 func TestCLIInputPolicy(t *testing.T) {
 	v, err := parse([]string{"device", "call", "switch.test", "turn_on", "--stdin", "--dry-run"}, strings.NewReader(`{"yes":true,"target":"other","read_only":false,"data":{"transition":2}}`))

@@ -15,6 +15,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -58,6 +59,10 @@ type Public struct {
 	QRText      string    `json:"qr_text,omitempty"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	Summary     *Summary  `json:"summary,omitempty"`
+	// FirstConnection means the pool was known to be empty before this
+	// integration. The daemon still checks its device count after discovery.
+	FirstConnection bool `json:"-"`
+	Suggestion      any  `json:"suggestion,omitempty"`
 }
 type View struct {
 	Reason           string   `json:"reason,omitempty"`
@@ -84,6 +89,7 @@ type View struct {
 }
 type Call func(context.Context, string, string, map[string]any) (any, error)
 type Manager struct {
+	remoteMu         sync.Mutex // serializes remote commands, never held by engine workers
 	remoteChanges    chan struct{}
 	OnRemoteComplete func()
 	Engine           *engine.Client
@@ -177,6 +183,11 @@ func (m *Manager) Create(ctx context.Context, owner, baseURL string, r Request) 
 		}
 		r.Language = lang
 	}
+	if r.Kind == "integration" {
+		if err := availability.Check(m.root, r.Domain); err != nil {
+			return Public{}, err
+		}
+	}
 	if r.CloudServer != "" && (r.Domain != "xiaomi_home" || !regionOK(r.CloudServer)) {
 		return Public{}, invalid()
 	}
@@ -262,6 +273,7 @@ func (m *Manager) Create(ctx context.Context, owner, baseURL string, r Request) 
 }
 func (s *session) public(v View) Public {
 	p := Public{Reason: v.Reason, Status: v.State, State: v.State, SessionID: s.id, ExpiresAt: s.expires, Summary: v.Summary}
+	p.FirstConnection = s.before != nil && len(s.before) == 0 && v.Stage == "completed" && s.req.Kind == "integration" && v.Summary != nil && v.Summary.EntryID != ""
 	if s.proposal != nil && s.req.Agent && v.State == "waiting_user" {
 		p.Status = "input_required"
 		p.StepID = s.step

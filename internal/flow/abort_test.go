@@ -18,6 +18,141 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func TestStaleFlowWrites(t *testing.T) {
+	root := t.TempDir()
+	const key = "connect/demo/req"
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	before := sessions{key: {FlowID: "old", Domain: "demo"}}
+	if err := config.WritePrivate(root, "flows.json", before); err != nil {
+		t.Fatal(err)
+	}
+	replacement := session{FlowID: "replacement", Domain: "demo"}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/old" {
+			t.Error("unexpected request")
+		}
+		_, err := registry(root, func(state sessions) (bool, error) {
+			state[key] = replacement
+			return true, nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer api.Close()
+	c := engine.New(root, "", api.Listener.Addr().(*net.TCPAddr).Port, 0)
+	if err := Abort(t.Context(), c, Target{Action: "connect", Domain: "demo", RequestID: "req"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveFlow(t.Context(), root, before, key, nil); err == nil {
+		t.Fatal("stale request removed the new owner")
+	}
+	state, err := registry(root, nil)
+	if s := state[key]; err != nil || s.FlowID != replacement.FlowID || s.Abandoned {
+		t.Fatal("old DELETE rewrote the new owner", err)
+	}
+}
+
+func TestLateCreateOwnership(t *testing.T) {
+	root := t.TempDir()
+	const live = "connect/new/newreq"
+	const old = "connect/old/oldreq"
+	state := sessions{live: {Domain: "new", FlowID: "live"}}
+	if err := config.WritePrivate(root, "flows.json", state); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/late" {
+			t.Error("unexpected cleanup target")
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer api.Close()
+	c := engine.New(root, "", api.Listener.Addr().(*net.TCPAddr).Port, 0)
+	retireLateCreate(c, old, "old", "live")
+	retireLateCreate(c, live, "new", "replacement")
+	if attempts.Load() != 0 {
+		t.Fatal("conflicting ownership allowed a DELETE")
+	}
+	retireLateCreate(c, old, "old", "late")
+	check := func(pending bool) {
+		t.Helper()
+		var got sessions
+		if err := config.ReadPrivate(root, "flows.json", &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[live].FlowID != "live" || got[live].Abandoned ||
+			got[old].FlowID != "late" || !got[old].Abandoned || got[old].AbortPending != pending {
+			t.Fatal("lost retry state or modified another request")
+		}
+	}
+	check(true)
+	if err := Abort(t.Context(), c, Target{Action: "connect", Domain: "old", RequestID: "oldreq"}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if attempts.Load() != 2 {
+		t.Fatal("missing retry")
+	}
+}
+
+// A durable write may consume the entire shared budget on a slow disk.
+// Hold the same root lock until expiry to make this ordering deterministic.
+// No remote request is allowed after expiry. Restart must still retry.
+func TestAbortPendingRetryAfterRegistryDelay(t *testing.T) {
+	root := t.TempDir()
+	const key = "connect/demo/old"
+	if err := config.WritePrivate(root, "flows.json", sessions{key: {Domain: "demo", FlowID: "stale"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != path+"/stale" {
+			t.Error("unexpected request")
+		}
+		attempts.Add(1)
+		w.WriteHeader(404)
+	}))
+	defer api.Close()
+	port := api.Listener.Addr().(*net.TCPAddr).Port
+	unlock := config.LockFlowRegistry(root)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Abort(ctx, engine.New(root, "", port, 0), Target{Action: "connect", Domain: "demo", RequestID: "old", FlowID: "stale"})
+	}()
+	<-ctx.Done()
+	unlock()
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) || attempts.Load() != 0 {
+		t.Fatalf("late DELETE: %v", err)
+	}
+	var state sessions
+	if err := config.ReadPrivate(root, "flows.json", &state); err != nil || !state[key].Abandoned || !state[key].AbortPending || state[key].AbortAttempts != 0 {
+		t.Fatal("not safely pending", err)
+	}
+	if err := CleanupOrphans(t.Context(), engine.New(root, "", port, 0)); err != nil || attempts.Load() != 1 {
+		t.Fatal("restart did not retry", err)
+	}
+	if err := config.ReadPrivate(root, "flows.json", &state); err != nil || !state[key].Abandoned || state[key].AbortPending {
+		t.Fatal("retry not durably cleared", err)
+	}
+}
+
 func TestAbortPendingRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

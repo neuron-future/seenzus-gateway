@@ -331,10 +331,10 @@ class Run:
               "command schema did not enumerate canonical commands")
         catalog = self.cli("integration", "search")
         builtins = sum(row["source"] == "builtin" for row in catalog)
-        check(builtins >= 1600, "incomplete built-in catalog")
-        community = next(row for row in catalog if row["domain"] == "xiaomi_home")
-        check(community["source"] == "community" and community["noncommercial"], "missing community license notice")
-        self.record(commands=len(commands), builtins=builtins, community_metadata=True)
+        check(builtins >= 1599, "incomplete built-in catalog")
+        check(not any(row["domain"] in ("xiaomi_home", "xiaomi_miio") for row in catalog),
+              "a deferred integration is listed")
+        self.record(commands=len(commands), builtins=builtins, deferred_hidden=True)
 
     def devices(self):
         self.begin("authenticated_mqtt_discovery")

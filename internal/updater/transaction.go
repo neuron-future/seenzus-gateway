@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 // The journal never contains a path or a command. Every filename is derived
@@ -345,6 +346,17 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 		if e != nil || !c.Enabled || !bytes.Equal(s.Signed.Raw, disk.Signed.Raw) || !bytes.Equal(s.Signed.Signature, disk.Signed.Signature) || s.blocked(doc.Version) || disk.blocked(doc.Version) || args["version"] != nil && args["version"] != doc.Version {
 			return nil, failure("verification")
 		}
+		// Never swap the signed program or alter settings unless its pinned
+		// engine can be verified before the transaction. A different pin
+		// requires the matching ZIP's independent preflight.
+		if manualInstall(doc) {
+			return nil, config.NewError(4, "update_manual_install", manualInstallHint)
+		}
+		if engine.ReleaseEngine != "" {
+			if err := engine.VerifyReleaseEngine(ctx, m.root, doc.EngineImage, config.MachineGateway(m.root)); err != nil {
+				return nil, failure("engine")
+			}
+		}
 		if args["engine"] == true {
 			if m.engine == nil || doc.EngineImage == "" || doc.Version != m.current && !newer(doc.Version, m.current) {
 				return nil, invalid()
@@ -355,7 +367,7 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 			if m.engine(ctx, doc.EngineImage) != nil {
 				return nil, failure("engine")
 			}
-			if cfg, e := config.Load(m.root); e == nil {
+			if cfg, e := config.Load(m.root); e == nil && engine.ReleaseEngine == "" {
 				m.mu.Lock()
 				m.image = cfg.EngineImage
 				m.mu.Unlock()

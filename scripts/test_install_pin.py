@@ -1,0 +1,72 @@
+"""Exercise only the wrappers' package selection. Never invoke Docker or install."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class InstallerPins(unittest.TestCase):
+    def test_resolvers(self):
+        root = Path(__file__).resolve().parent
+        ps = (root / "install.ps1").read_text("utf-8-sig")
+        sh = (root / "install.sh").read_text("utf-8")
+        ps = ps[ps.index("$refFile = Join-Path"):ps.index("$options = @('install'")]
+        sh = sh[sh.rindex('if [ -e "$package/engine-image.txt" ]'):sh.index('if [ -z "$dry" ] && [ -z "$pinned" ]')]
+        # Only the non-elevated package resolution fragment runs in a throwaway directory.
+        ps = """$ErrorActionPreference = 'Stop'
+function Assert-SeenzusGatewayPrivilegedFile($Path) {
+    if ($Path -ne (Join-Path $PWD 'engine-image.txt')) { throw 'unexpected path' }
+}
+$package = $PWD.Path
+$EngineImage = $env:SELECTED
+$RetainLocalId = $env:ROLLBACK
+$Mode = $env:MODE
+$CurrentPackage = $env:CURRENT
+""" + ps + "\n[Console]::Write($env:SEENZUS_GATEWAY_INSTALL_ENGINE + $env:SEENZUS_GATEWAY_RETAIN_LOCAL_ID + $env:SEENZUS_GATEWAY_CURRENT_PACKAGE)"
+        sh = """set -eu
+fail() { echo "$1" >&2; exit 1; }
+package=.
+pinned=
+retain_id=$ROLLBACK
+current_package=$CURRENT
+scope=$MODE
+engine_image=$SELECTED
+""" + sh + '\nprintf "%s%s%s" "$SEENZUS_GATEWAY_INSTALL_ENGINE" "$SEENZUS_GATEWAY_RETAIN_LOCAL_ID" "$SEENZUS_GATEWAY_CURRENT_PACKAGE"'
+        pin = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a" * 64
+        other = pin[:-1] + "b"
+        bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
+        shell = "powershell.exe" if os.name == "nt" else "pwsh"
+        for argv in ([bash, "--noprofile", "--norc", "-c", sh],
+                     [shell, "-NoProfile", "-NonInteractive", "-Command", ps]):
+            for name, raw, override, want in (
+                ("normal", pin + "\n", "", pin),
+                ("same", pin + "\n", pin, pin),
+                ("retain", pin + "\n", "", pin),
+                ("second", pin + "\n", "", pin),
+                ("no-retention", pin + "\n", "", None),
+                ("machine", pin + "\n", "", None),
+                ("unsigned-retain", None, "", None),
+                ("conflict", pin + "\n", other, None),
+                ("origin", pin.replace("neuron-future", "other") + "\n", "", None),
+                ("extra", pin + "\n\n", "", None),
+                ("missing", None, pin, None),
+                ("development", None, "", ""),
+            ):
+                with self.subTest(shell=argv[0], case=name), tempfile.TemporaryDirectory() as work:
+                    if raw is not None:
+                        (Path(work) / "engine-image.txt").write_bytes(raw.encode())
+                    if name not in ("development", "unsigned-retain"):
+                        (Path(work) / "engine-debian-packages.tsv").touch()
+                    rollback = "sha256:" + "b" * 64 if name in ("retain", "machine", "unsigned-retain", "second") else ""
+                    mode = ("system" if argv[0] == bash else "service") if name == "machine" else (
+                        "user" if argv[0] == bash else "task")
+                    current = "current verified" if name in ("second", "no-retention") else ""
+                    env = dict(os.environ, CURRENT=current, SELECTED=override, SEENZUS_GATEWAY_INSTALL_ENGINE=other,
+                               ROLLBACK=rollback, MODE=mode)
+                    result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=30)
+                    if want is None:
+                        self.assertNotEqual(result.returncode, 0)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, (want + rollback + current).encode())

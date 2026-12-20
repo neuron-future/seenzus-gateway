@@ -18,11 +18,14 @@ OUTPUT = ROOT / "output" / "m3"
 ENGINE = "2026.12.1"
 TARGETS = ("windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64")
 LEGAL = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
-GUIDES = ("SKILL.md", "README.md", "docs/CONTROL_API.md", "docs/ARCHITECTURE.md")
+GUIDES = ("SKILL.md", "docs/INSTALL.md", "docs/CONTROL_API.md", "docs/ARCHITECTURE.md")
+# The home pages stay free of upstream product names. Attribution is in LEGAL.
+HOME = ("README.md", "README.en.md")
+DEVELOPMENT = "docs/DEVELOPMENT.md"
 PANTHER = ("deploy/panther-x2/install-panther-x2.sh", "deploy/panther-x2/verify-panther-x2.sh", "docs/PANTHER_X2.md")
 COMMANDS = ("install", "uninstall", "agent install", "agent uninstall", "auth wait", "mcp serve",
             "update status", "update check", "update apply", "update config", "update dismiss", "update rollback")
-WRAPPERS = tuple(f"scripts/{action}.{ext}" for action in ("install", "uninstall") for ext in ("ps1", "sh"))
+WRAPPERS = tuple(f"scripts/{action}.{ext}" for action in ("install", "uninstall", "load-engine") for ext in ("ps1", "sh"))
 # Dashes and underscores separate words in image names, and Chinese text can
 # immediately precede a product name without an intervening space.
 MARK = re.compile(r"(?<![a-z0-9])(?:home[\s_-]*assistant|haos|hass|ha)(?![a-z0-9])", re.I)
@@ -57,19 +60,21 @@ def binary(target):
 
 def inputs(engine_image=None):
     # Restrict the deploy tree to tracked, public templates, never local data.
-    files = [*LEGAL, "docs/INTEGRATIONS.md", *GUIDES, *WRAPPERS]
+    files = [*LEGAL, "docs/COMMUNITY.md", "docs/INTEGRATIONS.md", "docs/GATEWAY_INTEGRATIONS.md", "docs/GATEWAY_LAN.md", *HOME, *GUIDES, *WRAPPERS]
     if engine_image is None:
         files.extend([".dockerignore", "engine/Dockerfile", "engine/entrypoint.sh",
                       "engine/configuration.yaml.tmpl", "engine/extract_base_reqs.py",
                       "engine/prepare_image.py", "engine/trim_arm64.py", f"engine/constraints-{ENGINE}.txt"])
     else:
         require(isinstance(engine_image, str) and
-                re.fullmatch(r"ghcr\.io/[a-z0-9_-]+/seenzus-gateway-engine@sha256:[a-f0-9]{64}", engine_image),
+                re.fullmatch(r"ghcr\.io/neuron-future/seenzus-gateway-engine@sha256:[a-f0-9]{64}", engine_image),
                 "Expected the immutable GHCR engine image reference")
-    files.extend(name for name in tracked() if name.startswith("deploy/") and
-                 (re.fullmatch(r"deploy/compose\.[\w.-]+\.yml", name) or
-                  name in {"deploy/mosquitto/mosquitto.conf", "deploy/Dockerfile.seenzus-gateway", "deploy/engine_guard.py",
-                           "deploy/Dockerfile.seenzus-gateway.dockerignore", "deploy/templates.go"}))
+    # Only runtime deployment data. No source files for building the private control plane.
+    files.extend(["deploy/engine_guard.py", "deploy/mosquitto/mosquitto.conf"])
+    files.extend(f"deploy/compose.{name}.yml" for name in (
+        "base", "full", "machine", "matter", "mosquitto", "owner-engine", "owner-mosquitto", "pinned", "pinned-init", "update", "zigbee2mqtt"))
+    committed = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"))
+    require(set(files) <= committed, "Untracked installer inputs")
     for name in files:
         path = ROOT / name
         require(path.resolve() == path and path.is_file(), f"Unexpected input: {name}")
@@ -145,31 +150,48 @@ def check_release_order(workflow):
     active = "\n".join(l for l in workflow.splitlines() if not l.lstrip().startswith("#"))
     inspect, publish = active.split("\n  publish:\n")
     for job in (inspect, publish):
-        for marker in ("vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX", "scripts/ota_release.py",
+        for marker in ("vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS", "scripts/release_batch.py trust",
+                       "steps.trust.outputs.historical != 'true'", 'OTA_PUBLIC_KEY_HEX="$CHANNEL_PIN"',
+                       "vars.SEENZUS_GATEWAY_OTA_APPROVED_PUBLIC_KEY_HEX", "scripts/ota_release.py",
                        "--expected-public-key", "--allow-key-rotation-to", "--check-channel"):
             require(marker in job, "Missing OTA approval step: " + marker)
     require("vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO" in active, "Missing rotation control")
     require("--push" not in inspect and "skopeo copy" not in inspect,
             "Unexpected publication in inspect")
-    first = min(publish.index("skopeo copy"), publish.index("--push"))
+    require("--push" not in publish and publish.count("skopeo copy") == 1 and
+            publish.count("publish_index ") == 2 and "MANIFEST_UNKNOWN" in publish,
+            "Require guarded registry copies only")
+    first = publish.index("skopeo copy")
     before = publish[:first]
+    anonymous = 'env -i /usr/bin/python3 -I -S -B scripts/anonymous_engine.py "$ENGINE_REF" --batch'
+    require(publish.count(anonymous) == 2 and
+            publish.index('[[ "$RESTORED" == true ]]') < publish.index(anonymous) < publish.index("private --recover") and
+            publish.index('publish_index "$control"') < publish.rindex(anonymous) < publish.index("git tag -a") <
+            publish.index("private --prepare") < publish.index("push --atomic"),
+            "Both public recovery and fresh Pages publication require full anonymous pulls")
     pos = -1
-    for step in ("scripts/ota_release.py", "--check-channel", "type=oci,", "scripts/engine_oci.py",
+    for step in ("scripts/ota_release.py", "scripts/release_batch.py restore", "--fresh", "--check-channel",
+                 "private --recover", "--proof-dir", "type=oci,", "scripts/engine_oci.py",
                  "scripts/engine_sources.py download", "scripts/engine_sources.py build",
                  "scripts/engine_sources.py verify", "--ota-sign-stdin", "--build-arg OTA_PUBLIC_KEY_HEX=",
-                 "--check-channel", "scripts/engine_source_release.py", "--stage"):
+                 "--check-channel", "--source-sums", "--proof-dir", "--previous", "PUBLIC_COMMIT=", "scripts/release_batch.py seal",
+                 "scripts/release_batch.py store", "preflight_index()", "$engine-gateway-${GITHUB_REF_NAME#v}",
+                 'preflight_index "$engine_target"', 'preflight_index "ghcr.io/', "scripts/engine_source_release.py", "--stage", "--public-commit",
+                 "--source-base", "--previous"):
         pos = before.find(step, pos + 1)
         require(pos >= 0, "Missing or misordered pre-publication check: " + step)
     require("skopeo copy --all --preserve-digests" in publish and "engine-debian-packages.tsv" in publish and
-            "--source-sums" in publish and "--promote" in publish, "Missing source publication checks")
+            publish.count("--export") == 2 and publish.count('private --recover "$repo" --proof-dir') == 2 and
+            publish.index("push --atomic") < publish.index("scripts/release_batch.py compare") < publish.index("--promote"),
+            "Missing source publication or original batch checks")
 
 
 def check_legal():
     check_sections(read(LEGAL[-1]))
     for name in ("NOTICE", LEGAL[-1]):
         require(all(s in read(name) for s in ("Written Offer for Corresponding Source", "at least three years",
-                "https://github.com/neuron-future/seenzus-gateway-ota/issues", "https://seenzus.ai",
-                "https://github.com/neuron-future/seenzus-gateway-ota/releases", "engine-debian-packages.tsv",
+                "https://github.com/neuron-future/seenzus-gateway-releases/issues", "https://seenzus.ai",
+                "https://github.com/neuron-future/seenzus-gateway-releases/releases", "engine-debian-packages.tsv",
                 "engine-debian-sources.SHA256SUMS.txt", "https://snapshot.debian.org/package/")),
                 f"Incomplete source offer in {name}")
     require("COPY --from=build /usr/share/doc/ca-certificates/copyright "
@@ -239,7 +261,7 @@ def check_marks(names):
             continue
         text = read(name)
         require(not BADGE.search(text), f"Disallowed endorsement: {name}")
-        if name in GUIDES:
+        if name in (*GUIDES, DEVELOPMENT):
             # Permit factual statements about the engine and the brand asset service.
             text = re.sub(r"\b(?:Home Assistant|HA) (?:Core|brands CDN)\b", "upstream", text)
             text = text.replace("independent of Home Assistant and the Open Home Foundation", "independent")
@@ -251,6 +273,16 @@ def check_marks(names):
         elif name == "internal/webui/icons.go":
             text = text.replace("https://brands.home-assistant.io/_/", "brands/")
             text = text.replace("// differs from the component domain on the Home Assistant brands CDN.", "")
+        elif name == "internal/engine/seenzus_loader/__init__.py":
+            # The upstream loader API requires these imports and the hass argument.
+            import io
+            import tokenize
+            for statement in ("from homeassistant import loader", "from homeassistant.components import websocket_api",
+                              "from homeassistant.helpers import config_validation as cv, translation"):
+                text = text.replace(statement, statement.replace("homeassistant", "upstream"), 1)
+            tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+            text = tokenize.untokenize(t._replace(string="engine") if t.type == tokenize.NAME and t.string == "hass"
+                                       else t for t in tokens)
         elif name == "internal/engine/onboard.go":
             text = text.replace('"handler": []any{"homeassistant", nil}', '"handler": upstream')
         elif name == "engine/Dockerfile":
@@ -262,7 +294,7 @@ def check_marks(names):
         elif name in ("deploy/compose.matter.yml", "deploy/compose.full.yml"):
             text = text.replace("ghcr.io/home-assistant-libs/python-matter-server:", "upstream:")
             text = text.replace("exec /bin/sh /usr/local/bin/seenzus-gateway-engine-entry python -m homeassistant --config /config", "engine")
-        elif name not in PANTHER and name != "scripts/build_panther_x2.py" and name not in WRAPPERS and not name.startswith(("web/src/", "web/dist/", "cmd/", "internal/cli/",
+        elif name not in HOME and name not in PANTHER and name != "scripts/build_panther_x2.py" and name not in WRAPPERS and not name.startswith(("web/src/", "web/dist/", "cmd/", "internal/cli/",
                                                           "internal/control/", "internal/daemon/", "internal/webui/",
                                                           "internal/installer/", "internal/agentcfg/", "deploy/",
                                                           "internal/config/", "internal/engine/", "internal/updater/",
@@ -284,7 +316,7 @@ def check_contract(names):
     require(f"engine/constraints-{ENGINE}.txt" in names, "Missing engine version constraints")
     require(set(re.findall(r"(?m)^ARG HA_VERSION=(\S+)", read("engine/Dockerfile"))) == {ENGINE},
             "Engine Dockerfile version mismatch")
-    for name in ("deploy/compose.base.yml", "deploy/compose.full.yml", "scripts/install.sh", "scripts/install.ps1", *PANTHER[:2]):
+    for name in ("deploy/compose.base.yml", "deploy/compose.full.yml", "scripts/install.sh", "scripts/install.ps1", "scripts/load-engine.sh", "scripts/load-engine.ps1", *PANTHER[:2]):
         images = re.findall(r"seenzus-gateway-engine:([0-9.]+)", read(name))
         require(set(images) == {ENGINE}, f"Engine version mismatch: {name}")
     require(f"seenzus-gateway:{v}" in read("deploy/compose.full.yml"), "Compose control image version mismatch")
@@ -296,11 +328,15 @@ def check_contract(names):
         group_label = f'Group: "{group}", ' if group else ""
         require(re.search(r'\{\s*"' + group + r'",\s*"' + action + r'"', spec)
                 or "{" + group_label + f'Action: "{action}"' in local, f"Missing CLI action: {command}")
+    for name in HOME:
+        guide = read(name)
+        require(all(f"]({target})" in guide for target in (*LEGAL, "docs/INSTALL.md", "SKILL.md")),
+                f"Missing license or guide links: {name}")
     for name in GUIDES:
         guide = read(name)
         for command in COMMANDS:
             require(re.search(r"\bseenzus-gateway " + command + r"\b", guide), f"Missing seenzus-gateway {command} in {name}")
-        require("deploy/compose.full.yml" in guide, f"Missing NAS instructions: {name}")
+        require("deploy/compose.full.yml" in guide, f"Missing deferred NAS template notice: {name}")
         for tag in re.findall(r"\bseenzus-gateway-engine:([0-9.]+)", guide):
             require(tag == ENGINE, f"Engine version mismatch: {name}")
     require(set(TARGETS) == {"windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64"},
@@ -333,6 +369,8 @@ def check_artifacts(release, v):
         check_embedded(data)
         if pin is not None:
             ota_release.check_pin(data, pin)
+        if image:
+            require(image.encode() + b"\0" in data, "Missing embedded engine reference")
         require(record == {"binary": exe, "archive": archive, "sha256": sha(data), "bytes": len(data)},
                 f"Binary manifest mismatch: {target}")
         magic = {"windows": b"MZ", "linux": b"\x7fELF", "darwin": b"\xcf\xfa\xed\xfe"}[target.split("-")[0]]

@@ -42,8 +42,16 @@ func apiBase(raw string) (string, error) {
 	if e != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || strings.ContainsAny(raw, "?#\\") {
 		return "", invalid()
 	}
-	ip := net.ParseIP(u.Hostname())
-	if u.Scheme != "https" && !(u.Scheme == "http" && (ip != nil && ip.IsLoopback() || u.Hostname() == "localhost")) {
+	// Require ASCII (including Punycode) so HTTP's IDNA lookup cannot turn a
+	// custom hostname into a production origin after policy checks.
+	host := u.Hostname()
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "", invalid()
+		}
+	}
+	ip := net.ParseIP(host)
+	if u.Scheme != "https" && !(u.Scheme == "http" && (ip != nil && ip.IsLoopback() || host == "localhost")) {
 		return "", invalid()
 	}
 	return strings.TrimSuffix(u.String(), "/"), nil
@@ -242,7 +250,8 @@ func (c *Connector) pair(ctx context.Context, args object) (Binding, error) {
 		if e != nil || u.Scheme != v2Namespace || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return none, invalid()
 		}
-		session, err = c.createPair(ctx, base, redirect, "seenzus-gateway", environmentFor(base))
+		p := &directPair{environment: environmentFor(base), redirect: redirect}
+		session, err = c.createPair(ctx, base, "seenzus-gateway", p)
 		if err != nil {
 			return none, err
 		}
@@ -282,26 +291,61 @@ func (c *Connector) pair(ctx context.Context, args object) (Binding, error) {
 	}
 	return b, nil
 }
-func (c *Connector) createPair(ctx context.Context, base, redirect, machineName, env string) (pairingSession, error) {
+
+// Some custom origins know their operator label, others only recognize "custom".
+// Retry session creation once on an explicit origin mismatch, keeping the same
+// endpoint, state and local trust label. Native legacy requests have no label.
+func (p *directPair) requestSession(ctx context.Context, base string, body object) (object, bool, error) {
+	// Enforce the ASCII origin boundary before either attempt, even for callers
+	// that did not select the endpoint through preset.
+	if _, err := apiBase(base); err != nil {
+		return nil, false, err
+	}
+	wireEnv := p.environment
+	v2 := body["protocolVersion"] == 2
+	if v2 {
+		body["environment"] = wireEnv
+	}
+	reply, err := pairingRequest(ctx, base, http.MethodPost, "session", body)
+	var failure *pairingFailure
+	retried := errors.As(err, &failure) && failure.status == http.StatusBadRequest && failure.reason == "pairing_origin_mismatch" &&
+		v2 && wireEnv != "custom" && environmentFor(base) == "custom"
+	if retried {
+		wireEnv = "custom"
+		body["environment"] = wireEnv
+		reply, err = pairingRequest(ctx, base, http.MethodPost, "session", body)
+	}
+	if err != nil {
+		return nil, retried, err
+	}
+	p.wireEnvironment = wireEnv
+	return reply, retried, nil
+}
+
+func (c *Connector) createPair(ctx context.Context, base, machineName string, p *directPair) (pairingSession, error) {
 	stateKey, err := config.Random()
 	if err != nil {
 		return pairingSession{}, unavailable()
 	}
 	s, _ := c.pool.View()
-	body := object{"bridgeName": machineName, "bridgeVersion": config.BuildVersion, "platform": "homeassistant", "haVersion": s.EngineVersion, "redirectUri": redirect, "state": stateKey}
-	if strings.HasSuffix(redirect, CallbackPath) {
+	body := object{"bridgeName": machineName, "bridgeVersion": config.BuildVersion, "platform": "homeassistant", "haVersion": s.EngineVersion, "redirectUri": p.redirect, "state": stateKey}
+	if strings.HasSuffix(p.redirect, CallbackPath) {
 		cfg, e := config.Load(c.root)
 		if e != nil || cfg.InstallID == "" || len(cfg.InstallID) > 64 {
 			return pairingSession{}, unavailable()
 		}
-		body["haInstanceId"], body["protocolVersion"], body["environment"] = cfg.InstallID, 2, env
+		body["haInstanceId"], body["protocolVersion"] = cfg.InstallID, 2
 	}
-	reply, e := pairingRequest(ctx, base, "POST", "session", body)
+	reply, retried, e := p.requestSession(ctx, base, body)
 	if e != nil {
 		return pairingSession{}, e
 	}
 	session := pairingSession{API: base, ID: str(reply["sessionId"]), State: stateKey, AuthorizationURL: first(str(reply["pairingPageUrl"]), str(reply["authorizeUrl"]), str(reply["pairingUrl"])), Created: time.Now().UTC(), V2: reply["protocolVersion"] == float64(2)}
-	if reply["environment"] != nil && reply["environment"] != env || reply["protocolVersion"] != nil && !session.V2 {
+	// Only a first-attempt legacy response may omit the version and label.
+	if !session.V2 && (retried || reply["protocolVersion"] != nil) {
+		return pairingSession{}, invalid()
+	}
+	if env := reply["environment"]; (session.V2 || env != nil) && env != p.wireEnvironment {
 		return pairingSession{}, invalid()
 	}
 	if raw := str(reply["expiresAt"]); raw != "" {

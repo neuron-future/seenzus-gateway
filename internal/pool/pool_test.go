@@ -315,7 +315,7 @@ func TestMiredConvertedAndConfirmedInKelvin(t *testing.T) {
 
 func TestPreparedControlRejectsReassignmentDuringClaim(t *testing.T) {
 	p, f := fixturePool()
-	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"})
+	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestPreparedControlRejectsReassignmentDuringClaim(t *testing.T) {
 func TestControlReadbackIsNotServiceEvidence(t *testing.T) {
 	p, f := fixturePool()
 	f.returnState = "on"
-	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"})
+	execute, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,5 +344,29 @@ func TestControlReadbackIsNotServiceEvidence(t *testing.T) {
 	events, hasEvents := obj(raw)["service_changes"].([]object)
 	if !ok || !hasEvents || len(rows) != 1 || len(events) != 0 || obj(raw)["confirmed"] != true {
 		t.Fatal("readback attributed to an empty service response")
+	}
+}
+
+func TestSnapshotGeneration(t *testing.T) {
+	p, _ := fixturePool()
+	first, _ := p.View()
+	p.event("state_changed", object{"entity_id": "switch.first", "new_state": object{"state": "on"}})
+	changed, _ := p.View()
+	if !changed.Ready || changed.Generation != first.Generation {
+		t.Fatal("ordinary state change retired generation")
+	}
+	p.invalidate(false)
+	invalid, _ := p.View()
+	if invalid.Ready || invalid.Generation <= changed.Generation {
+		t.Fatal("lost invalidation")
+	}
+	p.event("connected", nil)
+	next, _ := p.View()
+	if next.Generation <= invalid.Generation {
+		t.Fatal("missing subscription generation")
+	}
+	raw, err := json.Marshal(next)
+	if err != nil || strings.Contains(string(raw), "Generation") {
+		t.Fatal("generation leaked into JSON")
 	}
 }

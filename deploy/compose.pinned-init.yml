@@ -1,0 +1,5 @@
+services:
+  seenzus-gateway-init:
+    image: "${SEENZUS_GATEWAY_MANAGED_ENGINE:?verified image required}"
+    platform: "${SEENZUS_GATEWAY_ENGINE_PLATFORM:?verified platform required}"
+    pull_policy: never

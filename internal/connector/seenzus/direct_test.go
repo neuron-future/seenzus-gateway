@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -264,7 +265,7 @@ func TestCustomRelayCallbackAndPendingBinding(t *testing.T) {
 	if err != nil || environmentFor("https://seenzus.ai.invalid/api/seenzus") != "custom" {
 		t.Fatal("invalid preset boundary")
 	}
-	p := directPair{environment: env, expires: time.Now().Add(time.Minute), cloud: pairingSession{API: base, ID: "fixture", State: "sample"}}
+	p := directPair{environment: env, wireEnvironment: env, expires: time.Now().Add(time.Minute), cloud: pairingSession{API: base, ID: "fixture", State: "sample"}}
 	for _, suffix := range []string{"", "&environment=custom", "&environment=global", "&environment=cn", "&environment=custom&environment=custom"} {
 		q, e := p.link(v2Namespace + "://pair/callback?code=fixture&state=sample&session_id=fixture" + suffix)
 		if (e == nil && p.matches(q)) != (suffix == "" || suffix == "&environment=custom") {
@@ -391,9 +392,14 @@ func TestCustomRelayRecovery(t *testing.T) {
 			defer func() { cancel(); <-done }()
 			var stored Binding
 			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-				stored, err = restarted.load()
-				if err == nil && stored.Pending == nil {
-					break
+				// Match Do's locking. An unsynchronized open can block the
+				// recovery worker's atomic file replacement on Windows.
+				if restarted.life.TryLock() {
+					stored, err = restarted.load()
+					restarted.life.Unlock()
+					if err == nil && stored.Pending == nil {
+						break
+					}
 				}
 				if time.Now().After(deadline) {
 					t.Fatal("custom recovery did not finish", err)
@@ -405,7 +411,7 @@ func TestCustomRelayRecovery(t *testing.T) {
 				if calls != 0 || stored.Broker != "" || stored.SessionID != "" {
 					t.Fatal("expired candidate was not discarded locally")
 				}
-			} else if calls != 1 || stored.Environment != "staging-lab" || stored.SourceID != "recovered" || stored.Broker != b.Broker {
+			} else if calls != 1 || stored.Environment != "staging-lab" || stored.SourceID != "recovered" || stored.Broker != b.Broker || stored.BindingID == "" {
 				t.Fatal("custom binding did not commit")
 			}
 		})
@@ -449,6 +455,17 @@ func TestOperatorRelayLabel(t *testing.T) {
 		out, err := c.Do(t.Context(), "bind", args)
 		if err != nil || obj(out)["environment"] != label {
 			t.Fatal("custom label", err)
+		}
+		if legacy {
+			p := c.pairing
+			q := url.Values{"state": {p.cloud.State}, "environment": {label}}
+			if !p.matches(q) {
+				t.Fatal("server-recognized label rejected")
+			}
+			q.Set("environment", "custom")
+			if p.matches(q) {
+				t.Fatal("unsolicited fallback accepted")
+			}
 		}
 		c.ClosePairing()
 		srv.Close()

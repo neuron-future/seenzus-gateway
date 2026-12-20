@@ -30,7 +30,9 @@ var environments = map[string]string{
 
 type directPair struct {
 	id                         string
-	mode, environment          string
+	mode                       string
+	environment                string // Local label for status, persistence and trust.
+	wireEnvironment            string // Fixed when the relay accepts this session.
 	issuer                     access.PairingAuthority
 	approvalID                 string
 	candidate                  *Binding
@@ -352,7 +354,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 			if e = c.relayAddress(p, str(scope)); e != nil {
 				return nil, e
 			}
-			p.cloud, e = c.createPair(ctx, base, p.redirect, c.machineName(), env)
+			p.cloud, e = c.createPair(ctx, base, c.machineName(), p)
 			if e != nil || !validCloudLink(base, p.cloud.AuthorizationURL) {
 				if p.listener != nil {
 					p.listener.Close()
@@ -361,7 +363,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 			}
 			result["redirect_uri"], result["callback_scope"] = p.redirect, p.scope
 		} else {
-			p.cloud, p.device, e = c.createDevicePair(ctx, base, claimHash, env)
+			p.cloud, p.device, e = c.createDevicePair(ctx, base, claimHash, p)
 			if e != nil {
 				return nil, e
 			}

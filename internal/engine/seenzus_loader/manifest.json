@@ -1,0 +1,8 @@
+{
+  "domain": "seenzus_loader",
+  "name": "Seenzus Gateway Integration Discovery",
+  "version": "1.0.0",
+  "dependencies": ["websocket_api"],
+  "codeowners": [],
+  "requirements": []
+}

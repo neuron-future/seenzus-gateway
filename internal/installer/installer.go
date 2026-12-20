@@ -12,10 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/hostmap"
@@ -34,6 +36,8 @@ type plan struct {
 }
 
 type receipt struct {
+	InstalledEngine                                               string `json:",omitempty"`
+	RollbackImage                                                 string `json:",omitempty"`
 	Binary, Data, Mode, Scope, SHA256, UnitSHA256, LauncherSHA256 string
 	AddedPath                                                     bool
 	PathWasMissing                                                bool
@@ -134,6 +138,37 @@ func (p plan) load() (receipt, bool, error) {
 	return r, true, nil
 }
 
+// priorPackage reads only the two small metadata files in the separately
+// verified current ZIP. Its binary digest must match the installed receipt
+// and executable. No code from the supplied directory is executed.
+func priorPackage(dir, sha string) (string, error) {
+	read := func(name string) string {
+		path := filepath.Join(dir, name)
+		if dir == "" || checkPath(path) != nil {
+			return ""
+		}
+		stat, err := os.Lstat(path)
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() > 256 {
+			return ""
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		return string(data)
+	}
+	name := "seenzus-gateway"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	raw := read("engine-image.txt")
+	pin := strings.TrimSuffix(raw, "\n")
+	if read("SHA256SUMS.txt") != sha+"  "+name+"\n" || raw != pin+"\n" || !config.ValidEngineImage(pin) || !strings.HasPrefix(pin, config.EngineRepository+"@sha256:") {
+		return "", bad("Provide the verified current signed ZIP directory matching this installation before removal.")
+	}
+	return pin, nil
+}
+
 func Run(ctx context.Context, opts Options) (any, error) {
 	p, err := prepare(opts)
 	if err != nil {
@@ -145,6 +180,51 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	}
 	if p.Mode == "service" {
 		report["autostart"] = "SeenzusGateway"
+	}
+	if !p.Uninstall && engine.ReleaseEngine != "" {
+		if ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE"); p.Mode == "service" && ref != "" && ref != engine.ReleaseEngine {
+			return nil, errors.New("service engine conflicts with release")
+		}
+		rollback := os.Getenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID")
+		current := os.Getenv("SEENZUS_GATEWAY_CURRENT_PACKAGE")
+		prior := engine.Retention{ID: rollback}
+		if current != "" && rollback == "" {
+			return nil, bad("Current package requires the independently verified retained ID.")
+		}
+		if rollback != "" || deploy.LegacyFull(filepath.Join(p.data, "deploy")) {
+			if !p.ownsData() {
+				return nil, bad("Rollback image requires the original managed data root.")
+			}
+			old, installed, err := p.load()
+			if err != nil {
+				return nil, err
+			}
+			prior.Installed = installed && rollback != ""
+			prior.AfterRemoval = !installed && rollback != ""
+			if installed {
+				if old.RollbackImage != "" {
+					prior.CurrentPin, err = priorPackage(current, old.SHA256)
+					if err != nil {
+						return nil, err
+					}
+					if old.InstalledEngine != "" && prior.CurrentPin != old.InstalledEngine {
+						return nil, bad("Current package pin differs from the installation receipt.")
+					}
+				} else if current != "" || old.InstalledEngine != "" && rollback != "" {
+					return nil, bad("Original rollback identity is missing.")
+				}
+				if old.Deactivated || old.RollbackImage != "" && old.RollbackImage != rollback || p.verifyFiles(old) != nil {
+					return nil, bad("Original installation receipt or image identity differs.")
+				}
+				if b, err := config.ReadManagedFile(p.binary); err != nil || digest(b) != old.SHA256 {
+					return nil, bad("Original executable differs from its receipt.")
+				}
+			}
+		}
+		if err := engine.VerifyInstallEngine(ctx, p.data, os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE"), p.Mode == "service" || p.Scope == "system", prior); err != nil {
+			return nil, err
+		}
+		report["engine_image"] = engine.ReleaseEngine
 	}
 	if p.DryRun {
 		return report, nil
@@ -295,6 +375,12 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		return err
 	}
 	r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest(binary), AddedPath: old.AddedPath, PathWasMissing: old.PathWasMissing, Hosts: old.Hosts}
+	if engine.ReleaseEngine != "" {
+		r.RollbackImage = os.Getenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID")
+		if r.RollbackImage != "" {
+			r.InstalledEngine = engine.ReleaseEngine
+		}
+	}
 	var undo changes
 	defer func() {
 		if err != nil {

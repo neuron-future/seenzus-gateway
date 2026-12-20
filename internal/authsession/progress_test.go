@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/neuron-future/seenzus-gateway/internal/adapter/xiaomi"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -84,6 +85,7 @@ func testDelivered(t *testing.T, paste bool) {
 	}))
 	defer core.Close()
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	port := core.Listener.Addr().(*net.TCPAddr).Port
 	if e := config.WritePrivate(root, "engine.json", object{"token": "fixture"}); e != nil {
 		t.Fatal(e)
@@ -204,6 +206,7 @@ func TestResetDiscardsQueuedRelayReadback(t *testing.T) {
 	gate := &observedGate{waiting: make(chan struct{}), released: make(chan struct{})}
 	var reads atomic.Int32
 	root := t.TempDir()
+	availabilitytest.Enable(t, root)
 	m := New(root, core.Listener.Addr().(*net.TCPAddr).Port, guarded(t, func(ctx context.Context, g, a string, data object) (any, error) {
 		if g == "device" || a == "search" {
 			return []object{}, nil

@@ -2,12 +2,15 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode/utf16"
 
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 )
 
@@ -20,7 +23,13 @@ type remoteGateway struct {
 
 func (g remoteGateway) Changes() <-chan struct{} { return g.manager.Changes() }
 func (g remoteGateway) Auth(ctx, binding context.Context, action, owner string, body map[string]any) (map[string]any, error) {
-	if action != "status" {
+	// Starting only queues work. Cancellation must reach an in-flight call
+	// even while it holds gate. Reset unpublishes the manager before Close.
+	if action == "start" || action == "cancel" {
+		if g.manager != g.server.waiter.Load() || g.server.readOnly {
+			return nil, invalidArgs()
+		}
+	} else if action != "status" {
 		if !g.server.gate.TryLock() {
 			return nil, invalidArgs()
 		}
@@ -93,7 +102,13 @@ func (g remoteGateway) Search(ctx context.Context, query string) (map[string]any
 	if s.sessions != g.manager || ctx.Err() != nil || s.readOnly {
 		return nil, invalidArgs()
 	}
-	raw, err := s.coreCall(ctx, "integration", "search", map[string]any{"query": query, "limit": 40})
+	args := map[string]any{"query": query, "limit": 40}
+	raw, err := s.coreCall(ctx, "integration", "search", args)
+	var fault *config.Fault
+	if errors.As(err, &fault) && fault.Code == availability.Code {
+		// The channel reports any error as an unreachable gateway.
+		return map[string]any{"integrations": []map[string]string{}, "note": fault.Message}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -105,5 +120,9 @@ func (g remoteGateway) Search(ctx context.Context, query string) (map[string]any
 	for _, row := range rows {
 		items = append(items, map[string]string{"name": gatewayTitle(row.Name, row.Domain), "domain": row.Domain})
 	}
-	return map[string]any{"integrations": items}, nil
+	result := map[string]any{"integrations": items}
+	if note := s.searchNote("integration", "search", args, nil); note != "" {
+		result["note"] = note
+	}
+	return result, nil
 }

@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import check_compliance as policy
 import ota_release
 import engine_packages
+import distribution
 
 
 def add_file(archive, name, data, executable=False):
@@ -34,6 +35,8 @@ def build(folder, version, engine_image=None, *, key=None, base=None, channel="s
         output = folder / executable
         flags = (f"-s -w -buildid=seenzus-gateway-v{version}-{target} "
                  f"-X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion={version}")
+        if engine_image:
+            flags += " -X github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + engine_image
         if key is not None:
             flags += " -X github.com/neuron-future/seenzus-gateway/internal/updater.publicKeyHex=" + ota_release.public_hex(key)
         env = dict(os.environ, CGO_ENABLED="0", GOOS=system, GOARCH=arch, GOFLAGS="")
@@ -95,6 +98,8 @@ def publish_local(out, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=policy.OUTPUT, help="Destination inside output/m3")
+    parser.add_argument("--installer-output", type=Path, help="Fresh five-file directory below --output")
+    parser.add_argument("--proof-dir", type=Path, help="Fresh signed distribution metadata directory for CI")
     parser.add_argument("--tag", help="Require a matching vX.Y.Z tag for a hosted release")
     parser.add_argument("--engine-image", help="Immutable GHCR digest from the multi-platform build")
     parser.add_argument("--engine-packages", type=Path, help="Debian package inventory for --engine-image")
@@ -114,6 +119,15 @@ def main():
     out = args.output.resolve()
     policy.require(out.is_relative_to(policy.OUTPUT) and policy.OUTPUT.resolve() == policy.OUTPUT,
                    "Output must be inside output/m3")
+    if args.installer_output:
+        dest = args.installer_output.absolute()
+        policy.require(dest == dest.resolve() and dest.parent == out and not dest.exists() and
+                       dest.name.lower() not in {"release", "bin"}, "Expected a fresh installer output")
+    if args.tag or args.proof_dir:
+        policy.require(args.tag and args.proof_dir and args.engine_image and args.engine_packages and
+                       key is not None and args.ota_channel == "stable" and
+                       args.ota_base_url == "https://neuron-future.github.io/seenzus-gateway-releases/ota",
+                       "Hosted builds require approved stable signing, sources and distribution proofs")
     policy.check()
     version = policy.version()
     if args.tag is not None:
@@ -126,7 +140,12 @@ def main():
               channel=args.ota_channel or "stable",
               inventory=args.engine_packages.read_bytes() if args.engine_packages else None)
         policy.check_artifacts(folder, version)
+        if args.proof_dir:
+            distribution.sign(folder, args.tag, args.engine_packages.parent, args.proof_dir, key)
+            distribution.validate_local(folder, args.tag, args.proof_dir, ota_release.expected_pin())
         publish_local(out, folder)
+    if args.installer_output:
+        distribution.export(out / "release", "v" + version, dest)
     print("Verified release:", out / "release")
 
 

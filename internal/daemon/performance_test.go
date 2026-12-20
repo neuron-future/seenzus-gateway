@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/service"
 )
@@ -75,6 +76,7 @@ func TestCompanionReadLatency(t *testing.T) {
 		t.Skip("protected Docker selection ignores test PATH")
 	}
 	s, a := entryFixture(t)
+	availabilitytest.Enable(t, s.root)
 	if err := s.reset(); err != nil {
 		t.Fatal(err)
 	}

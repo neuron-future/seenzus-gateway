@@ -9,7 +9,9 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"github.com/neuron-future/seenzus-gateway/internal/mcp"
 )
@@ -62,6 +64,10 @@ func (s *Server) serveClients(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, _, ok := s.browser(r, base); !ok {
 			fail(w, 3, 401, "login_required", "Sign in to this gateway.")
+			return
+		}
+		if availability.LogoHidden(s.root, domain) {
+			http.NotFound(w, r) // the page shows a letter instead
 			return
 		}
 		s.icons.Serve(w, r, domain)
@@ -205,6 +211,10 @@ func (s *Server) waitAuth(ctx context.Context, r *http.Request, external bool, a
 	if !ok || current != p || m != s.waiter.Load() {
 		return nil, forbidden()
 	}
+	if result.FirstConnection {
+		defer s.lockClient(true)()
+		result = s.suggestSeenzus(ctx, result)
+	}
 	return result, err
 }
 
@@ -332,7 +342,11 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			err = invalidArgs()
 		}
 	case "command":
-		if req.Group == "update" && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
+		if req.Group == "device" && req.Action == "call" && (len(raw) != 3 || raw["group"] != "device" || raw["action"] != "call" || raw["args"] == nil) {
+			err = invalidArgs()
+			break
+		}
+		if (req.Group == "update" || req.Group == "connector") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}
 		directBind := req.Group == "connector" && req.Action == "bind" && req.Args["operation"] != "wait" && (req.Args["mode"] == "lan" || req.Args["mode"] == "relay")
@@ -342,6 +356,9 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		}
 		if req.Args == nil {
 			req.Args = map[string]any{}
+		}
+		if (req.Group == "gateway" || req.Group == "connector") && req.Action == "status" && s.localSocket(r) {
+			ctx = seenzus.WithLocalBindingID(ctx)
 		}
 		value, err = s.clientCall(ctx, p, base, "web", req.Group, req.Action, req.Args)
 	default:

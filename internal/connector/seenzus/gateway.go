@@ -2,11 +2,14 @@ package seenzus
 
 import (
 	"context"
+	"errors"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 // Gateway is wired before Run. No raw daemon command, file or provider URL
@@ -113,11 +116,20 @@ func (c *Connector) manage(ctx context.Context, b Binding, r command) response {
 			return bad
 		}
 		data, err = c.gateway.Search(ctx, q)
-	case "GET auth/status", "POST auth/start", "POST auth/submit", "POST auth/callback":
+	case "GET auth/status", "POST auth/start", "POST auth/submit", "POST auth/callback", "POST auth/cancel":
 		if r.Method == "POST" && !c.fence.accept(r.MsgID) {
 			return denied(409, "Duplicate or busy")
 		}
 		data, err = c.gateway.Auth(ctx, c.bindingCtx, strings.TrimPrefix(action, "auth/"), owner, r.Body)
+		var fault *config.Fault
+		if (action == "auth/start" || action == "auth/cancel") && errors.As(err, &fault) {
+			if fault.Code == "invalid_authorization" {
+				return bad
+			}
+			if action == "auth/start" && fault.Code == "authorization_conflict" {
+				return response{outcome: outcome{Status: 409, Error: "authorization_conflict"}}
+			}
+		}
 	default:
 		return denied(404, "Endpoint unavailable")
 	}

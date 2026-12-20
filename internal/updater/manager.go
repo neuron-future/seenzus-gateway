@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -96,6 +97,9 @@ func (m *Manager) init() {
 	}
 	m.cfg = settings.Update
 	m.image = settings.EngineImage
+	if engine.ReleaseEngine != "" {
+		m.image = engine.ReleaseEngine
+	}
 	if m.image == "" {
 		m.image = config.BuiltinEngine
 	}
@@ -126,7 +130,7 @@ func (m *Manager) init() {
 			if e != nil || !newer(doc.Version, m.current) || !m.cfg.Enabled {
 				s.Phase = "idle"
 				s.Signed = proof{}
-			} else if m.mode == "notify_only" {
+			} else if m.mode == "notify_only" || manualInstall(doc) {
 				s.Phase = "available"
 			} else if s.Phase == "ready" && m.staged(doc) != nil {
 				s.Phase = "error"
@@ -206,6 +210,13 @@ func (m *Manager) snapshot() (state, config.UpdateSettings) {
 }
 func (m *Manager) SetApplyGuard(f func() func())                   { m.guard = f }
 func (m *Manager) SetEngine(f func(context.Context, string) error) { m.engine = f }
+
+const manualInstallHint = "The engine digest changed. Verify the matching release ZIP and follow docs/INSTALL.md to replace the gateway while keeping data."
+
+func manualInstall(doc manifest) bool {
+	return engine.ReleaseEngine != "" && doc.EngineImage != engine.ReleaseEngine
+}
+
 func (m *Manager) Status() map[string]any {
 	// Sample the phase and its attempt together. The stream never takes mu.
 	m.mu.RLock()
@@ -260,7 +271,11 @@ func (m *Manager) Status() map[string]any {
 		}
 		out["notes_url"] = doc.NotesURL
 		out["notes_summary"] = doc.NotesSummary
-		if s.Phase == "ready" {
+		if mode == "native" && (s.Phase == "available" || s.Phase == "ready") && manualInstall(doc) {
+			out["state"] = "available"
+			out["manual_install_required"] = true
+			out["upgrade_hint"] = manualInstallHint
+		} else if s.Phase == "ready" {
 			out["staged_sha256"] = doc.Targets[target].SHA
 		}
 		if doc.EngineImage != "" {
@@ -332,7 +347,7 @@ func (m *Manager) check(ctx context.Context, download bool) error {
 		} else if newer(doc.Version, m.current) {
 			s.Signed = p
 			s.Phase = "available"
-			if m.mode == "native" && (c.AutoDownload || download) {
+			if m.mode == "native" && !manualInstall(doc) && (c.AutoDownload || download) {
 				m.dlTotal.Store(doc.Targets[target].Size)
 				m.dlDone.Store(0)
 				s.Phase = "downloading"

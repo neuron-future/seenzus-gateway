@@ -85,7 +85,7 @@ func newer(a, b string) bool {
 	return false
 }
 func safeNotes(s string) string {
-	const releases = "https://github.com/neuron-future/seenzus-gateway-ota/releases"
+	const releases = "https://github.com/neuron-future/seenzus-gateway-releases/releases"
 	if s == releases {
 		return s
 	}
@@ -178,10 +178,7 @@ func (m *Manager) get(ctx context.Context, url string, limit int64, w io.Writer)
 	return n, nil
 }
 func (m *Manager) fetch(ctx context.Context, c config.UpdateSettings) (proof, error) {
-	url := c.ManifestURL
-	if url == config.DefaultManifest && c.Channel == "beta" {
-		url = strings.Replace(url, "/stable/", "/beta/", 1)
-	}
+	url := c.ManifestEndpoint()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var raw, sig bytes.Buffer

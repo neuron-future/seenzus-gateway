@@ -3,6 +3,7 @@ package authsession
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -568,8 +569,8 @@ func TestRemoteSensitiveCamelCase(t *testing.T) {
 	remoteCall(t, m, "start", nil, nil, true)
 	v := awaitRemote(t, m, "form")
 	fields := mapAt(v["step"])["fields"].([]object)
-	raw, err := json.Marshal(v)
-	if err != nil || strings.Contains(string(raw), "7138") || fields[0]["secret"] != true || fields[1]["secret"] != true || fields[1]["type"] != "password" || fields[2]["secret"] != false || fields[2]["default"] == nil {
+	checkRemoteSnapshot(t, v, "7138")
+	if fields[0]["secret"] != true || fields[1]["secret"] != true || fields[1]["type"] != "password" || fields[2]["secret"] != false || fields[2]["default"] == nil {
 		t.Fatal("incorrect first snapshot masking")
 	}
 }
@@ -630,8 +631,8 @@ func TestRemotePrivateMenu(t *testing.T) {
 			}
 			remoteCall(t, m, "start", nil, nil, true)
 			v := awaitRemote(t, m, "failed")
-			raw, err := json.Marshal(v)
-			if err != nil || strings.Contains(string(raw), "7138") || mapAt(v["step"])["code"] != "unsupported_step" {
+			checkRemoteSnapshot(t, v, "7138")
+			if mapAt(v["step"])["code"] != "unsupported_step" {
 				t.Fatal("private menu not suppressed")
 			}
 		})
@@ -670,10 +671,7 @@ func TestRemoteSecretAliases(t *testing.T) {
 			}
 			remoteCall(t, m, "start", nil, nil, true)
 			v := awaitRemote(t, m, "form")
-			raw, err := json.Marshal(v)
-			if err != nil || strings.Contains(string(raw), "7138") || strings.Contains(string(raw), "code_alpha") || strings.Contains(string(raw), "code alpha") {
-				t.Fatal("private engine key leaked")
-			}
+			checkRemoteSnapshot(t, v, "7138", "code_alpha", "code alpha")
 			values := object{}
 			fields := mapAt(v["step"])["fields"].([]object)
 			if len(fields) != len(rows) {
@@ -698,8 +696,8 @@ func TestRemoteSecretAliases(t *testing.T) {
 			remoteCall(t, m, "submit", v, object{"values": want}, false)
 			remoteCall(t, m, "submit", v, object{"values": values}, true)
 			failed := awaitRemote(t, m, "failed")
-			raw, err = json.Marshal(failed)
-			if err != nil || !submitted.Load() || strings.Contains(string(raw), "8519") || mapAt(failed["step"])["code"] != "unsupported_step" {
+			checkRemoteSnapshot(t, failed, "8519")
+			if !submitted.Load() || mapAt(failed["step"])["code"] != "unsupported_step" {
 				t.Fatal("aliased value not protected against echo")
 			}
 		})
@@ -762,10 +760,7 @@ func TestRemoteFirstSnapshotLabels(t *testing.T) {
 			}
 			remoteCall(t, m, "start", nil, nil, true)
 			v := awaitRemote(t, m, kind)
-			raw, err := json.Marshal(v)
-			if err != nil || strings.Contains(string(raw), "7138") {
-				t.Fatal("private translation leaked")
-			}
+			checkRemoteSnapshot(t, v, "7138")
 			step := mapAt(v["step"])
 			if kind == "menu" {
 				opts := step["options"].([]object)
@@ -790,14 +785,15 @@ func TestRemoteFirstSnapshotLabels(t *testing.T) {
 
 // Exclude the independent random session ID, which could coincidentally
 // contain the short numeric fixture.
-func checkRemoteSnapshot(t *testing.T, v object, forbidden string) {
+func checkRemoteSnapshot(t *testing.T, v object, forbidden ...string) {
 	t.Helper()
+	id := stringAt(v, "sessionId")
+	if b, err := hex.DecodeString(id); err != nil || len(b) != 32 || id != strings.ToLower(id) {
+		t.Fatal("invalid generated session ID")
+	}
 	snapshot := maps.Clone(v)
 	snapshot["sessionId"] = "fixture"
-	raw, err := json.Marshal(snapshot)
-	if err != nil || strings.Contains(string(raw), forbidden) {
-		t.Fatal("unexpected private text in snapshot")
-	}
+	assertHidden(t, snapshot, forbidden...)
 }
 
 func TestRemoteMenuProjection(t *testing.T) {
@@ -961,8 +957,8 @@ func TestRemoteSensitiveHeading(t *testing.T) {
 		}
 		remoteCall(t, m, "start", nil, nil, true)
 		v := awaitRemote(t, m, "form")
-		raw, err := json.Marshal(v)
-		if err != nil || strings.Contains(string(raw), "7138") || mapAt(v["step"])[key] != nil {
+		checkRemoteSnapshot(t, v, "7138")
+		if mapAt(v["step"])[key] != nil {
 			t.Fatal("sensitive heading published")
 		}
 		for i, f := range mapAt(v["step"])["fields"].([]object) {

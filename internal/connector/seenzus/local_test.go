@@ -29,7 +29,7 @@ type localPool struct {
 func (p *localPool) View() (pool.Snapshot, <-chan struct{}) {
 	return pool.Snapshot{Ready: true, Devices: []pool.Device{{Entities: []pool.Entity{{ID: "switch.fixture", Available: !p.offline}}}}}, nil
 }
-func (p *localPool) PrepareControl(domain, service string, body object) (func(context.Context) (any, error), error) {
+func (p *localPool) PrepareControl(domain, service string, body object, person bool) (func(context.Context) (any, error), error) {
 	if domain != "switch" || service != "turn_on" || len(body) != 1 || body["entity_id"] != "switch.fixture" {
 		return nil, invalid()
 	}
@@ -94,6 +94,24 @@ func newLocalClient(t *testing.T) *localClient {
 		t.Fatal("grant response")
 	}
 	return client
+}
+
+func TestBindingIDStaysLocal(t *testing.T) {
+	c := newLocalClient(t)
+	c.binding.BindingID = fixtureHex(32)
+	c.connector.SetGateway(new(fakeGateway))
+	c.connector.bindingCtx = c.ctx
+	info := c.connector.manage(c.ctx, c.binding, command{Method: "GET", Path: gatewayPrefix + "integrations", Body: object{"owner": strings.Repeat("a", 64)}})
+	grant := c.connector.manage(c.ctx, c.binding, command{Method: "POST", Path: gatewayPrefix + "lan/grant", Body: c.body})
+	if info.Status != 200 || grant.Status != 200 {
+		t.Fatal("expected successful management and LAN grant responses")
+	}
+	for _, v := range []any{c.connector.presence(c.binding, "online"), c.connector.presence(c.binding, "offline"), info.Data, grant.Data} {
+		raw, err := json.Marshal(v)
+		if err != nil || strings.Contains(string(raw), c.binding.BindingID) || strings.Contains(string(raw), "binding_id") {
+			t.Fatal("local binding ID exposed remotely")
+		}
+	}
 }
 
 func (c *localClient) packet(raw []byte) string {

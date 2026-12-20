@@ -1,0 +1,260 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/neuron-future/seenzus-gateway/deploy"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+// Set by the hosted builder, independently of flags, environment and mutable settings.
+var ReleaseEngine string
+
+type imageProbe func(...string) (string, error)
+
+func verifyPinnedImage(run imageProbe, pin, selected, configured, arch string) error {
+	return verifyImages(run, pin, selected, configured, arch, "")
+}
+
+var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
+
+// Only a separately confirmed personal rollback image can remain under
+// the old tag. It is never selected for Compose or used as a pull fallback.
+func verifyImages(run imageProbe, pin, selected, configured, arch, rollback string) error {
+	if !config.ValidEngineImage(pin) || !strings.HasPrefix(pin, config.EngineRepository+"@sha256:") || selected != pin ||
+		configured != "" && configured != pin || rollback != "" && (!imageID.MatchString(rollback) || configured != "") {
+		return errors.New("engine reference conflict: retain the existing installation and restore its verified configuration or use its matching release")
+	}
+	existing, err := run("image", "ls", "--quiet", "--no-trunc", config.BuiltinEngine)
+	if err != nil {
+		return errors.New("cannot check the local engine tag")
+	}
+	if rollback != "" && strings.TrimSpace(existing) != rollback && strings.TrimSpace(existing) != strings.TrimPrefix(rollback, "sha256:") {
+		return errors.New("old image ID changed or missing; keep the original installation")
+	}
+	var id string
+	for _, ref := range []string{config.BuiltinEngine, pin} {
+		if ref == config.BuiltinEngine && strings.TrimSpace(existing) == "" {
+			continue
+		}
+		raw, err := run("image", "inspect", "--format", "{{json .}}", ref)
+		if err != nil {
+			return fmt.Errorf("cannot verify engine: prefetch docker pull --platform linux/%s %s and retry without changing existing tags", arch, pin)
+		}
+		var image struct {
+			ID               string
+			RepoDigests      []string
+			Os, Architecture string
+			Config           struct {
+				Entrypoint []string
+				Labels     map[string]string
+			}
+		}
+		if json.Unmarshal([]byte(raw), &image) != nil || image.ID == "" || image.Os != "linux" || image.Architecture != arch {
+			return errors.New("cannot confirm engine architecture or ID")
+		}
+		if ref == config.BuiltinEngine && rollback != "" {
+			legacy := strings.Replace("https://github.com/neuron-future/seenzus-gateway-releases/releases", "-releases/", "-ota/", 1)
+			if image.ID != rollback || len(image.RepoDigests) != 0 ||
+				image.Config.Labels["org.opencontainers.image.documentation"] != legacy ||
+				!slices.Equal(image.Config.Entrypoint, []string{"/bin/sh", "/usr/local/bin/seenzus-gateway-engine-entry"}) {
+				return errors.New("cannot verify original local rollback image")
+			}
+			continue
+		}
+		if !slices.Contains(image.RepoDigests, pin) || id != "" && image.ID != id || image.ID == rollback {
+			return errors.New("engine digest or platform conflict: keep the existing image and installation, verify the matching ZIP or use a clean Docker environment")
+		}
+		id = image.ID
+	}
+	return nil
+}
+
+func VerifyReleaseEngine(ctx context.Context, root, selected string, machine bool) error {
+	var rollback string
+	if !machine && ReleaseEngine != "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		b, err := config.ReadManagedFile(exe + ".install.json")
+		if err == nil {
+			var receipt struct{ Binary, Data, RollbackImage string }
+			if json.Unmarshal(b, &receipt) != nil || receipt.Binary != exe || receipt.Data != root {
+				return errors.New("invalid installed engine receipt")
+			}
+			rollback = receipt.RollbackImage
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return VerifyInstallEngine(ctx, root, selected, machine, Retention{ID: rollback})
+}
+
+// A second manual replacement keeps ID for rollback but checks the
+// running container against the previous signed package, never the next.
+type Retention struct {
+	ID, CurrentPin          string
+	Installed, AfterRemoval bool
+}
+
+func VerifyInstallEngine(ctx context.Context, root, selected string, machine bool, prior Retention) error {
+	rollback := prior.ID
+	if ReleaseEngine == "" {
+		return nil
+	}
+	settings, err := config.Load(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dirName := filepath.Join(root, "deploy")
+	if err = deploy.CheckReleaseTemplates(dirName, machine); err != nil {
+		return err
+	}
+	if rollback != "" && (machine || !deploy.LegacyFull(dirName)) || deploy.LegacyFull(dirName) && settings.InstallID == "" {
+		return errors.New("rollback image requires a recognized personal installation")
+	}
+	docker, err := DockerPath()
+	if err != nil {
+		return err
+	}
+	run := func(args ...string) (string, error) {
+		cmd, err := DockerCommand(ctx, docker, args...)
+		if err != nil {
+			return "", err
+		}
+		config.HideWindow(cmd)
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	if err = verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback); err != nil {
+		return err
+	}
+	if prior.Installed || prior.AfterRemoval {
+		project := (&Client{Root: root}).Project()
+		container, err := run("ps", "--quiet", "--no-trunc", "--filter", "label=com.docker.compose.project="+project, "--filter", "label=com.docker.compose.service=seenzus-gateway-engine")
+		if prior.AfterRemoval {
+			if err != nil || strings.TrimSpace(container) != "" {
+				return errors.New("missing receipt while engine may still be running; verify removal before continuing")
+			}
+		} else {
+			if err != nil || !imageID.MatchString("sha256:"+strings.TrimSpace(container)) {
+				return errors.New("cannot identify a unique running engine for this installation")
+			}
+			active, err := run("container", "inspect", "--format", "{{.Image}}", strings.TrimSpace(container))
+			if err != nil {
+				return errors.New("cannot inspect running engine")
+			}
+			expected := rollback
+			if pin := prior.CurrentPin; pin != "" {
+				if !config.ValidEngineImage(pin) || !strings.HasPrefix(pin, config.EngineRepository+"@sha256:") {
+					return errors.New("invalid current package engine reference")
+				}
+				var info struct {
+					ID, Os, Architecture string
+					RepoDigests          []string
+				}
+				raw, err := run("image", "inspect", "--format", "{{json .}}", pin)
+				if err != nil || json.Unmarshal([]byte(raw), &info) != nil || !imageID.MatchString(info.ID) || info.ID == rollback || info.Os != "linux" || info.Architecture != runtime.GOARCH || !slices.Contains(info.RepoDigests, pin) {
+					return errors.New("cannot verify engine of current signed package; keep existing installation")
+				}
+				expected = info.ID
+			}
+			if strings.TrimSpace(active) != expected {
+				return errors.New("running engine differs from the verified current installation")
+			}
+		}
+	}
+	// Resolve the exact embedded templates without writing to the installation.
+	dir, err := os.MkdirTemp("", "gateway-preview-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err = deploy.Materialize(dir); err != nil {
+		return err
+	}
+	// Personal legacy YAML may have CRLF line endings. Resolve its
+	// exact bytes with the new pin in scratch, never rewrite the data root.
+	if !machine && deploy.LegacyFull(dirName) {
+		from := filepath.Join(dirName, "compose.base.yml")
+		b, err := os.ReadFile(from)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, "compose.base.yml"), b, 0600); err != nil {
+			return err
+		}
+		if err = deploy.CheckReleaseTemplates(dirName, false); err != nil {
+			return err
+		}
+	}
+	base := "compose.base.yml"
+	if machine {
+		base = "compose.machine.yml"
+	}
+	args := []string{"compose", "--project-name", "gateway-preview", "-f", filepath.Join(dir, base)}
+	env := []string{"SEENZUS_GATEWAY_MANAGED_ENGINE=" + ReleaseEngine, "SEENZUS_GATEWAY_DATA_DIR=" + filepath.ToSlash(root), platformEnv()}
+	return verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine)
+}
+
+func platformEnv() string {
+	return "SEENZUS_GATEWAY_ENGINE_PLATFORM=linux/" + runtime.GOARCH
+}
+
+func pinnedArgs(args []string, dir string, machine bool) []string {
+	args = append(args, "-f", filepath.Join(dir, "compose.pinned.yml"))
+	if machine {
+		args = append(args, "-f", filepath.Join(dir, "compose.pinned-init.yml"))
+	}
+	return args
+}
+
+func verifyResolved(ctx context.Context, docker string, args, env []string, dir string, machine bool) error {
+	cmd, err := DockerCommand(ctx, docker, append(slices.Clone(args), "--profile", "*", "config", "--format", "json")...)
+	if err != nil {
+		return err
+	}
+	cmd.Env = append(cmd.Env, env...)
+	if cmd.Dir == "" {
+		cmd.Dir = dir
+	}
+	config.HideWindow(cmd)
+	raw, err := cmd.Output()
+	if err != nil {
+		return errors.New("cannot verify final Compose engine configuration")
+	}
+	return checkResolution(raw, ReleaseEngine, runtime.GOARCH, machine)
+}
+
+func checkResolution(raw []byte, pin, arch string, machine bool) error {
+	var doc struct {
+		Services map[string]struct {
+			Image, Platform string
+			PullPolicy      string `json:"pull_policy"`
+			Build           any
+		}
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return errors.New("invalid Compose result")
+	}
+	for _, name := range []string{"seenzus-gateway-engine", "seenzus-gateway-init"} {
+		if !machine && name == "seenzus-gateway-init" {
+			continue
+		}
+		item := doc.Services[name]
+		if item.Image != pin || item.Build != nil || item.Platform != "linux/"+arch || item.PullPolicy != "never" {
+			return errors.New("Compose resolved an unverified engine or platform")
+		}
+	}
+	return nil
+}

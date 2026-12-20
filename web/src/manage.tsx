@@ -1,4 +1,4 @@
-import { tr } from "./i18n";
+import { faultMessage, tr } from "./i18n";
 import { useEffect, useState } from "preact/hooks";
 import {
   Archive,
@@ -14,6 +14,7 @@ import {
 } from "lucide-preact";
 import {
   api,
+  ApiError,
   command,
   date,
   message,
@@ -33,6 +34,7 @@ export type Confirmation = {
   description: () => string;
   label: () => string;
   run: () => Promise<void>;
+  localUnbind?: { bridgeID: string; bindingID: string; pending: boolean; run: () => Promise<void> };
 };
 export function Confirm({
   item,
@@ -41,8 +43,30 @@ export function Confirm({
   item: Confirmation;
   close: () => void;
 }) {
-  const [busy, setBusy] = useState(false),
+  const [pending, setPending] = useState(item.localUnbind?.pending),
+    [stale, setStale] = useState(false),
+    [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  async function submit(run: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await run();
+      close();
+    } catch (e) {
+      if (item.localUnbind && e instanceof ApiError && e.code === "cleanup_pending")
+        setPending(true);
+      else {
+        if (item.localUnbind && e instanceof ApiError && e.code === "binding_changed") {
+          setPending(false);
+          setStale(true);
+        }
+        setError(message(e));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <Modal
       title={item.title()}
@@ -51,6 +75,12 @@ export function Confirm({
       }}
     >
       <p>{item.description()}</p>
+      {pending && item.localUnbind && (
+        <>
+          <Notice text={faultMessage("cleanup_pending")} />
+          <p>{tr("强制解绑只会清除本机绑定，远端可能仍保留设备目录和在线状态。", "Forcing local removal may leave the device catalog and online status on the broker.")}</p>
+        </>
+      )}
       <Notice text={error} />
       <div class="actions end">
         <button class="btn" disabled={busy} onClick={close}>
@@ -58,21 +88,16 @@ export function Confirm({
         </button>
         <button
           class="danger"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await item.run();
-              close();
-            } catch (e) {
-              setError(message(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
+          disabled={busy || stale}
+          onClick={() => submit(item.run)}
         >
           {busy ? tr("执行中…", "Working…") : item.label()}
         </button>
+        {pending && item.localUnbind && (
+          <button class="danger" disabled={busy} onClick={() => submit(item.localUnbind!.run)}>
+            {tr("强制仅解绑本地", "Force local unbind")}
+          </button>
+        )}
       </div>
     </Modal>
   );
@@ -85,7 +110,7 @@ export function AgentGuide({
   access: () => void;
 }) {
   const phrases = [
-    tr("帮我接入米家设备", "Connect my Xiaomi Home devices"),
+    tr("帮我接入家里的智能设备", "Connect my smart home devices"),
     tr("帮我开启本地 Mosquitto 并接入 MQTT", "Start Mosquitto locally and connect MQTT"),
     tr("列出当前可接入的第三方集成", "List available third-party integrations"),
   ];
@@ -241,6 +266,18 @@ export function AccessPanel({
     [formError, setFormError] = useState(""),
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
+  const bridgeID = connector.bridge_id, bindingID = connector.binding_id;
+  async function unbind(bridge_id: string, binding_id: string, force = false) {
+    await command("connector", "unbind", {
+      kind: "seenzus",
+      yes: true,
+      bridge_id,
+      binding_id,
+      ...(force ? { force: true } : {}),
+    });
+    setPairing(false);
+    refresh();
+  }
   const config = JSON.stringify(
     {
       mcpServers: {
@@ -305,7 +342,7 @@ export function AccessPanel({
                 : connector.machine_name || tr("本机网关", "Local gateway")}
             </strong>
             <small>
-              {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("将本机设备接入 seenzus", "Connect local devices to seenzus")}
+              {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("可选，用于远程控制、自动化和成员共享", "Optional. For control while away, automations and sharing with members")}
             </small>
             {connector.bound && (
               <small>
@@ -320,18 +357,14 @@ export function AccessPanel({
             (connector.bound ? (
               <button
                 class="btn"
-                onClick={() =>
+                disabled={!bridgeID || !bindingID}
+                onClick={() => bridgeID && bindingID &&
                   confirm({
                     title: () => tr("解绑 seenzus", "Unpair from seenzus"),
                     description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
                     label: () => tr("确认解绑", "Confirm unpairing"),
-                    run: async () => {
-                      await command("connector", "unbind", {
-                        kind: "seenzus",
-                        yes: true,
-                      });
-                      refresh();
-                    },
+                    run: () => unbind(bridgeID, bindingID),
+                    localUnbind: { bridgeID, bindingID, pending: !!connector.pending_cleanup, run: () => unbind(bridgeID, bindingID, true) },
                   })
                 }
               >
@@ -343,7 +376,7 @@ export function AccessPanel({
                 onClick={() => setPairing((v) => !v)}
                 aria-expanded={pairing}
               >
-                {pairing ? tr("收起配对", "Hide pairing") : tr("绑定 seenzus", "Pair with seenzus")}{" "}
+                {pairing ? tr("收起配对", "Hide pairing") : tr("连接 seenzus", "Connect seenzus")}{" "}
                 <ChevronRight size={14} />
               </button>
             ))}
@@ -351,6 +384,7 @@ export function AccessPanel({
         {pairing && !connector.bound && admin && (
           <PairPanel
             machineName={connector.machine_name}
+            close={() => setPairing(false)}
             bound={() => {
               setPairing(false);
               refresh();

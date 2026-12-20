@@ -215,7 +215,8 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			if len(args) != 1 || control.Str(args, "session_id") == "" {
 				return nil, invalidArgs()
 			}
-			return s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			result, e := s.sessions.Poll(ctx, p.id, control.Str(args, "session_id"))
+			return s.suggestSeenzus(ctx, result), e
 		}
 
 		if action == "submit" {
@@ -229,7 +230,7 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 			}
 			result, e := s.sessions.SubmitAgent(ctx, p.id, input)
 			s.audit.record(source, "auth", "submit", e)
-			return result, e
+			return s.suggestSeenzus(ctx, result), e
 		}
 		if action != "start" {
 			return nil, invalidArgs()
@@ -261,6 +262,9 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 		ctx = s.pairingContext(ctx, p, source, base)
 		result, err := s.sessions.Create(ctx, p.id, base, req)
 		s.audit.record(source, "auth", "start", err)
+		if req.Agent {
+			result = s.suggestSeenzus(ctx, result)
+		}
 		return result, err
 	}
 	cmd, ok := control.Lookup(group, action)
@@ -270,15 +274,29 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 	if cmd.Writes && s.scope(p) != "admin" {
 		return nil, forbidden()
 	}
+	// A pre-upgrade browser may still hold an old force confirmation
+	// containing only a reusable bridge ID. Require a fresh confirmation.
+	if source == "web" && group == "connector" && action == "unbind" && control.Bool(args, "force") {
+		_, bridge := args["bridge_id"]
+		_, binding := args["binding_id"]
+		if !bridge || !binding {
+			return nil, config.NewError(3, "binding_changed", "Refresh and confirm the current binding before forcing local unbind.")
+		}
+	}
 	if group == "connector" && action == "bind" && args["mode"] != nil {
 		if s.publicURL != "" && source != "web" {
 			base = s.publicURL
 		}
 		ctx = s.pairingContext(ctx, p, source, base)
 	}
+	// Browser sessions authenticate the session, not an operator's presence
+	// or consent for this action. Only a verified connector can attest that.
 	result, e := s.coreCall(ctx, group, action, args)
 	if cmd.Writes && !pairingRead(cmd, args, result) {
 		s.audit.record(source, group, action, e)
+	}
+	if note := s.searchNote(group, action, args, e); note != "" && source == "mcp" {
+		return map[string]any{"items": result, "note": note}, nil
 	}
 	return result, e
 }

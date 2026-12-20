@@ -27,25 +27,27 @@ def embedded(key):
     return b"".join((policy.ROOT / n).read_bytes() for n in policy.LEGAL) + ota.public_hex(key).encode() + b"\0"
 
 
-def synthetic_release(folder, key, digit="1"):
+def synthetic_release(folder, key, digit="1", *, index=None):
     """Use the real archive/signing code with tiny, non-executable platform fixtures."""
     import release
     from unittest.mock import patch
 
     folder.mkdir(parents=True)
-    image = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + digit * 64
+    image = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + (index or digit * 64)
     version = policy.version()
     run = subprocess.run
 
     def fixture(cmd, **kwargs):
         if cmd[:2] != ["go", "build"]:
             return run(cmd, **kwargs)
+        flags = cmd[cmd.index("-ldflags") + 1].split()
+        assert "github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + image in flags
         platform, arch = kwargs["env"]["GOOS"], kwargs["env"]["GOARCH"]
         magic = {"linux": b"\x7fELF", "windows": b"MZ", "darwin": b"\xcf\xfa\xed\xfe"}[platform]
         machine = 62 if arch == "amd64" else 183
         data = magic.ljust(18, b"\0") + machine.to_bytes(2, "little")
         data += f"seenzus-gateway-v{version}-{platform}-{arch} GOOS={platform} GOARCH={arch}".encode()
-        Path(cmd[cmd.index("-o") + 1]).write_bytes(data + embedded(key))
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(data + embedded(key) + image.encode() + b"\0")
 
     with patch.object(subprocess, "run", fixture):
         release.build(folder, version, image, key=key, base=pages.BASE, inventory=inventory(image))
@@ -246,6 +248,9 @@ class DistributionChecks(unittest.TestCase):
         self.make_source()
         sources.build(self.meta, self.spool, self.output, self.tag, limit=4096)
         names = sources.verify_assets(self.output, self.tag)
+        repeated = self.root / "repeat"
+        sources.build(self.meta, self.spool, repeated, self.tag, limit=4096)
+        self.assertEqual((self.output / sources.SUMS).read_bytes(), (repeated / sources.SUMS).read_bytes())
         self.assertTrue(names[1].endswith(".part-aa") and names[2].endswith(".part-ab"))
         data = b"".join((self.output / name).read_bytes() for name in names[1:])
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
@@ -269,16 +274,13 @@ class DistributionChecks(unittest.TestCase):
         sums = self.output / sources.SUMS
         assets = [dict(name=p.name, state="uploaded", digest="sha256:" + sources.digest(p))
                   for p in self.output.iterdir()]
-        record = dict(id=12, draft=True, tag_name=self.tag)
-        published = dict(record, draft=False)
-        with patch.object(public, "listing", return_value=assets), patch.object(public, "release", return_value=record), \
-                patch.object(public, "gh", side_effect=[sums.read_bytes(), json.dumps(published),
-                                                       json.dumps(published)]) as gh:
-            public.promote(self.tag)
-            self.assertEqual(gh.call_count, 3)
+        record = dict(id=12, draft=True, tag_name="engine-sources-" + self.tag)
+        expected = public.dist.source_files(self.tag, sums.read_bytes())
+        with patch.object(public, "listing", return_value=assets):
+            self.assertEqual(public.check_assets(record, expected), [])
             assets[0]["digest"] = "sha256:" + "f" * 64
             with self.assertRaisesRegex(ValueError, "digest differs"):
-                public.check_assets(record, sums)
+                public.check_assets(record, expected)
 
     def test_light_panther_kit(self):
         from unittest.mock import patch
@@ -303,6 +305,30 @@ class DistributionChecks(unittest.TestCase):
             self.assertNotIn(engine_packages.NAME.encode(), archive.extractfile(kit.SUMS).read())
             self.assertTrue(set(policy.LEGAL) <= set(archive.getnames()))
 
+    def test_local_engine_notices(self):
+        import engine_archive
+        import tarfile
+        layer = self.root / "layer.tar"
+        for error in ("", "missing", "changed", "duplicate"):
+            with tarfile.open(layer, "w") as output:
+                for name in policy.LEGAL:
+                    repeats = 1
+                    data = (policy.ROOT / name).read_bytes()
+                    if name == "NOTICE":
+                        if error == "missing":
+                            continue
+                        if error == "changed":
+                            data = b"x" + data[1:]
+                        if error == "duplicate":
+                            repeats = 2
+                    for _ in range(repeats):
+                        engine_archive.kit.add(output, "usr/local/share/licenses/seenzus-gateway/" + name, data)
+            if error:
+                with self.assertRaisesRegex(ValueError, "engine notice"):
+                    engine_archive.check_notices(layer)
+            else:
+                engine_archive.check_notices(layer)
+
     def test_notice_stub_and_workflow_order(self):
         from unittest.mock import patch
         original = policy.read
@@ -313,8 +339,12 @@ class DistributionChecks(unittest.TestCase):
                 policy.check_legal()
         workflow = original(".github/workflows/release.yml")
         policy.check_release_order(workflow)
-        for marker in ["--check-channel", "scripts/engine_sources.py verify", "scripts/engine_sources.py build",
-                       "scripts/ota_release.py", "--expected-public-key", "--stage"]:
+        for marker in ["scripts/anonymous_engine.py", "--check-channel", "scripts/engine_sources.py verify", "scripts/engine_sources.py build",
+                       "scripts/ota_release.py", "--expected-public-key", "--stage", "--proof-dir", "--public-commit", "--source-sums",
+                       "scripts/release_batch.py trust", "vars.SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS",
+                       'preflight_index "$engine_target"', "$engine-gateway-${GITHUB_REF_NAME#v}",
+                       "scripts/release_batch.py restore", "--fresh", "--previous", "--source-base",
+                       "scripts/release_batch.py seal", "scripts/release_batch.py store", "scripts/release_batch.py compare"]:
             with self.assertRaises(ValueError):
                 policy.check_release_order(workflow.replace(marker, "") + "\n" + marker)
         with self.assertRaises(ValueError):
@@ -385,12 +415,12 @@ class Signing(unittest.TestCase):
             ota.verify(self.folder, self.release)
 
     def test_public_channel(self):
-        base = "https://neuron-future.github.io/seenzus-gateway-ota/ota"
+        base = "https://neuron-future.github.io/seenzus-gateway-releases/ota"
         ota.sign(self.folder, self.release, base, "stable", self.key)
         pin = ota.public_hex(self.key).encode()
         self.assertEqual(ota.verify(self.folder, self.release), pin)
         doc = json.loads((self.folder / ota.MANIFEST).read_bytes())
-        self.assertEqual(doc["notes_url"], "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v1.2.3")
+        self.assertEqual(doc["notes_url"], "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v1.2.3")
         for target, info in self.release["targets"].items():
             self.assertEqual(doc["targets"][target]["url"],
                              f"{base}/stable/v1.2.3/{info['sha256']}/{info['binary']}")
@@ -426,6 +456,22 @@ class Signing(unittest.TestCase):
                 patch.dict(os.environ, OTA_PUBLIC_KEY_HEX=pin):
             synthetic_release(self.folder / "release", new)
             argv = ["ota_pages.py", "v1.2.4", str(repo), "--expected-public-key", pin]
+            with patch.object(sys, "argv", argv + ["--allow-key-rotation-to", pin]), \
+                    self.assertRaisesRegex(ValueError, "distribution proofs"):
+                pages.main()
+            self.assertFalse(git("diff", "--cached", "--name-only"))
+            import distribution
+            source, proofs = self.folder / "sources", self.folder / "proofs"
+            source.mkdir()
+            inventory = engine_packages.NAME
+            release = self.folder / "release"
+            (source / inventory).write_bytes((release / inventory).read_bytes())
+            archive = sources.archive_name("v1.2.4")
+            (source / archive).write_bytes(b"synthetic source for rotation")
+            (source / sources.SUMS).write_bytes("".join(
+                f"{sources.digest(source / name)}  {name}\n" for name in (inventory, archive)).encode())
+            distribution.sign(release, "v1.2.4", source, proofs, new)
+            argv += ["--source-sums", str(source / sources.SUMS), "--proof-dir", str(proofs)]
             for extra in ([], ["--allow-key-rotation-to", old.decode()]):
                 with patch.object(sys, "argv", argv + extra), self.assertRaisesRegex(ValueError, "rotation"):
                     pages.main()
@@ -507,6 +553,8 @@ class Signing(unittest.TestCase):
         git("commit", "-qm", "public")
         pages.stage(repo, files, pin)
         self.assertFalse(git("diff", "--cached", "--name-only"))
+        with self.assertRaisesRegex(ValueError, "downgrade or replace"):
+            pages.stage(repo, files, pin, new_release=True)
         # A retry can rebuild the same source tag with a new engine digest.
         rebuilt = {**self.release, "engine_image": "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "2" * 64}
         (self.folder / "manifest.json").write_text(json.dumps(rebuilt))

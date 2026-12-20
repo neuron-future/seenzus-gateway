@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -25,7 +24,7 @@ func deviceUnsupported() error {
 
 // claimHash is reserved for a trusted local provisioning flow. A normal QR
 // invitation has no claim step and must omit it.
-func (c *Connector) createDevicePair(ctx context.Context, base, claimHash, env string) (pairingSession, *devicePolling, error) {
+func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string, p *directPair) (pairingSession, *devicePolling, error) {
 	var none pairingSession
 	if claimHash != "" && !browserKey.MatchString(claimHash) {
 		return none, nil, invalid()
@@ -39,12 +38,12 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash, env s
 		return none, nil, unavailable()
 	}
 	s, _ := c.pool.View()
-	body := object{"flow": "device", "protocolVersion": 2, "environment": env, "state": state, "haInstanceId": cfg.InstallID,
+	body := object{"flow": "device", "protocolVersion": 2, "state": state, "haInstanceId": cfg.InstallID,
 		"bridgeName": c.machineName(), "bridgeVersion": config.BuildVersion, "platform": "homeassistant", "haVersion": s.EngineVersion}
 	if claimHash != "" {
 		body["claimHash"] = claimHash
 	}
-	reply, err := pairingRequest(ctx, base, "POST", "session", body)
+	reply, _, err := p.requestSession(ctx, base, body)
 	if err != nil {
 		var f *pairingFailure
 		if errors.As(err, &f) && (f.status == 404 || f.status == 400 && (f.reason == "invalid_pairing_context" || f.reason == "missing_redirect_or_state")) {
@@ -59,7 +58,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash, env s
 	key, e := base64.RawURLEncoding.Strict().DecodeString(secret)
 	link := str(reply["pairingPageUrl"])
 	expiry, err := time.Parse(time.RFC3339Nano, str(reply["expiresAt"]))
-	if reply["ok"] != true || reply["environment"] != env || reply["status"] != "pending" ||
+	if reply["ok"] != true || reply["environment"] != p.wireEnvironment || reply["status"] != "pending" ||
 		!strings.HasPrefix(id, "wps_") || len(id) <= 4 || !segment.MatchString(id) ||
 		len(secret) != 43 || e != nil || len(key) != 32 || err != nil || !expiry.After(time.Now()) ||
 		!validDeviceLink(base, link, id) {
@@ -82,21 +81,10 @@ func validDeviceLink(base, link, id string) bool {
 	}
 	origin, e := url.Parse(base)
 	u, err := url.Parse(link)
-	if e != nil || err != nil || u.User != nil || origin.Scheme != u.Scheme || u.Path != "/pair" || u.RawQuery != "session_id="+id || strings.HasSuffix(u.Host, ":") {
+	if e != nil || err != nil || u.User != nil || u.Path != "/pair" || u.RawQuery != "session_id="+id || strings.HasSuffix(u.Host, ":") {
 		return false
 	}
-	canonical := func(v *url.URL) string {
-		port := v.Port()
-		if port == "" {
-			if v.Scheme == "https" {
-				port = "443"
-			} else {
-				port = "80"
-			}
-		}
-		return net.JoinHostPort(strings.ToLower(v.Hostname()), port)
-	}
-	return canonical(origin) == canonical(u)
+	return sameOrigin(origin, u)
 }
 
 func (c *Connector) watchDevice(ctx context.Context, p *directPair) {

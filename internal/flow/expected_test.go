@@ -1,11 +1,36 @@
 package flow
 
 import (
+	"maps"
 	"os"
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
+
+func TestPromptErrors(t *testing.T) {
+	c := engine.New(t.TempDir(), "", 1, 2)
+	for _, tc := range []struct {
+		value     any
+		hasErrors bool
+	}{
+		{"", false}, {"   ", false}, {"\t\n\u3000", false}, {nil, false},
+		{"invalid_auth", true}, {"free text error", true}, {123, true},
+		{false, true}, {map[string]any{}, true}, {[]any{}, true},
+	} {
+		var prompt Prompt
+		form := map[string]any{"type": "form", "errors": map[string]any{"base": tc.value, "other": " "}}
+		v, err := describe(WithPrompt(t.Context(), &prompt), c, form, "fixture")
+		want := map[string]string{}
+		if tc.value == "invalid_auth" {
+			want["base"] = "invalid_auth"
+		}
+		safe, ok := v["errors"].(map[string]string)
+		if err != nil || prompt.HasErrors != tc.hasErrors || !ok || !maps.Equal(safe, want) {
+			t.Fatalf("value %#v: HasErrors=%t, errors=%v, err=%v", tc.value, prompt.HasErrors, safe, err)
+		}
+	}
+}
 
 func TestManagedFlowPromptNeverHitsDisk(t *testing.T) {
 	root := t.TempDir()

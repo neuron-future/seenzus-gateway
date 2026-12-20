@@ -102,7 +102,17 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		}
 	}
 	image := config.BuiltinEngine
-	if settings, err := config.Load(c.Root); err == nil && settings.EngineImage != "" {
+	settings, loadErr := config.Load(c.Root)
+	if ReleaseEngine != "" {
+		if loadErr != nil || settings.EngineImage != "" && settings.EngineImage != ReleaseEngine {
+			return "", errors.New("configured engine differs from signed build")
+		}
+		if err := deploy.CheckReleaseTemplates(c.Deploy, config.MachineGateway(c.Root)); err != nil {
+			return "", err
+		}
+		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))
+		image = ReleaseEngine
+	} else if loadErr == nil && settings.EngineImage != "" {
 		if e := deploy.VerifyUpdate(c.Deploy); e != nil {
 			return "", e
 		}
@@ -118,8 +128,20 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		cmd.Dir = c.Deploy
 	}
 	cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_MANAGED_ENGINE="+image, "SEENZUS_GATEWAY_DATA_DIR="+filepath.ToSlash(c.Root), "SEENZUS_GATEWAY_PORT="+strconv.Itoa(c.EnginePort), "SEENZUS_GATEWAY_MQTT_PORT="+strconv.Itoa(c.BrokerPort))
+	if index := os.Getenv("SEENZUS_GATEWAY_UV_INDEX_URL"); index != "" && len(args) != 0 && (args[0] == "up" || args[0] == "run") {
+		if !config.PublicBaseURL(index) {
+			return "", config.NewError(2, "invalid_index", "SEENZUS_GATEWAY_UV_INDEX_URL must be a credential-free HTTPS index.")
+		}
+		cmd.Env = append(cmd.Env, "UV_INDEX_URL="+index)
+	}
 	if owner != "" {
 		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
+	}
+	if ReleaseEngine != "" {
+		cmd.Env = append(cmd.Env, platformEnv())
+		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root)); err != nil {
+			return "", err
+		}
 	}
 	cmd.Stdin = input
 	var stdout bytes.Buffer
@@ -142,8 +164,11 @@ func (c *Client) Running(ctx context.Context) (bool, error) {
 func (c *Client) Up(ctx context.Context) error {
 	c.ServiceMu.Lock()
 	defer c.ServiceMu.Unlock()
-	if err := os.MkdirAll(filepath.Join(c.Root, "engine"), 0700); err != nil {
+	if err := os.MkdirAll(c.Root, 0700); err != nil {
 		return err
+	}
+	if st, err := os.Lstat(c.Root); err != nil || !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("unsafe gateway data root")
 	}
 	if err := c.EnsureReadableData(ctx); err != nil {
 		return err
@@ -249,22 +274,57 @@ func (c *Client) StartOnly(ctx context.Context, names []string) error {
 // The packaged template remains authoritative. M1 adds the history API for
 // device history. Publish the file only if no user configuration exists.
 func (c *Client) prepareTemplate(ctx context.Context) error {
-	path := filepath.Join(c.Root, "engine", "configuration.yaml")
-	if _, err := os.Lstat(path); err == nil {
+	return prepareEngineConfig(c.Root, func() (string, error) {
+		return c.Compose(ctx, nil, "run", "--rm", "--no-deps", "-T", "--entrypoint", "cat", "seenzus-gateway-engine", "/usr/local/share/seenzus-gateway/configuration.yaml")
+	})
+}
+
+func prepareEngineConfig(root string, template func() (string, error)) error {
+	st, err := os.Lstat(root)
+	if err != nil || !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("unsafe gateway data root")
+	}
+	base, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	if held, err := base.Stat("."); err != nil || !os.SameFile(st, held) {
+		return errors.New("gateway data root changed")
+	}
+	dir, err := managedDirectory(base, "engine")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	const path = "configuration.yaml"
+	if _, err := dir.Lstat(path); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	source, err := c.Compose(ctx, nil, "run", "--rm", "--no-deps", "-T", "--entrypoint", "cat", "seenzus-gateway-engine", "/usr/local/share/seenzus-gateway/configuration.yaml")
+	source, err := template()
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".seenzus-gateway-template-*")
+	held, err := dir.Stat(".")
+	if current, e := base.Lstat("engine"); err != nil || e != nil || !current.IsDir() || !os.SameFile(held, current) {
+		return errors.New("engine directory changed while preparing template")
+	}
+	if err := prepareDiscovery(dir); err != nil {
+		return err
+	}
+	id, err := config.Random()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	_, err = io.WriteString(tmp, source+"\nhistory:\n")
+	name := ".seenzus-gateway-template-" + id
+	tmp, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(name)
+	_, err = io.WriteString(tmp, source+"\nhistory:\nseenzus_loader:\n")
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -276,7 +336,7 @@ func (c *Client) prepareTemplate(ctx context.Context) error {
 		return ce
 	}
 	// A competing owner that created the final file keeps it unchanged.
-	if err = os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+	if err = dir.Link(name, path); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil

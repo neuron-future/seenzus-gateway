@@ -107,6 +107,7 @@ func TestCommunityInstallActivation(t *testing.T) {
 	delete(args, "dry_run")
 	args["approved_commit"] = commit
 	args["approved_license_sha256"] = plan.LicenseSHA256
+	args["approved_archive_sha256"] = plan.ArchiveSHA256
 	args["yes"] = true
 	if _, err = s.coreCall(ctx, "integration", "install", args); err != nil {
 		t.Fatal("activation", err)
@@ -122,14 +123,14 @@ func TestCommunityInstallActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := started()
-	if before == after || !snapshot.Ready {
-		t.Fatal("no restart or pool not ready")
+	if before != after || !snapshot.Ready {
+		t.Fatal("unexpected restart or pool not ready")
 	}
 	logs, err := exec.CommandContext(ctx, docker, "logs", id).CombinedOutput()
 	if err != nil || bytes.Contains(logs, []byte("Cannot find integration")) {
 		t.Fatal("engine log check failed", err)
 	}
-	t.Logf("published %s@%s, restarted %s, pool ready, immediate form step %v, no Cannot find integration", domain, commit, after, form["step_id"])
+	t.Logf("published %s@%s, same engine %s, pool ready, immediate form step %v, no Cannot find integration", domain, commit, after, form["step_id"])
 	if _, err = s.coreCall(ctx, "integration", "install", args); err != nil || started() != after {
 		t.Fatal("duplicate install", err)
 	}

@@ -11,6 +11,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 const fixtureSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -54,6 +57,74 @@ func fixture(t *testing.T, extra string, mode os.FileMode) []byte {
 	return b.Bytes()
 }
 
+func TestMideaAutoCloudCatalog(t *testing.T) {
+	const domain = "midea_auto_cloud"
+	const repo = "https://github.com/sususweet/midea_auto_cloud"
+	c := New(t.TempDir())
+	for _, query := range []string{"midea", domain, "Midea Auto Cloud", "美的"} {
+		result, err := c.Do(t.Context(), "search", map[string]any{"query": query, "limit": 40})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := result.([]Integration)
+		i := slices.IndexFunc(rows, func(r Integration) bool { return r.Domain == domain })
+		if i < 0 || query == domain && i != 0 {
+			t.Fatal("missing or misranked integration", query)
+		}
+		row := rows[i]
+		if row.Name != "Midea Auto Cloud" || row.Source != "community" || row.Repository != repo || row.Version != "HEAD" || row.License != "Apache-2.0" || row.Noncommercial {
+			t.Fatal("incorrect community metadata")
+		}
+	}
+	// Exercise HEAD resolution, archive validation, consent and activation
+	// without fetching or executing upstream code.
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for name, value := range map[string]string{
+		"LICENSE": "Apache License, Version 2.0\n" + strings.Repeat("test terms\n", 1027),
+		"custom_components/midea_auto_cloud/manifest.json":  `{"domain":"midea_auto_cloud","name":"Midea Auto Cloud","version":"1.0.0","config_flow":true,"requirements":["lupa>=2.0"]}`,
+		"custom_components/midea_auto_cloud/__init__.py":    "# fixture",
+		"custom_components/midea_auto_cloud/config_flow.py": "# fixture",
+	} {
+		f, err := z.Create(domain + "-" + fixtureSHA + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		var body io.Reader
+		switch r.URL.String() {
+		case repo + ".git/info/refs?service=git-upload-pack":
+			body = strings.NewReader(advertisement(fixtureSHA + " HEAD"))
+		case "https://codeload.github.com/sususweet/midea_auto_cloud/zip/" + fixtureSHA:
+			body = bytes.NewReader(buf.Bytes())
+		default:
+			return nil, errors.New("unexpected request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
+	})
+	activated := false
+	c.Activate = func(a Activation) error { activated = a.FirstInstall && a.ConfigFlow && a.Domain == domain; return nil }
+	raw, err := c.Do(t.Context(), "install", map[string]any{"domain": domain, "dry_run": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := raw.(Plan)
+	if activated || p.Noncommercial || p.Notice != LicenseNotice || p.Commit != fixtureSHA || len(p.LicenseText) < 11000 {
+		t.Fatal("wrong preview")
+	}
+	raw, err = c.Do(t.Context(), "install", map[string]any{"domain": domain, "yes": true, "ref": p.Commit, "approved_commit": p.Commit, "approved_license_sha256": p.LicenseSHA256, "approved_archive_sha256": p.ArchiveSHA256})
+	if err != nil || !activated || !raw.(Plan).Installed {
+		t.Fatal("installation not activated", err)
+	}
+}
+
 func TestOfflineSearchAndConsent(t *testing.T) {
 	root := t.TempDir()
 	c := New(root)
@@ -62,7 +133,7 @@ func TestOfflineSearchAndConsent(t *testing.T) {
 		return nil, nil
 	})
 	res, err := c.Do(t.Context(), "search", nil)
-	if err != nil || len(res.([]Integration)) < 1600 {
+	if err != nil || len(res.([]Integration)) != len(builtins()) { // midea_auto_cloud added, xiaomi_miio held back
 		t.Fatal("incomplete index", err)
 	}
 	if err = os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"fixture_lamp","name":"Fixture Lamp","repository":"https://github.com/example/fixture","version":"v1","license":"fixture","noncommercial":true}]}`), 0600); err != nil {
@@ -80,7 +151,9 @@ func TestOfflineSearchAndConsent(t *testing.T) {
 	}
 }
 func TestCompanionServiceHints(t *testing.T) {
-	c := New(t.TempDir())
+	root := t.TempDir()
+	availabilitytest.Enable(t, root)
+	c := New(root)
 	for domain, want := range map[string][]string{"mqtt": {"mosquitto"}, "matter": {"matter-server"}, "xiaomi_home": nil} {
 		rows, err := c.Do(t.Context(), "search", map[string]any{"query": domain, "limit": 1})
 		if err != nil {
@@ -123,6 +196,7 @@ func TestPinnedInstallation(t *testing.T) {
 	delete(args, "dry_run")
 	args["yes"] = true
 	args["approved_commit"] = preview.Commit
+	args["approved_archive_sha256"] = preview.ArchiveSHA256
 	args["approved_license_sha256"] = strings.Repeat("0", 64)
 	if _, err = c.Do(t.Context(), "install", args); err == nil {
 		t.Fatal("mismatched license was accepted")
@@ -137,8 +211,11 @@ func TestPinnedInstallation(t *testing.T) {
 	}
 	currentCommit = fixtureSHA
 	activations := 0
-	c.Activate = func() error {
+	c.Activate = func(a Activation) error {
 		activations++
+		if a.FirstInstall != (activations == 1) || a.ConfigFlow {
+			t.Fatal("pending activation was misclassified")
+		}
 		if _, err := os.Stat(filepath.Join(root, "engine", "custom_components", "fixture_lamp", "manifest.json")); err != nil {
 			t.Fatal("activated before publication")
 		}
@@ -213,5 +290,64 @@ func TestIntegrationSpecificLicense(t *testing.T) {
 	layout, err := inspectZIP(zr, "fixture_lamp", fixtureSHA)
 	if err != nil || layout.licenseName != name || string(layout.license) != "fixture" {
 		t.Fatal("wrong license chosen for integration in monorepo", err)
+	}
+}
+
+func TestDeferredIntegrations(t *testing.T) {
+	root := t.TempDir()
+	c := New(root)
+	c.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		t.Error("a withheld integration reached the network")
+		return nil, errors.New("offline")
+	})
+	// A pinned, mirror-only operator catalog must refuse even a confirmed request before I/O.
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "https://mirror.example.invalid/community")
+	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"xiaomi_home","repository":"https://github.com/example/fixture","version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","archive_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	search := func(query string) ([]string, error) {
+		rows, err := c.Do(t.Context(), "search", map[string]any{"query": query})
+		if err != nil {
+			return nil, err
+		}
+		domains := []string{}
+		for _, row := range rows.([]Integration) {
+			domains = append(domains, row.Domain)
+		}
+		return domains, nil
+	}
+	unavailable := func(err error) bool {
+		var fault *config.Fault
+		return errors.As(err, &fault) && fault.Code == "integration_unavailable"
+	}
+	for _, query := range []string{"xiaomi_home", "xiaomi_miio", "Xiaomi Home", "小米", "米家", "接入米家台灯", "Mi Home", "mijia"} {
+		if rows, err := search(query); !unavailable(err) {
+			t.Errorf("%q returned %v, %v", query, rows, err)
+		}
+	}
+	local := []string{"xiaomi", "xiaomi_aqara", "xiaomi_ble", "xiaomi_tv", "xiaomi_weather"}
+	if rows, err := search("xiaomi"); err != nil || !slices.Equal(rows, local) {
+		t.Errorf("local integrations: %v, %v", rows, err)
+	}
+	if rows, err := search("no such brand"); err != nil || len(rows) != 0 {
+		t.Errorf("an ordinary miss changed: %v, %v", rows, err)
+	}
+	for _, args := range []map[string]any{
+		{"domain": "xiaomi_home", "dry_run": true},
+		{"domain": "xiaomi_home", "yes": true, "ref": strings.Repeat("a", 40),
+			"approved_commit": strings.Repeat("a", 40), "approved_license_sha256": strings.Repeat("b", 64),
+			"approved_archive_sha256": strings.Repeat("c", 64)},
+		{"id": "xiaomi_home", "repository": fixtureRepo, "ref": fixtureSHA, "dry_run": true},
+		{"domain": "xiaomi_miio"},
+	} {
+		if _, err := c.Do(t.Context(), "install", args); !unavailable(err) {
+			t.Errorf("install %v: %v", args, err)
+		}
+	}
+	availabilitytest.Enable(t, root)
+	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+		if rows, err := search(domain); err != nil || len(rows) != 1 || rows[0] != domain {
+			t.Errorf("enabled %s: %v, %v", domain, rows, err)
+		}
 	}
 }

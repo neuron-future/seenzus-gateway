@@ -26,6 +26,9 @@ const maxLicense = 256 << 10
 const provenance = ".seenzus-gateway-install.json"
 const pending = ".seenzus-gateway-activation-pending"
 
+const LicenseNotice = "Review the terms in the original upstream license before installation."
+const NoncommercialNotice = "This integration has non-commercial or personal-use restrictions. Review the original license."
+
 var licenseNames = []string{"license", "license.md", "license.txt", "licence", "licence.md", "licence.txt", "copying", "copying.txt"}
 
 func validLicenseText(data []byte) bool {
@@ -35,14 +38,61 @@ func validLicenseText(data []byte) bool {
 	})
 }
 
-func (c *Catalog) activate(dir *os.Root, plan Plan) (any, error) {
-	if _, err := regular(dir, pending); err != nil {
-		return nil, invalidPending
-	}
+func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first bool, a approval) (any, error) {
 	if c.Activate == nil {
 		return nil, config.NewError(4, "activation_unavailable", "Start the managed engine before resuming installation.")
 	}
-	if err := c.Activate(); err != nil {
+	check := func() error {
+		current, record, err := localInstall(c.root, plan.Domain)
+		if current != nil {
+			defer current.Close()
+		}
+		if err != nil || record == nil || record.recordSHA != plan.recordSHA {
+			return changedTree
+		}
+		held, err := dir.Stat(".")
+		now, e := current.Stat(".")
+		if err != nil || e != nil || !os.SameFile(held, now) {
+			return changedTree
+		}
+		return nil
+	}
+	verify := func(ctx context.Context) error {
+		if err := a.verify(ctx, dir, plan.recordSHA); err != nil {
+			return err
+		}
+		return check()
+	}
+	if err := verify(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.BeginActivation != nil {
+		var release func()
+		ctx, release = c.BeginActivation()
+		defer release()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
+		return nil, err
+	}
+	// Discovery or restart and pool resync may have taken minutes. Bind the
+	// result to the original approval and recheck the held tree and live path
+	// before consuming the marker through that same directory handle.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.recheckApproval(plan, a); err != nil {
+		return nil, err
+	}
+	if err := verify(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := dir.Remove(pending); err != nil {
@@ -51,13 +101,9 @@ func (c *Catalog) activate(dir *os.Root, plan Plan) (any, error) {
 	return plan, nil
 }
 
-func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, approvedLicense string) (any, error) {
-	r, err := c.get(ctx, "https://codeload.github.com/"+repo+"/zip/"+commit)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	if err = os.MkdirAll(c.root, 0700); err != nil {
+func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo string, plan Plan, approvedLicense, approvedArchive string) (any, error) {
+	commit := plan.Commit
+	if err := os.MkdirAll(c.root, 0700); err != nil {
 		return nil, err
 	}
 	tmp, err := os.CreateTemp(c.root, ".plugin-download-")
@@ -65,26 +111,27 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 		return nil, err
 	}
 	defer func() { tmp.Close(); os.Remove(tmp.Name()) }()
-	n, err := io.Copy(tmp, io.LimitReader(r, maxDownload+1))
-	if err != nil || n > maxDownload {
-		return nil, errors.New("integration download failed or exceeds size limit")
-	}
-	zr, err := zip.NewReader(tmp, n)
-	if err != nil {
-		return nil, errors.New("invalid upstream ZIP")
-	}
-	layout, err := inspectZIP(zr, plan.Domain, commit)
+	n, err := c.fetchArchive(ctx, sources, repo, &plan, tmp, approvedArchive)
 	if err != nil {
 		return nil, err
 	}
+	zr, err := zip.NewReader(tmp, n)
+	if err != nil {
+		return nil, config.NewError(4, "archive_invalid", plan.DownloadSource+": invalid ZIP")
+	}
+	layout, err := inspectZIP(zr, plan.Domain, commit)
+	if err != nil {
+		return nil, config.NewError(4, "archive_invalid", plan.DownloadSource+": "+err.Error())
+	}
+	plan.ConfigFlow = layout.configFlow
 	plan.LicenseURL = plan.Repository + "/blob/" + commit + "/" + layout.licenseName
 	plan.LicenseText = string(layout.license)
 	digest := sha256.Sum256(layout.license)
 	plan.LicenseSHA256 = hex.EncodeToString(digest[:])
 	plan.Noncommercial = plan.Noncommercial || layout.noncommercial
-	plan.Notice = "Review the terms in the original upstream license before installation."
+	plan.Notice = LicenseNotice
 	if plan.Noncommercial {
-		plan.Notice = "This integration has non-commercial or personal-use restrictions. Review the original license."
+		plan.Notice = NoncommercialNotice
 	}
 	if plan.DryRun {
 		return plan, nil
@@ -119,9 +166,9 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 			return nil, invalidPending
 		}
 		old, err := readRecord(existing, plan.Domain)
-		if err == nil && old.Repository == plan.Repository && old.Commit == commit {
-			plan.Installed = true
-			return plan, nil
+		if err == nil && old.Repository == plan.Repository && old.Commit == commit && old.LicenseSHA256 == plan.LicenseSHA256 &&
+			(old.ArchiveSHA256 == plan.ArchiveSHA256 || (old.ArchiveSHA256 == "" && plan.Integrity == "github-preview")) {
+			return old, nil
 		}
 		return nil, errors.New("integration destination already exists with different or unmanaged contents")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -142,8 +189,9 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 	}
 	err = layout.extract(ctx, dest)
 	plan.Installed = true
+	var source []byte
+	var proof approval
 	if err == nil {
-		var source []byte
 		source, err = json.Marshal(plan)
 		if err == nil {
 			err = dest.WriteFile(provenance, source, 0600)
@@ -151,6 +199,13 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 	}
 	if err == nil && c.Activate != nil {
 		err = dest.WriteFile(pending, nil, 0600)
+		if err == nil {
+			plan.recordSHA = hashBytes(source)
+			proof, err = layout.approval(ctx, dest, source)
+		}
+		if err == nil {
+			err = config.WritePrivate(c.root, receiptName(plan.Domain), proof)
+		}
 	}
 	err = errors.Join(err, dest.Close(), ctx.Err())
 	if err != nil {
@@ -167,7 +222,7 @@ func (c *Catalog) download(ctx context.Context, repo, commit string, plan Plan, 
 		return nil, err
 	}
 	defer dir.Close()
-	return c.activate(dir, plan)
+	return c.activate(ctx, dir, plan, true, proof)
 }
 
 func subdir(root *os.Root, name string) (*os.Root, error) {
@@ -184,6 +239,7 @@ type zipLayout struct {
 	license       []byte
 	licenseName   string
 	noncommercial bool
+	configFlow    bool
 }
 
 func readEntry(f *zip.File, max int64) ([]byte, error) {
@@ -247,13 +303,18 @@ func inspectZIP(zr *zip.Reader, domain, commit string) (zipLayout, error) {
 		return l, err
 	}
 	var declared struct {
-		Domain  string `json:"domain"`
-		Version string `json:"version"`
+		Domain     string `json:"domain"`
+		Version    string `json:"version"`
+		ConfigFlow bool   `json:"config_flow"`
 	}
 	if json.Unmarshal(b, &declared) != nil || declared.Domain != domain || declared.Version == "" {
 		return l, errors.New("invalid or mismatched custom integration manifest")
 	}
 	inner := strings.TrimSuffix(manifest, "manifest.json")
+	l.configFlow = declared.ConfigFlow
+	if l.configFlow && files[inner+"config_flow.py"] == nil && files[inner+"config_flow/__init__.py"] == nil {
+		return l, errors.New("declared config flow module is missing")
+	}
 	l.prefix = wrapper + "/" + inner
 	// An integration inside a monorepo may have more specific terms.
 	byLower := make(map[string]*zip.File, len(files))

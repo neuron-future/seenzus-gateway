@@ -80,7 +80,7 @@ func TestOverloadedCommandGetsCorrelatedRefusal(t *testing.T) {
 	queue := make(chan incoming, 1)
 	ok := false
 	ack := func() { ok = true }
-	item := incoming{"topic-id", []byte(`{"method":"GET","msgId":"effective-id"}`), false, ack}
+	item := incoming{id: "topic-id", payload: []byte(`{"method":"GET","msgId":"effective-id"}`), ack: ack}
 	if enqueue(queue, item) != nil {
 		t.Fatal("queue refused an available slot")
 	}

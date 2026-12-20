@@ -34,6 +34,8 @@ type fixtureV2 struct {
 	install, topic              string
 	port                        int
 	sessions                    map[string]object
+	sessionLabels               []string
+	firstState                  string
 }
 
 func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
@@ -55,6 +57,17 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 		reply := func(status int, data object) { w.WriteHeader(status); _ = json.NewEncoder(w).Encode(data) }
 		switch strings.TrimPrefix(r.URL.Path, prefixV2) {
 		case "session":
+			f.sessionLabels = append(f.sessionLabels, str(body["environment"]))
+			if f.result.Load() == "fallback" {
+				if len(f.sessionLabels) == 1 {
+					f.firstState = str(body["state"])
+					reply(400, object{"ok": false, "error": "pairing_origin_mismatch"})
+					return
+				}
+				if f.firstState == "" || body["state"] != f.firstState {
+					t.Error("session retry changed state")
+				}
+			}
 			if body["flow"] == "device" {
 				if _, present := body["redirectUri"]; present || body["protocolVersion"] != float64(2) || body["environment"] != "custom" || len(str(body["state"])) != 64 || str(body["haInstanceId"]) == "" || body["claimHash"] != nil || body["bridgeName"] != c.machineName() {
 					t.Error("device creation contract")
@@ -102,6 +115,8 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 			m := object{"host": "127.0.0.1", "scheme": "mqtt", "port": f.port, "username": "fixture-account", "password": "fixture-secret", "topicRoot": f.topic, "bridgeId": "bridge"}
 			data := object{"ok": true, "sessionId": id, "worldId": "world", "worldName": "演示世界", "sourceType": "home_assistant", "sourceName": "书房", "bridgeId": "bridge", "mqtt": m, "commit": object{"token": proofV2, "expiresAt": time.Now().Add(24 * time.Hour)}}
 			switch f.result.Load() {
+			case "fallback":
+				m["scheme"] = "mqtts"
 			case "unsafe":
 				m["host"] = "broker.invalid"
 			case "mismatch":
@@ -258,7 +273,7 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 			}
 			switch mode {
 			case "immediate":
-				if b.Broker == "" || b.Pending != nil || rec.Code != 200 || f.commits.Load() != 0 {
+				if b.Broker == "" || b.BindingID == "" || b.Pending != nil || rec.Code != 200 || f.commits.Load() != 0 {
 					t.Fatal("immediate pairing")
 				}
 			case "reject":
@@ -273,10 +288,10 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 				if rec.Code != 202 || b.Pending == nil || c.cancel != nil {
 					t.Fatal("pending state")
 				}
-				raw, _ := c.Do(t.Context(), "status", nil)
+				raw, _ := c.Do(WithLocalBindingID(t.Context()), "status", nil)
 				buf, _ := json.Marshal(raw)
 				checkNoSecrets(t, string(buf), "")
-				if obj(raw)["pending_commit"] != true || obj(raw)["bound"] != false {
+				if obj(raw)["pending_commit"] != true || obj(raw)["bound"] != false || obj(raw)["binding_id"] != nil {
 					t.Fatal("premature status")
 				}
 				if mode == "expire-pending" {
@@ -306,7 +321,7 @@ func TestDeferredRejectionAndRecovery(t *testing.T) {
 						t.Fatal("restart did not resolve pending transaction")
 					}
 				}
-				if (mode == "offline") != (b.Broker != "" && b.SourceID != "") {
+				if (mode == "offline") != (b.Broker != "" && b.SourceID != "" && b.BindingID != "") {
 					t.Fatal("wrong restart decision")
 				}
 			default:

@@ -4,7 +4,11 @@ package control
 import (
 	"context"
 	"errors"
+	"regexp"
+
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type Problem struct {
@@ -22,6 +26,12 @@ type Envelope struct {
 
 func Failure(exit int, code, message string) (Envelope, int) {
 	suggestion := map[int]string{1: "Run seenzus-gateway doctor to inspect local service health.", 2: "Consult seenzus-gateway --help --json for valid inputs.", 3: "Complete the requested confirmation or authorization.", 4: "Check the target and retry when the gateway is ready."}[exit]
+	if code == availability.Code {
+		suggestion = "Choose another integration from seenzus-gateway integration search."
+	}
+	if code == pool.ManualCode {
+		suggestion = "Tell the user to do this on the device or in its original app. Do not retry or use another command."
+	}
 	return Envelope{Error: &Problem{code, message, suggestion}}, exit
 }
 func Result(data any, err error) (Envelope, int) {
@@ -63,7 +73,7 @@ var Commands = []Command{
 	{"integration", "search", false, []string{"query"}, "Search built-in and configured community integrations."}, {"integration", "install", true, []string{"domain"}, "Install a confirmed integration from its licensed upstream repository."}, {"integration", "connect", true, []string{"domain"}, "Start or continue a configuration flow."}, {"integration", "list", false, nil, "List integration instances."}, {"integration", "reauth", true, []string{"id"}, "Reauthorize an existing instance."}, {"integration", "remove", true, []string{"id"}, "Remove a confirmed integration instance."},
 	{"service", "list", false, nil, "Show companion services."}, {"service", "enable", true, []string{"id"}, "Start and connect a companion service."}, {"service", "disable", true, []string{"id"}, "Stop a companion service."}, {"service", "logs", false, []string{"id"}, "Show sanitized service diagnostics."},
 	{"device", "list", false, nil, "List third-party devices in the synchronized pool."}, {"device", "get", false, []string{"id"}, "Read a device and its entities."}, {"device", "history", false, []string{"id"}, "Read recorder history for a pool member."}, {"device", "call", true, []string{"id", "service"}, "Call an allowed entity service and verify the resulting state."},
-	{"connector", "bind", true, []string{"kind"}, "Bind seenzus with --mode relay --environment cn|global. Omit --callback-scope for Device Flow."}, {"connector", "status", false, nil, "Report connector transport and health."}, {"connector", "unbind", true, nil, "Unbind the active connector."},
+	{"connector", "bind", true, []string{"kind"}, "Bind seenzus with --mode relay --environment cn|global. Omit --callback-scope for Device Flow."}, {"connector", "status", false, nil, "Report connector transport and health."}, {"connector", "unbind", true, nil, "Unbind the active connector. Use --force --yes for local removal without broker cleanup, or preview with --dry-run."}, {"connector", "dismiss", true, nil, "Remember that the user does not want suggestions to connect seenzus."},
 	{"backup", "create", true, nil, "Create a consistent, authenticated gateway archive."}, {"backup", "list", false, nil, "List local backups."}, {"backup", "restore", true, []string{"id"}, "Restore a confirmed local archive."},
 	{"target", "add", true, []string{"name", "url"}, "Save a gateway address and protected bearer credential."}, {"target", "use", true, []string{"name"}, "Select the active CLI target."}, {"target", "list", false, nil, "List CLI targets."}, {"target", "remove", true, []string{"name"}, "Remove a saved target."},
 }
@@ -79,8 +89,37 @@ func Lookup(group, action string) (Command, bool) {
 func Bool(a map[string]any, k string) bool  { v, _ := a[k].(bool); return v }
 func Str(a map[string]any, k string) string { v, _ := a[k].(string); return v }
 
+// Unbind preconditions use the exact canonical ID returned by status.
+var bridgeID = regexp.MustCompile(`^[a-z0-9._]+(-[a-z0-9._]+)*$`)
+var bindingID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func ValidUnbindOption(key string, value any) bool {
+	switch key {
+	case "force":
+		_, ok := value.(bool)
+		return ok
+	case "bridge_id":
+		id, ok := value.(string)
+		return ok && len(id) <= 160 && bridgeID.MatchString(id)
+	case "binding_id":
+		id, ok := value.(string)
+		return ok && bindingID.MatchString(id)
+	}
+	return false
+}
+
 // Validate checks required arguments at both public entry points.
 func (cmd Command) Validate(args map[string]any) error {
+	if cmd.Group == "connector" && cmd.Action == "unbind" {
+		for key, value := range args {
+			if key == "kind" && value == "seenzus" || ValidUnbindOption(key, value) {
+				continue
+			}
+			if _, ok := value.(bool); !ok || (key != "yes" && key != "dry_run") {
+				return config.NewError(2, "invalid_request", "Invalid connector unbind arguments.")
+			}
+		}
+	}
 	if cmd.Group == "gateway" && len(args) != 0 {
 		valid := false
 		switch Str(args, "section") {

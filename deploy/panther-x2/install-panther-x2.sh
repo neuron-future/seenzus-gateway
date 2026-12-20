@@ -165,7 +165,7 @@ def install_engine():
         # The light kit has no build-host inventory. Match this digest against
         # engine-debian-packages.tsv in the public release for source downloads.
         ref = args.engine_image
-        print("Match", ref, "at https://github.com/neuron-future/seenzus-gateway-ota/releases")
+        print("Match", ref, "at https://github.com/neuron-future/seenzus-gateway-releases/releases")
         run("docker", "pull", "--platform", "linux/arm64", ref, timeout=1800)
         loaded = inspect(ref)
         check(ref in loaded["RepoDigests"], "engine digest mismatch")

@@ -27,8 +27,17 @@ type localAttempt struct {
 // State events can arrive before the POST response. Only attribute the exact
 // observed update to this operation. A failed write cannot mask a manual change.
 func (s *localServer) commandState(entity, state, updated string) bool {
+	return s.commandStateContext(s.ctx, entity, state, updated)
+}
+
+func (s *localServer) commandStateContext(ctx context.Context, entity, state, updated string) bool {
+	matched, _ := s.commandStateAbort(ctx, nil, entity, state, updated)
+	return matched
+}
+
+func (s *localServer) commandStateAbort(ctx context.Context, wake <-chan struct{}, entity, state, updated string) (matched, woke bool) {
 	if updated == "" {
-		return false
+		return false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -39,17 +48,23 @@ func (s *localServer) commandState(entity, state, updated string) bool {
 		s.mu.Unlock()
 		select {
 		case <-a.done:
+		case <-wake:
+			s.mu.Lock()
+			return false, true
+		case <-ctx.Done():
+			s.mu.Lock()
+			return false, false
 		case <-s.ctx.Done():
 			s.mu.Lock()
-			return false
+			return false, false
 		}
 		s.mu.Lock()
 		if s.commands[id] == a && a.updated == updated {
 			delete(s.commands, id)
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func (s *localServer) abandon(id string) {

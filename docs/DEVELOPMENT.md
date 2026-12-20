@@ -1,0 +1,130 @@
+# 从源码构建与验证
+
+以下构建步骤需要私有开发仓访问权限。公开安装请看[安装与更新](INSTALL.md)。使用 `python -B scripts/release.py --installer-output output/m3/installers` 可在新目录生成四个 ZIP 和独立校验清单。未签名产物仅限测试。
+
+面向想自己构建或参与开发的人。只想安装使用，请看 [安装与更新](INSTALL.md)。
+
+## Build and start / 构建与启动
+
+Run from the repository root with Go 1.27 and Docker Compose. On Windows, build with `-o seenzus-gateway.exe` and invoke `.\seenzus-gateway.exe`. Choose an empty data directory for the first start.
+
+```sh
+docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.1 .
+go build -o seenzus-gateway ./cmd/seenzus-gateway
+export SEENZUS_GATEWAY_HOME="$PWD/output/gateway"
+./seenzus-gateway up
+./seenzus-gateway ui --open
+./seenzus-gateway service enable mosquitto
+./seenzus-gateway doctor --json
+./seenzus-gateway device list --fields id,name,online
+./seenzus-gateway down
+```
+
+首次启动自动创建管理员、签发引擎凭据并清理三个预装配置条目。默认回环端口为守护进程 9792、引擎 8123、本地 MQTT 1883。首次运行前可用 `SEENZUS_GATEWAY_LISTEN`、`SEENZUS_GATEWAY_PORT` 和 `SEENZUS_GATEWAY_MQTT_PORT` 分别指定。此后网关从数据目录读取端口和绑定。运行 `seenzus-gateway --help --json` 查看全部命令。[CLI 与 HTTP 接口](CONTROL_API.md)
+
+The default image includes English and Simplified Chinese. To add Japanese at build time, pass `--build-arg SEENZUS_GATEWAY_LANGUAGES=en,zh-Hans,ja` and use a different local tag. Translations come from the same Core wheel. Set `UV_INDEX_URL` at runtime to choose a PyPI mirror. For the build, pass `--build-arg UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple`. Each supported Core version uses its own constraints file and derives the frontend version and dependency directory from the Core release.
+
+## Verify / 本地复核
+
+端到端验收使用 Go 1.27、支持 Go race detector 的 C 编译器、Python 3.11+、paho-mqtt 2.x、Docker Compose 和前述本地引擎镜像。跨语言测试从 `SEENZUS_GATEWAY_BRIDGE_REFERENCE` 指定的只读上游插件目录加载协议。设置 `SEENZUS_GATEWAY_TEST_ENGINE=1` 可同时运行容器启停与凭据恢复回归。
+
+```sh
+go test -race ./...
+go vet ./...
+python -B scripts/verify_m1.py --binary ./seenzus-gateway
+```
+
+容器验收使用随机回环端口、经认证的本地 Mosquitto、模拟温湿度计和开关。脚本在 `output/m0-m1/m1-e2e.json` 记录内存、心跳、控制回读、备份恢复及清理结果。
+
+The host verifier needs Python with `websockets.sync.client` (tested with 17.0.1). Supply paths to independently obtained plugin directories. The test mounts them read-only, stops before third-party login or cloud pairing, and removes both disposable containers and their data. Evidence is written under the ignored `output/m0-m1/` directory.
+
+Run `python -B engine/verify_m0.py --help` for the two path options. Both directories and the reference image below are not part of this repository, so these two checks are optional.
+
+Run `python -B engine/verify_release.py` to compare the local amd64 image against an earlier reference image and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.1-arm64 -f engine/Dockerfile .`.
+
+## Attribution / 归属
+
+seenzus-gateway uses the Apache-2.0 licensed Home Assistant Core as its device engine. seenzus-gateway is independent of Home Assistant and the Open Home Foundation, and neither endorses this project. Community integrations remain subject to their upstream licenses. [License](../LICENSE) · [Notice](../NOTICE)
+
+## 许可与源码
+
+运行 `seenzus-gateway notices` 可离线查看完整许可。随包的 [NOTICE](../NOTICE) 和 [第三方声明](../THIRD_PARTY_NOTICES.txt) 说明了对应源码的获取方式和书面要约。
+
+### 引擎对应源码
+
+在 [公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 选择对应安装版本的 `engine-sources-vX.Y.Z`，按 GHCR 摘要匹配 `engine-debian-packages.tsv`，下载对应源码归档和 `engine-debian-sources.SHA256SUMS.txt`。校验所有文件后，按顺序合并分卷。许可及离线源码请求方式见 [NOTICE](../NOTICE)。
+
+签发公钥的核对与轮换见 [发布审批与对应源码](ARCHITECTURE.md#发布审批与对应源码)。
+
+## Local installation kits
+
+Use Python 3.11+ and build the dashboard first. On a builder with native or emulated Linux support for both architectures, choose a new output directory outside this checkout. The commands below do not publish anything.
+
+```sh
+out=$(mktemp -d "$HOME/gateway-kit.XXXXXXXX")
+for arch in arm64 amd64; do
+  docker buildx build --platform "linux/$arch" --provenance=false --load \
+    -t "seenzus-gateway-engine:2026.12.1-$arch" -f engine/Dockerfile . || exit 1
+  python3 -B scripts/engine_archive.py "$out" --arch "$arch" || exit 1
+done
+python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
+  cp -R output/m3/release "$out/"
+```
+
+Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The release workflow separately verifies a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).
+
+## Stable recovery prerequisites
+
+Before public writes, the private source repository must retain an unpublished
+`private-batch-vX.Y.Z` draft. Keep repository write access limited to trusted
+release operators. The workflow uses the existing job token, writes unique
+parts once and signs the inventory with the approved key. This is not WORM
+storage. Confirm access controls, independent restricted backups, retention
+and available capacity before release. Keep original sets for the supported
+recovery lifetime and meet the longer source retention obligations in NOTICE.
+The workflow does not expire or delete sets. Never promote these drafts or
+copy their contents into Pages or public release assets.
+
+The local policy allows 32 GiB per batch, at most 999 parts of 1900 MiB
+and a signed header of at most 2 MiB. Check the actual repository limits,
+runner free space (original set plus a part, build and verification scratch),
+transfer time and job timeout independently. A new runner needs access to the
+same private repository and approved public key. It validates the original
+commit, version, public base and every hash before reusing OCI, source,
+legal, proof and installer bytes. No signing credentials are in the set.
+If a draft is incomplete, missing after publication, or inconsistent, stop.
+Recover the exact original from restricted backup under separate approval.
+Never rebuild to fill holes or delete an existing draft or tag.
+
+### Rotation and immutable image builds
+
+Before retiring a key, independently retain the verified SHA-256 of each
+original `recovery-v1.json` and its tag, private commit and approved public key.
+An authorized operator must confirm protected variable access, backup,
+restore tests, runner capacity, retention, support window and rerun eligibility.
+The proposed `SEENZUS_GATEWAY_OTA_HISTORICAL_KEYS` is a JSON object keyed by
+`vX.Y.Z`. Each entry contains exactly `commit` (40 lowercase hex), `public_key`
+and `header_sha256` (64 lowercase hex each). Never derive approvals from
+the batch being recovered. Use only an approved workflow revision that
+supports this path. Missing original bytes, an absent public tag, an invalid
+current signature or a stable version no newer than the historical target
+blocks historical repair. This mode never requests the old seed or sets latest.
+
+Each engine build uses `<engine>-gateway-<gateway>`. Both destination tags
+must be absent or match the restored bytes before publishing sources.
+Require serialized exclusive registry writers and immutable tags. An
+ambiguous registry error or a digest change stops the run. A new build may
+change the engine digest and require a manual ZIP replacement even when
+the upstream engine version is unchanged.
+
+### Isolating flow deadline tests on Windows
+
+Run `go test -p=1 -count=1 ./...` and `go test -p=1 -race -count=1 ./...`
+separately on an idle local disk when comparing deadline behavior. Keep the
+original failing parallel run. The tests use real durable writes before
+issuing a DELETE and after each attempt. A delayed flush can exhaust the
+300 ms parent or the per-item share of the four-second batch. Run
+`go test -race -count=3 -run 'Test(AbortPendingRetry|LargeOrphanBatchPrioritizesUntriedAfterRestart)' ./internal/flow`
+to check the original scenarios and the delayed registry transition.
+Account for untried records on restart. Never raise the cleanup deadlines
+or discard pending entries to make a run pass.

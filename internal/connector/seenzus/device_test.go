@@ -223,12 +223,13 @@ func TestDeviceCreation(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(reply)
 			}))
 			defer server.Close()
-			_, poll, err := c.createDevicePair(t.Context(), server.URL+"/api/seenzus", hash, "custom")
+			p := &directPair{environment: "custom"}
+			_, poll, err := c.createDevicePair(t.Context(), server.URL+"/api/seenzus", hash, p)
 			if mode == "claim" {
 				if err != nil || poll.interval != 2*time.Second {
 					t.Fatal("claim or default interval")
 				}
-				if _, _, err := c.createDevicePair(t.Context(), server.URL, strings.ToUpper(hash), "custom"); err == nil {
+				if _, _, err := c.createDevicePair(t.Context(), server.URL, strings.ToUpper(hash), p); err == nil {
 					t.Fatal("invalid claim")
 				}
 			} else if err == nil {
@@ -239,6 +240,10 @@ func TestDeviceCreation(t *testing.T) {
 }
 
 func TestDeviceLink(t *testing.T) {
+	if !validDeviceLink("http://localhost/api", "http://LOCALHOST:80/pair?session_id=wps_id", "wps_id") ||
+		validDeviceLink("http://localhost/api", "http://localhost:443/pair?session_id=wps_id", "wps_id") {
+		t.Fatal("incorrect default HTTP port")
+	}
 	const base = "https://Service.Example:443/api"
 	for link, want := range map[string]bool{
 		"https://service.example/pair?session_id=wps_id":            true,

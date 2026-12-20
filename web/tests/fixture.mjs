@@ -82,6 +82,11 @@ let autoLogin = false,
   bootstrapCount = 0,
   ticketCount = 0,
   paired = false,
+  cleanupPending = false,
+  bridgeID = "bridge-fixture",
+  bindingID = "a".repeat(64),
+  replaceBeforeUnbind = false,
+  unbindCalls = 0,
   machineName = "Studio",
   current = null,
   generation = 0,
@@ -96,7 +101,7 @@ let autoLogin = false,
   startConflicts = 0,
   approvals = 0,
   rejections = 0;
-const releaseNotes = "https://github.com/neuron-future/seenzus-gateway-ota/releases/tag/v0.4.0";
+const releaseNotes = "https://github.com/neuron-future/seenzus-gateway-releases/releases/tag/v0.4.0";
 const prepared = {
   mode: "native",
   state: "ready",
@@ -254,12 +259,14 @@ const handleRequest = async (req, res) => {
           pool: { ready: true },
           connector: {
             bound: paired,
-            connected: paired,
+            pending_cleanup: cleanupPending,
+            connected: paired && !cleanupPending,
             machine_name: machineName,
             environment: paired ? "自定义" : undefined,
             world_name: paired ? "演示世界" : undefined,
             source_name: paired ? "书房主机" : undefined,
-            bridge_id: paired ? "bridge-fixture" : undefined,
+            bridge_id: paired ? bridgeID : undefined,
+            binding_id: paired ? (replaceBeforeUnbind ? "c".repeat(64) : bindingID) : undefined,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -268,6 +275,25 @@ const handleRequest = async (req, res) => {
           services,
           audit: [{ time: now, group: "device", action: "call", ok: true }],
         });
+      if (group === "connector" && action === "unbind") {
+        assert.equal(scope, "admin");
+        unbindCalls++;
+        assert.deepEqual(args, { kind: "seenzus", yes: true, bridge_id: bridgeID, binding_id: bindingID, ...(args.force ? { force: true } : {}) });
+        if (replaceBeforeUnbind) bindingID = "d".repeat(64);
+        if (args.binding_id !== bindingID) {
+          res.statusCode = 409;
+          return res.end(JSON.stringify({ ok: false, error: { code: "binding_changed", message: "PRIVATE_FIXTURE_DETAIL" } }));
+        }
+        if (args.force) {
+          assert.ok(cleanupPending);
+          paired = cleanupPending = false;
+          return ok(res, { bound: false, local_only: true });
+        }
+        const code = ["unknown_fixture", "already_bound", "cleanup_pending"][unbindCalls - 1];
+        cleanupPending = code === "cleanup_pending";
+        res.statusCode = 503;
+        return res.end(JSON.stringify({ ok: false, error: { code, message: "PRIVATE_FIXTURE_DETAIL" } }));
+      }
       if (group === "update") {
         assert.equal(scope, "admin");
         if (action === "status") {
@@ -875,13 +901,24 @@ try {
       );
       checks.push("service logs and confirmed disable");
       await click("seenzus 与 Agent 接入");
-      await click("绑定 seenzus");
+      await click("连接 seenzus");
       const panel = page.locator(".pair-card");
       const pasteFallback = panel.locator("details.paste-fallback");
       const returnField = panel.getByLabel("粘贴配对链接");
-      const generate = panel.getByRole("button", { name: "生成配对链接", exact: true });
+      const generate = panel.getByRole("button", { name: "确认连接", exact: true });
       await generate.waitFor();
       assert.equal(generation, 0);
+      // Declining closes the panel without creating an invitation.
+      await panel.getByText("查看同步范围", { exact: true }).click();
+      for (const item of ["安装标识", "当前状态", "各接入账号的名称", "操作结果", "局域网地址", "历史记录"]) {
+        await panel.getByText(item).first().waitFor();
+      }
+      await panel.getByRole("button", { name: "暂不连接", exact: true }).click();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(generation, 0);
+      await page.getByText("可选，用于远程控制、自动化和成员共享", { exact: true }).waitFor();
+      await click("连接 seenzus");
+      await generate.waitFor();
       assert.equal(await page.getByLabel("机器名称").inputValue(), "Studio");
       assert.doesNotMatch(await panel.textContent(), /局域网直连|手动填写 MQTT 参数|绑定 MQTT/);
       assert.equal(await panel.locator('[role="radio"], .advanced, input[name="broker"], input[name="password"]').count(), 0);
@@ -909,8 +946,8 @@ try {
       assert.equal(page.url(), pairRoute);
       await presetButtons(true);
       assert.equal(await panel.getByLabel("Machine name").inputValue(), "Draft name");
-      await panel.getByRole("button", { name: "Generate pairing link" }).waitFor();
-      assert.doesNotMatch(await panel.innerText(), /机器名称|配对环境|生成配对链接|国内正式/);
+      await panel.getByRole("button", { name: "Confirm connection" }).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /机器名称|配对环境|确认连接|国内正式/);
       await panel.screenshot({ path: path.join(out, "pair-en.png") });
       await toChinese();
       await page.getByLabel("机器名称").fill("Studio");
@@ -1018,6 +1055,80 @@ try {
         await page.goto(origin + "/#pair");
         await page.reload();
       }
+      await click("解除绑定");
+      const localOnly = page.getByRole("button", { name: "强制仅解绑本地" });
+      for (const expected of ["操作未完成，请重试。", "请先解除当前绑定，再重新配对。"]) {
+        await click("确认解绑");
+        await page.getByText(expected, { exact: true }).waitFor();
+        assert.equal(await localOnly.count(), 0);
+        assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
+      }
+      await click("确认解绑");
+      await localOnly.waitFor();
+      await page.getByText(/远端暂未确认清理/).waitFor();
+      assert.equal(unbindCalls, 3);
+      // Switch via a second tab while the confirmation dialog is still open.
+      const languageTab = await ctx.newPage();
+      try {
+        await languageTab.goto(origin);
+        await languageTab.getByRole("button", { name: "切换到英文" }).click();
+        await page.getByText(/Remote cleanup is unconfirmed/).waitFor();
+        await page.getByRole("button", { name: "Force local unbind" }).waitFor();
+        await languageTab.getByRole("button", { name: "Switch to Chinese" }).click();
+        await localOnly.waitFor();
+      } finally { await languageTab.close(); }
+      await click("取消");
+      await reopen();
+      await click("解除绑定");
+      await localOnly.waitFor();
+      assert.equal(unbindCalls, 3);
+      // A status refresh invalidates the open dialog, including its force action.
+      bindingID = "b".repeat(64);
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await localOnly.waitFor({ state: "detached" });
+      assert.equal(unbindCalls, 3);
+      await click("解除绑定");
+      await localOnly.waitFor();
+      bridgeID = "bridge-replacement";
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
+      await localOnly.waitFor({ state: "detached" });
+      assert.equal(unbindCalls, 3);
+      await click("解除绑定");
+      await localOnly.waitFor();
+      paired = cleanupPending = false;
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("未绑定", { exact: true }).waitFor();
+      await localOnly.waitFor({ state: "detached" });
+      // A change that races submission can reach the server before the next poll.
+      paired = cleanupPending = replaceBeforeUnbind = true;
+      bindingID = "c".repeat(64);
+      await reopen();
+      await click("解除绑定");
+      await localOnly.click();
+      await page.getByText(/seenzus 绑定已变更/).waitFor();
+      assert.equal(await localOnly.count(), 0);
+      assert.ok(await page.getByRole("button", { name: "确认解绑" }).isDisabled());
+      for (const lang of ["en", "zh"]) {
+        await page.evaluate((value) => {
+          const key = "seenzus-gateway.lang";
+          localStorage.setItem(key, value);
+          window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+        }, lang);
+        await page.getByText(lang === "en" ? /The seenzus binding has changed/ : /seenzus 绑定已变更/).waitFor();
+      }
+      assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
+      assert.ok(paired && cleanupPending);
+      await click("取消");
+      replaceBeforeUnbind = false;
+      checks.push("unbind closes on reused bridge ID, changed bridge or removal and locks on stale submission");
+      await reopen();
+      await click("解除绑定");
+      await localOnly.click();
+      await page.getByRole("button", { name: "连接 seenzus", exact: true }).waitFor();
+      assert.equal(unbindCalls, 5);
+      assert.ok(!paired && !cleanupPending);
+      checks.push("localized safe faults and explicit local-only unbind after cleanup_pending or pending_cleanup");
       paired = false;
       current = {
         mode: "relay",
@@ -1221,10 +1332,10 @@ try {
       await panel.locator(".pair-review").getByText("custom", { exact: true }).waitFor();
       await toEnglish();
       await panel.getByText(/Valid until/).waitFor();
-      await panel.getByRole("button", { name: "Approve connection" }).waitFor();
+      await panel.getByRole("button", { name: "Confirm connection" }).waitFor();
       await toChinese();
       const pendingApproval = { ...current };
-      await click("拒绝");
+      await click("暂不连接");
       await page.locator(".pair-review").waitFor({ state: "hidden" });
       assert.equal(rejections, 1);
       assert.equal(paired, false);
@@ -1241,10 +1352,10 @@ try {
           exact: true,
         })
         .waitFor();
-      assert.equal(await generate.count(), 0);
+      assert.equal(await panel.locator(".presets").count(), 0);
       assert.equal(generation, generationBeforeSameMode);
       checks.push("Agent approval arriving on the open idle panel appears automatically without reload");
-      await click("批准此连接");
+      await click("确认连接");
       await page.getByRole("button", { name: "解除绑定" }).waitFor();
       assert.equal(approvals, 1);
       assert.equal(paired, true);
@@ -1372,9 +1483,9 @@ try {
         "https://github.com/neuron-future/seenzus-gateway/releases/tag/v0.4.0",
         releaseNotes.replace("v0.", "v00."),
         releaseNotes + "9".repeat(64),
-        "http://github.com/neuron-future/seenzus-gateway-ota/releases",
-        "https://github.com@untrusted.invalid/neuron-future/seenzus-gateway-ota/releases",
-        "https://github.com/neuron-future/seenzus-gateway-ota/releases?redirect=https://untrusted.invalid",
+        "http://github.com/neuron-future/seenzus-gateway-releases/releases",
+        "https://github.com@untrusted.invalid/neuron-future/seenzus-gateway-releases/releases",
+        "https://github.com/neuron-future/seenzus-gateway-releases/releases?redirect=https://untrusted.invalid",
         releaseNotes + "\n",
       ].entries()) {
         update = { ...update, notes_url: url, latest_version: "0.4." + (index + 2) };
@@ -1384,6 +1495,13 @@ try {
       }
       checks.push("update toast light / dark, mobile layout, version-specific dismissal, safe release URL and inert summary");
 
+      update = { ...prepared, mode: "native", state: "available", manual_install_required: true };
+      await click("刷新数据");
+      await toast.getByText(/引擎摘要已变化/).waitFor();
+      assert.equal(await toast.getByRole("button", {name: /^(更新|下载更新)$/}).count(), 0);
+      assert.equal(await toast.getByRole("link", {name: "发行说明"}).getAttribute("href"), releaseNotes);
+      await checkEntry("v0.3.0", "good");
+      checks.push("changed engine offers only the verified release and manual ZIP replacement");
       const upgradeCommand = "export SEENZUS_GATEWAY_IMAGE=ghcr.io/neuron-future/seenzus-gateway:0.4.0 && docker compose -f deploy/compose.full.yml pull && docker compose -f deploy/compose.full.yml up -d";
       update = { ...prepared, mode: "notify_only", state: "available", upgrade_hint: upgradeCommand };
       await click("刷新数据");
@@ -2117,7 +2235,7 @@ try {
       await page.getByRole("button", { name: "复制口令" }).first().click();
       assert.equal(
         await page.evaluate(() => navigator.clipboard.readText()),
-        "帮我接入米家设备",
+        "帮我接入家里的智能设备",
       );
       await click("复制配置命令");
       assert.equal(
@@ -2565,6 +2683,8 @@ try {
         ]);
         assert.equal(await select.inputValue(), "app.seenzus.cn");
         assert.equal(await card.locator('input[type="password"]').count(), 0);
+        await card.getByText("查看同步范围", { exact: true }).waitFor();
+        assert.equal(await card.getByRole("link", { name: "暂不连接" }).getAttribute("href"), "/");
         if (id === "pick-global") await select.selectOption("seenzus.ai");
         await toEnglish();
         await productionOnly(card);
@@ -2572,7 +2692,7 @@ try {
           "China · app.seenzus.cn", "Global · seenzus.ai",
         ]);
         assert.equal(await select.inputValue(), id === "pick-cn" ? "app.seenzus.cn" : "seenzus.ai");
-        await click("Get pairing link");
+        await click("Confirm connection");
         await page.getByRole("heading", { name: "Complete pairing" }).waitFor();
         await toChinese();
       }
