@@ -424,6 +424,17 @@ func TestMQTTWebsocketSocketCutoff(t *testing.T) {
 }
 
 func TestMQTTWebsocketCloseAfterPong(t *testing.T) {
+	checkCloseWithPong(t, "before")
+}
+
+func TestMQTTWebsocketCloseHandoff(t *testing.T) {
+	for _, order := range []string{"reply-first", "tls-first"} {
+		t.Run(order, func(t *testing.T) { checkCloseWithPong(t, order) })
+	}
+}
+
+func checkCloseWithPong(t *testing.T, order string) {
+	t.Helper()
 	conn, f, peer := dialWSLoopback(t, "wss")
 	ws := f.conn.Conn.(*mqttWebsocket)
 	s := ws.socket
@@ -441,21 +452,37 @@ func TestMQTTWebsocketCloseAfterPong(t *testing.T) {
 			_, err := records.ReadFrom(b)
 			drained <- err
 		}()
-		err := s.reply(func() error {
-			if err := ws.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second)); err != nil {
+		finish := conn.Close
+		if order != "before" {
+			// Pause Close after retiring the previous frame, before Gorilla closes TLS.
+			s.beginClose()
+			finish = ws.Conn.Close
+		}
+		err := s.reply(func(d time.Time) error {
+			if err := ws.WriteControl(websocket.PongMessage, nil, d); err != nil {
 				return err
 			}
-			// Pause after the successful Pong, before reply clears its limit.
+			if order == "reply-first" {
+				return nil
+			}
+			// Keep the reply on the stack until TLS takes over its deadline.
 			closed := make(chan error, 1)
 			go func() {
 				time.Sleep(2 * time.Second)
-				closed <- conn.Close()
+				closed <- finish()
 			}()
 			closeErr = <-closed
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if order == "reply-first" {
+			if !s.frame.IsZero() {
+				t.Error("completed reply kept its deadline during close")
+			}
+			time.Sleep(2 * time.Second)
+			closeErr = finish()
 		}
 		a.Close()
 		if err := <-drained; err != nil {
@@ -484,7 +511,7 @@ func TestMQTTWebsocketCloseAfterPong(t *testing.T) {
 }
 
 func TestMQTTWebsocketCloseNotifyDeadline(t *testing.T) {
-	for _, mode := range []string{"data", "later", "fence"} {
+	for _, mode := range []string{"data", "later", "fence", "pending", "late"} {
 		t.Run(mode, func(t *testing.T) {
 			conn, f, _ := dialWSLoopback(t, "wss")
 			ws := f.conn.Conn.(*mqttWebsocket)
@@ -500,8 +527,32 @@ func TestMQTTWebsocketCloseNotifyDeadline(t *testing.T) {
 				s.Conn = a
 				start := time.Now()
 				done := make(chan error, 1)
-				go func() { done <- conn.Close() }()
-				synctest.Wait()
+				closeAndWait := func() {
+					go func() { done <- conn.Close() }()
+					synctest.Wait()
+				}
+				if mode == "pending" || mode == "late" {
+					s.beginClose()
+					err := s.reply(func(d time.Time) error {
+						// TLS can take ownership on either side of Gorilla's
+						// deadline installation, before the reply returns.
+						if mode == "late" {
+							closeAndWait()
+						}
+						if err := s.SetWriteDeadline(d); err != nil {
+							return err
+						}
+						if mode == "pending" {
+							closeAndWait()
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					closeAndWait()
+				}
 				limit := start.Add(5 * time.Second)
 				s.mu.Lock()
 				closing, frame := s.closing, s.frame

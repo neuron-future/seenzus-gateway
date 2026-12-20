@@ -117,7 +117,7 @@ func TestMQTTWebsocketControlLifetime(t *testing.T) {
 					if s.SetWriteDeadline(control) != nil {
 						t.Fatal("set initial limit")
 					}
-					if err := s.reply(func() error { return nil }); err != nil || !s.frame.Equal(control) {
+					if err := s.reply(func(time.Time) error { return nil }); err != nil || !s.frame.Equal(control) {
 						t.Fatal("no-op cleared a different frame")
 					}
 					return
@@ -135,11 +135,11 @@ func TestMQTTWebsocketControlLifetime(t *testing.T) {
 				held, release := make(chan struct{}), make(chan struct{})
 				done := make(chan error, 1)
 				go func() {
-					done <- s.reply(func() error {
+					done <- s.reply(func(d time.Time) error {
 						if err := s.SetWriteDeadline(time.Time{}); err != nil {
 							return err
 						}
-						if err := s.SetWriteDeadline(control); err != nil {
+						if err := s.SetWriteDeadline(d); err != nil {
 							return err
 						}
 						if err := write(); err != nil {

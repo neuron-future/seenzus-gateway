@@ -44,13 +44,26 @@ func dialMQTTWebsocket(endpoint string, cfg *tls.Config, timeout time.Duration, 
 	}
 	// Gorilla validates the peer's Close before calling the handler, but
 	// reports CloseError to Read only after attempting the reply.
-	closeHandler, pingHandler := ws.CloseHandler(), ws.PingHandler()
-	ws.SetCloseHandler(func(code int, text string) error {
+	// Match Gorilla's default reply payloads, one-second limit and error
+	// handling, but pass an identifiable deadline through WriteControl.
+	ws.SetCloseHandler(func(code int, _ string) error {
 		socket.attempt.observe("read", &websocket.CloseError{Code: code})
-		return socket.reply(func() error { return closeHandler(code, text) })
+		return socket.reply(func(d time.Time) error {
+			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), d)
+			return nil
+		})
 	})
 	ws.SetPingHandler(func(data string) error {
-		return socket.reply(func() error { return pingHandler(data) })
+		return socket.reply(func(d time.Time) error {
+			err := ws.WriteControl(websocket.PongMessage, []byte(data), d)
+			if err == websocket.ErrCloseSent {
+				return nil
+			}
+			if e, ok := err.(net.Error); ok && e.Temporary() {
+				return nil
+			}
+			return err
+		})
 	})
 	return &mqttWebsocket{Conn: ws, socket: socket}, nil
 }
@@ -61,43 +74,52 @@ func dialMQTTWebsocket(endpoint string, cfg *tls.Config, timeout time.Duration, 
 // deadline changes, not I/O: a blocked Write must remain interruptible.
 type websocketSocket struct {
 	net.Conn
-	attempt     *mqttAttempt
-	mu          sync.Mutex
-	mqtt, frame time.Time
-	stopped     error
-	frameLimits uint64
-	closing     bool
+	attempt            *mqttAttempt
+	mu                 sync.Mutex
+	mqtt, frame        time.Time
+	stopped            error
+	frameSeq, replySeq uint64
+	replyDeadline      time.Time
+	closing            bool
 }
+
+// Gorilla and TLS both call the same net.Conn method, potentially while
+// a reply is still running. WriteControl forwards its time.Time unchanged.
+// A private location marks the source without changing the instant; restore
+// the original monotonic deadline before applying it to the socket.
+var replyLocation = time.FixedZone("websocket-reply", 0)
 
 func (s *websocketSocket) SetWriteDeadline(d time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Gorilla sets a frame deadline before TLS rejects a concurrent write.
-	// During Close, only tighten the limit so close-notify stays bounded.
-	if s.closing && !s.frame.IsZero() && (d.IsZero() || d.After(s.frame)) {
+	fromReply := d.Location() == replyLocation
+	// The first TLS deadline supersedes any reply, even an expired one.
+	// Once TLS owns the limit, late Gorilla frames cannot change it.
+	if s.closing && !s.frame.IsZero() && s.frameSeq != s.replySeq &&
+		(fromReply || d.IsZero() || d.After(s.frame)) {
 		return s.stopped
 	}
-	if !d.IsZero() {
-		s.frameLimits++
+	s.frameSeq++
+	if fromReply {
+		s.replySeq = s.frameSeq
+		d = s.replyDeadline
 	}
 	s.frame = d
 	return s.applyLocked()
 }
 
-// The sole reader runs Gorilla's control handlers synchronously. Data
-// fragments install zero, so only a nonzero limit counts as a new control
-// deadline. Release it after the whole reply, never after one TCP write.
-// TLS protocol writes (e.g. KeyUpdate) bypass Gorilla's next frame reset.
-func (s *websocketSocket) reply(send func() error) error {
+// The sole reader runs control handlers synchronously. Only retire the
+// deadline installed by this reply, including during the handoff to TLS.
+func (s *websocketSocket) reply(send func(time.Time) error) error {
+	d := time.Now().Add(time.Second)
 	s.mu.Lock()
-	before := s.frameLimits
+	s.replyDeadline = d
+	before := s.frameSeq
 	s.mu.Unlock()
-	err := send()
+	err := send(d.In(replyLocation))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A later limit, even with the same timestamp, belongs to another
-	// operation. TLS close-notify also installs its own write deadlines.
-	if !s.closing && s.stopped == nil && s.frameLimits == before+1 && !s.frame.IsZero() {
+	if s.stopped == nil && s.replySeq != before && s.replySeq == s.frameSeq && !s.frame.IsZero() {
 		s.frame = time.Time{}
 		_ = s.applyLocked()
 	}
@@ -171,7 +193,11 @@ type mqttWebsocket struct {
 func (c *mqttWebsocket) UnderlyingConn() net.Conn { return c.socket.Conn }
 
 func (c *mqttWebsocket) Close() error {
-	s := c.socket
+	c.socket.beginClose()
+	return c.Conn.Close()
+}
+
+func (s *websocketSocket) beginClose() {
 	s.mu.Lock()
 	if !s.closing {
 		s.closing = true
@@ -183,7 +209,6 @@ func (c *mqttWebsocket) Close() error {
 		}
 	}
 	s.mu.Unlock()
-	return c.Conn.Close()
 }
 
 func (c *mqttWebsocket) SetDeadline(d time.Time) error {
