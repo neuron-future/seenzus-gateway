@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/neuron-future/seenzus-gateway/internal/mountguard"
 )
 
 const transaction = ".seenzus-gateway-restore"
@@ -37,10 +39,13 @@ func RestoreCommitted(base string) (bool, error) {
 func finishTransaction(base string) error {
 	old := filepath.Join(base, transaction)
 	done := filepath.Join(base, transaction+"-finished")
+	if err := mountguard.Check(base, transaction); err != nil {
+		return err
+	}
 	if err := os.Rename(old, done); err != nil {
 		return err
 	}
-	return os.RemoveAll(done)
+	return mountguard.Remove(base, transaction+"-finished")
 }
 
 func verify(ctx context.Context, f *os.File, id, tag string, signing []byte) error {
@@ -57,7 +62,7 @@ func verify(ctx context.Context, f *os.File, id, tag string, signing []byte) err
 	return err
 }
 
-func (m *Manager) restore(ctx context.Context, id string, dry bool) (any, error) {
+func (m *Manager) restore(ctx context.Context, id string, dry bool) (_ any, resultErr error) {
 	items, err := m.list()
 	if err != nil {
 		return nil, err
@@ -102,7 +107,9 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (any, error)
 	cleanup := true
 	defer func() {
 		if cleanup {
-			os.RemoveAll(txn)
+			if err := mountguard.Remove(m.root, transaction); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("restore cleanup pending: %w", err))
+			}
 		}
 	}()
 	incoming := filepath.Join(txn, "new")
@@ -166,7 +173,7 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (any, error)
 	if commitErr == nil {
 		if err = m.restart(ctx); err == nil {
 			if err = finishTransaction(m.root); err != nil {
-				return nil, errors.New("snapshot restored; old snapshot cleanup is pending")
+				return nil, fmt.Errorf("snapshot restored; old snapshot cleanup is pending: %w", err)
 			}
 			return selected, nil
 		}
@@ -237,13 +244,21 @@ func replace(ctx context.Context, base, txn string, present map[string]bool) err
 // Recover finishes an interrupted local restore. Call before loading gateway
 // configuration on startup. Only a complete replacement can carry "committed".
 func Recover(base string) error {
-	if err := os.RemoveAll(filepath.Join(base, transaction+"-finished")); err != nil {
-		return err
+	if _, err := os.Lstat(filepath.Join(base, transaction+"-finished")); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		if err := mountguard.Remove(base, transaction+"-finished"); err != nil {
+			return err
+		}
 	}
 	txn := filepath.Join(base, transaction)
 	if err := plainDir(txn); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	if err := mountguard.Check(base, transaction); err != nil {
 		return err
 	}
 	if committed, err := RestoreCommitted(base); err != nil {
@@ -253,7 +268,7 @@ func Recover(base string) error {
 	}
 	raw, err := os.ReadFile(filepath.Join(txn, "plan"))
 	if errors.Is(err, os.ErrNotExist) {
-		return os.RemoveAll(txn)
+		return mountguard.Remove(base, transaction)
 	}
 	if err != nil {
 		return err
@@ -267,10 +282,13 @@ func Recover(base string) error {
 			return errors.New("incomplete restore journal")
 		}
 	}
+	if err = mountguard.Check(base, managed...); err != nil {
+		return err
+	}
 	for _, name := range managed {
 		live, old := filepath.Join(base, name), filepath.Join(txn, "old", name)
 		if !present[name] {
-			if err = os.RemoveAll(live); err != nil {
+			if err = mountguard.Remove(base, name); err != nil {
 				return err
 			}
 			continue
@@ -280,7 +298,7 @@ func Recover(base string) error {
 		} else if err != nil {
 			return err
 		}
-		if err = os.RemoveAll(live); err != nil {
+		if err = mountguard.Remove(base, name); err != nil {
 			return err
 		}
 		if err = os.Rename(old, live); err != nil {

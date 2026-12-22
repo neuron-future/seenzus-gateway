@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/neuron-future/seenzus-gateway/internal/mountguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -23,7 +24,7 @@ func ValidateSystemData(root string) error {
 // ValidateSystemRestore checks the post-swap layout without moving any files.
 // The staging tree is part of the same walk, so mount checks use the live root.
 func ValidateSystemRestore(root, incoming string, managed []string) error {
-	return validateSystemData(root, func(abs string) error {
+	err := validateSystemData(root, func(abs string) error {
 		stage, err := filepath.Abs(incoming)
 		if err != nil || stage != filepath.Join(abs, ".seenzus-gateway-restore", "new") {
 			return errors.New("invalid system restore staging path")
@@ -31,6 +32,12 @@ func ValidateSystemRestore(root, incoming string, managed []string) error {
 		view := restoreView{stage: stage, managed: managed}
 		return view.validate(abs, filepath.WalkDir)
 	})
+	if err != nil {
+		return err
+	}
+	// The old components are not part of the projected layout, but rename
+	// can carry their child mounts into the transaction's cleanup tree.
+	return mountguard.Check(root, managed...)
 }
 
 func validateSystemData(root string, validate func(string) error) error {
@@ -196,8 +203,7 @@ func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDir
 		}
 		dataRoot := root
 		if v.stage != "" {
-			// replace removes each old managed component, including names
-			// absent from the snapshot. Everything else remains in place.
+			// Old components get a separate mount-only walk before journaling.
 			if slices.Contains(v.managed, rel) && walkErr == nil {
 				if d.IsDir() {
 					return filepath.SkipDir
@@ -241,12 +247,9 @@ func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDir
 		} else if !systemOwner(st) {
 			return fmt.Errorf("unsafe system data ownership or permissions: %s", path)
 		}
-		var attr unix.Statx_t
-		if e := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &attr); e != nil {
+		attr, e := mountguard.Stat(unix.AT_FDCWD, path)
+		if e != nil {
 			return lookupError(e)
-		}
-		if attr.Mask&unix.STATX_MNT_ID == 0 {
-			return errors.New("cannot verify system mount boundary")
 		}
 		if path == root {
 			mount = attr.Mnt_id
