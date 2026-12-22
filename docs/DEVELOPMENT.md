@@ -1,6 +1,6 @@
 # 从源码构建与验证
 
-以下构建步骤需要私有开发仓访问权限。公开安装请看[安装与更新](INSTALL.md)。使用 `python -B scripts/release.py --installer-output output/m3/installers` 可在新目录生成四个 ZIP 和独立校验清单。未签名产物仅限测试。
+以下构建步骤需要源码检出目录。公开安装请看[安装与更新](INSTALL.md)。使用 `python -B scripts/release.py --installer-output output/m3/installers` 可在新目录生成四个 ZIP 和独立校验清单。未签名产物仅限测试。
 
 面向想自己构建或参与开发的人。只想安装使用，请看 [安装与更新](INSTALL.md)。
 
@@ -76,6 +76,15 @@ python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
 Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The release workflow separately verifies a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).
 
 ## Stable recovery prerequisites
+
+**Changing visibility blocks automated releases.** The tag workflow requires
+a protected tag and private recovery storage before requesting access to the
+`release` environment. Protect `v*` tags and require independent approval for
+both credentialed jobs. Before changing visibility, inventory existing drafts
+and migrate recovery data to separately authorized private storage. Test
+restoration, interrupted publication and replay with a disposable batch.
+Preserve the private-storage check in `scripts/release_batch.py`. Never upload
+recovery batches or signing material to public releases.
 
 Before public writes, the private source repository must retain an unpublished
 `private-batch-vX.Y.Z` draft. Keep repository write access limited to trusted

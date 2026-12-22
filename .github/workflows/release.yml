@@ -12,7 +12,24 @@ env:
   ROTATION_TO: ${{ vars.SEENZUS_GATEWAY_OTA_ALLOW_KEY_ROTATION_TO }}
 
 jobs:
+  eligibility:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require protected source tag and private recovery storage
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != neuron-future/seenzus-gateway || "$PROTECTED" != true || "$PRIVATE" != true ]]; then
+            echo "::error::Release requires a protected tag and private recovery storage. See docs/DEVELOPMENT.md."
+            exit 1
+          fi
+
   inspect:
+    needs: eligibility
+    environment: release
     runs-on: ubuntu-24.04
     outputs:
       build: ${{ steps.pages.outputs.build }}
@@ -29,7 +46,7 @@ jobs:
             echo "::error::Pages deployment and public Release credentials are required"
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install verification tools
@@ -101,6 +118,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   publish:
+    environment: release
     needs: [inspect, verify]
     if: >-
       !cancelled() && needs.inspect.result == 'success' &&
@@ -110,7 +128,7 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install verification tools
@@ -199,11 +217,12 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+          cache: false
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
@@ -213,9 +232,9 @@ jobs:
           npm --prefix web ci
           npm --prefix web run build
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Export the exact local engine OCI index and both inventories
         run: |

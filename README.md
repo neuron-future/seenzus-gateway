@@ -107,6 +107,10 @@ Gateway 免费使用。你用的 AI 助手可能有自己的费用。
 4. 请不要把它作为安防、医疗、消防等关键用途的唯一手段。门锁、燃气、加热类设备，请保留原有的手动控制方式。网关对 AI 的限制靠设备类型和名称判断，不能保证认出每一台。
 5. 本软件按现状提供，不作任何明示或默示的保证。具体条款见 [LICENSE](LICENSE)，第三方组件及其许可见 [NOTICE](NOTICE) 和 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.txt)。
 
+## 源码与发行
+
+[源码仓](https://github.com/neuron-future/seenzus-gateway)维护代码、三平台 CI、社区 Issue 和 PR。[发行仓](https://github.com/neuron-future/seenzus-gateway-releases/releases)提供正式安装包和引擎对应源码归档，并通过 GitHub Pages 提供 OTA 清单。请参阅[贡献指南](https://github.com/neuron-future/seenzus-gateway/blob/main/CONTRIBUTING.md)，安全问题请[私下报告](https://github.com/neuron-future/seenzus-gateway/blob/main/SECURITY.md)。
+
 ## 许可
 
 本项目以 Apache License 2.0 发布，见 [LICENSE](LICENSE)。它使用了其他开源项目的成果，归属、许可全文和对应源码的获取方式见 [NOTICE](NOTICE) 和 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.txt)。本项目与这些上游项目没有隶属关系，也未获得其背书。你另行接入的第三方集成适用各自的许可。
