@@ -62,6 +62,64 @@ func validateSystemTree(root string) error {
 
 var errRuntimeMoved = errors.New("container runtime entry disappeared during validation")
 
+const legacyUVLock = "engine/deps/ha-2026.12.2-py314/.lock"
+
+// Only the old root-run engine's exact uv artifact is eligible. Pin each
+// directory below the protected data root and never cross a mount or link.
+func checkUVLock(root string, seen fs.FileInfo) (fs.FileInfo, error) {
+	valid := func(info fs.FileInfo) bool {
+		s, ok := info.Sys().(*syscall.Stat_t)
+		return ok && s.Uid == 0 && s.Gid == 0 && s.Nlink == 1 && info.Size() == 0 &&
+			(info.Mode() == 0600 || info.Mode() == 0666)
+	}
+	if !valid(seen) {
+		return nil, errors.New("expected a root-owned single-link empty uv lock")
+	}
+	if seen.Mode() == 0600 {
+		return seen, nil
+	}
+	parent, err := unix.Open(root, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(parent)
+	how := unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV}
+	for _, name := range strings.Split(filepath.Dir(legacyUVLock), "/") {
+		parent, err = unix.Openat2(parent, name, &how)
+		if err != nil {
+			return nil, err
+		}
+		defer unix.Close(parent)
+		var s unix.Stat_t
+		if err = unix.Fstat(parent, &s); err != nil || s.Uid != 0 || s.Gid != 0 || s.Mode&0022 != 0 {
+			return nil, errors.New("unprotected uv lock parent")
+		}
+	}
+	how.Flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC
+	fd, err := unix.Openat2(parent, ".lock", &how)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), legacyUVLock)
+	defer file.Close()
+	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, err
+	}
+	before, err := file.Stat()
+	if err != nil || !os.SameFile(before, seen) || !valid(before) || before.Mode() != 0666 {
+		return nil, errors.New("uv lock changed during validation")
+	}
+	if err = file.Chmod(0600); err != nil {
+		return nil, err
+	}
+	after, err := os.Lstat(filepath.Join(root, legacyUVLock))
+	if err != nil || !os.SameFile(after, seen) || !valid(after) || after.Mode() != 0600 {
+		return nil, errors.New("cannot verify migrated uv lock")
+	}
+	return after, nil
+}
+
 // Retry a fresh enumeration, never turn a missed check into an admission.
 func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error) error {
 	for attempt := 0; attempt < 3; attempt++ {
@@ -103,6 +161,12 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		st, e := d.Info()
 		if e != nil {
 			return lookupError(e)
+		}
+		if rel == legacyUVLock {
+			st, e = checkUVLock(root, st)
+			if e != nil {
+				return fmt.Errorf("unsafe %s: stop engine and review offline: %w", rel, e)
+			}
 		}
 		if runtimeData {
 			stat, ok := st.Sys().(*syscall.Stat_t)

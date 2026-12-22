@@ -115,6 +115,12 @@ SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway con
 
 卸载前备份。在 kit 内执行 `sh deploy/panther-x2/install-panther-x2.sh --uninstall --yes` 只清理本套件管理且内容未变的日志配置，再执行 `/usr/local/bin/seenzus-gateway uninstall --scope system --yes`。保留数据和共享 Docker 配置。量产 RK3566/RK3568 ODM 设备可规划独立数据分区、双系统 A/B 分区、签名校验、启动计数和健康失败自动回退。这些功能尚未在本套件中实现。
 
+## 旧候选启动报 unsafe_system_data
+
+升级前在维护窗口停止引擎和网关，保留离线备份，同时更新网关和本地引擎镜像。网关启动时仅对系统数据目录下引擎 2026.12.2、Python 3.14 对应依赖目录中的 uv `.lock` 尝试迁移。仅限 root:root、单链接、空的普通文件，原权限必须为 0666，且父目录受保护、未跨挂载点、能取得独占锁。迁移后应为 0600。
+
+若仍被拒绝，保持停机，离线核对目录各层的所有者、权限、链接、挂载点以及锁的占用情况。不要递归修改权限或批量删除锁。无法确认来源时，在新建的私有系统数据目录中重新安装，仅从可信备份恢复已核验的数据。
+
 The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) defined by `v2Namespace` in `internal/connector/seenzus/gateway.go`.
 
 套件随附 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt`。离线导出引擎时会按同一镜像 ID 提取 `engine-debian-packages.tsv`，列出二进制包和源码包的精确版本。运行 `seenzus-gateway notices` 可读取完整声明与源码书面要约。

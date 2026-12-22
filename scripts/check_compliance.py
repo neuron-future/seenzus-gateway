@@ -285,6 +285,9 @@ def check_marks(names):
                                        else t for t in tokens)
         elif name == "internal/engine/onboard.go":
             text = text.replace('"handler": []any{"homeassistant", nil}', '"handler": upstream')
+        elif name == "internal/config/systemdata_linux.go":
+            # Exact pre-existing on-disk path for the legacy uv lock migration.
+            text = text.replace('"engine/deps/ha-2026.12.2-py314/.lock"', '"legacy-lock"', 1)
         elif name == "engine/Dockerfile":
             for technical in ("HA_VERSION", "homeassistant==", "from homeassistant.auth.mfa_modules.totp",
                               "/config/deps/ha-", '"-m","homeassistant","--config"'):
