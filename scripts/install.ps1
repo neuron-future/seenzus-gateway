@@ -150,7 +150,7 @@ try {
             if ($LASTEXITCODE) { throw '请先启动 Docker。' }
             & $docker compose version | Out-Null
             if ($LASTEXITCODE) { throw '请安装 Docker Compose。' }
-            $engine = 'seenzus-gateway-engine:2026.12.1'
+            $engine = 'seenzus-gateway-engine:2026.12.2'
             $localImage = & $docker image ls --quiet $engine
             if ($LASTEXITCODE) { throw '无法查询本地镜像。' }
             if (!$localImage) {

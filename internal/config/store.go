@@ -103,6 +103,13 @@ func load(path string, dst any) error {
 	return json.Unmarshal(data, dst)
 }
 func atomicJSON(path string, v any) error {
+	return atomicJSONWithSync(path, v, syncDirectory)
+}
+
+// The caller may publish a dependent file in a different directory only
+// after this returns successfully. A sync error after replacement does not
+// imply that the old contents are still visible.
+func atomicJSONWithSync(path string, v any, syncDir func(string) error) error {
 	data, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
 		return e
@@ -123,7 +130,10 @@ func atomicJSON(path string, v any) error {
 	if ce != nil {
 		return ce
 	}
-	return os.Rename(name, path)
+	if e = replaceJSON(name, path); e != nil {
+		return e
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func privatePath(root, name string) (string, error) {
@@ -140,6 +150,10 @@ func ReadPrivate(root, name string, dst any) error {
 	return load(path, dst)
 }
 func WritePrivate(root, name string, v any) error {
+	return writePrivate(root, name, v, syncDirectory)
+}
+
+func writePrivate(root, name string, v any, syncDir func(string) error) error {
 	path, e := privatePath(root, name)
 	if e != nil {
 		return e
@@ -147,7 +161,12 @@ func WritePrivate(root, name string, v any) error {
 	if e = RestrictDir(filepath.Dir(path)); e != nil {
 		return e
 	}
-	return atomicJSON(path, v)
+	if e = atomicJSONWithSync(path, v, syncDir); e != nil {
+		return e
+	}
+	// Persist the private/ entry itself, including when another caller just
+	// created it or a previous attempt failed before syncing its parent.
+	return syncDir(filepath.Dir(filepath.Dir(path)))
 }
 func Load(root string) (Settings, error) {
 	s := Settings{Update: DefaultUpdate()}

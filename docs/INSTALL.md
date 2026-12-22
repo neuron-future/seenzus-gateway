@@ -46,7 +46,7 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 首次安装或已按下文完成身份核验、没有保留旧本地标签的正式版换包时，仅当已核验的目标包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。 例如 `docker pull --platform linux/amd64 <完整引用>`，ARM64 改用 `linux/arm64`。将占位符替换为包内整行引用。`operation_failed` 或非零退出码本身不能证明缺镜像。检查 Docker 权限、连接、平台和摘要时只做只读操作。
 
-不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.1` 指向不同内容且不符合下节保留条件，或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
+不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.2` 指向不同内容且不符合下节保留条件，或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
 
 ```powershell
 .\scripts\install.ps1 -DryRun -Client codex
@@ -92,7 +92,7 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 仅限原装个人安装，Windows 服务和系统级安装不支持此选项。无同名本地构建冲突时省略下列参数。保持原程序和唯一受管引擎运行，在原账户和 Docker 环境核验。分别解压已核验的当前包和目标包。先按下列条件核对原收据、可信旧标签和当前容器，再预检目标包。
 
-用 `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` 读取旧标签的配置 ID，必须与可信原构建记录或可信原镜像归档中的配置 ID 一致。`<旧ID>` 为完整的 `sha256:` 加 64 位小写十六进制。另用 `docker container inspect --format '{{.Image}}' <当前受管容器ID>` 核对运行镜像。
+旧版模板的 `<legacy-image>` 为仓库名 `seenzus-gateway-engine`、冒号和原始标签 `2026.12.1`。用 `docker image inspect --format '{{.Id}}' <legacy-image>` 读取旧标签的配置 ID，必须与可信原构建记录或可信原镜像归档中的配置 ID 一致。`<旧ID>` 为完整的 `sha256:` 加 64 位小写十六进制。另用 `docker container inspect --format '{{.Image}}' <当前受管容器ID>` 核对运行镜像。
 
 - **首次留存**。当前容器的 `.Image` 必须等于旧 ID。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --dry-run`。
 - **已留存后再次换包**。原独立记录、已安装程序旁 `.install.json` 收据的 `RollbackImage`、旧标签 ID 三者必须一致。当前程序必须匹配收据和当前正式 ZIP 内的程序摘要。取**当前在用版本** ZIP 内 `engine-image.txt` 的完整引用，执行 `docker image inspect --format '{{.Id}}' <当前正式完整引用>`，其配置 ID 必须等于当前容器的 `.Image`。旧标签和目标新包均不能证明当前运行镜像的身份。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -CurrentPackage "<当前正式包绝对解压目录>" -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --current-package "<当前正式包绝对解压目录>" --dry-run`。macOS launchd 和 Linux 用户级 systemd 均选 user。
@@ -109,7 +109,7 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 ### 没有保留本地旧标签的正式版换包
 
-先用原账户核对原安装模式、收据中的程序和数据路径及程序 SHA-256，与已安装程序、原正式 ZIP 的程序校验值逐一比对。核实原包的固定镜像摘要、平台和 RepoDigests。有受管容器时，确认唯一且其镜像 ID 与原包匹配。若原版启动失败，保留故障记录并查清状态。确认收据无 `RollbackImage`，且 `docker image ls --quiet --no-trunc seenzus-gateway-engine:2026.12.1` 成功且无输出。核验目标正式 ZIP 和内外清单，按原模式预演，不传留存参数。
+先用原账户核对原安装模式、收据中的程序和数据路径及程序 SHA-256，与已安装程序、原正式 ZIP 的程序校验值逐一比对。核实原包的固定镜像摘要、平台和 RepoDigests。有受管容器时，确认唯一且其镜像 ID 与原包匹配。若原版启动失败，保留故障记录并查清状态。确认收据无 `RollbackImage`，且 `docker image ls --quiet --no-trunc seenzus-gateway-engine:2026.12.2` 成功且无输出。核验目标正式 ZIP 和内外清单，按原模式预演，不传留存参数。
 
 若目标包预演只报上文精确缺镜像消息，先按上文在同一健康 Docker 中只读核对目标完整引用和平台。仅当确认该引用确实缺失且本人同意，才在原账户和 Docker 环境按平台匿名预拉，再重跑原预演。已存在则核对平台和 RepoDigests，不重复拉取。其他异常一律停止安装，保留原数据、收据和镜像并报告原因。新包预演及原包卸载预演均成功后才能按下节换装。
 
@@ -193,3 +193,18 @@ The supplied engine template selects the API, onboarding and recorder integratio
 使用 CLI 时，`seenzus-gateway service enable mosquitto` 自动配置本地账号并连接引擎。串口和组播是否可用，请在原生 Linux 实机上确认。正式包须通过网关管理伴随服务，避免绕过已核验的镜像选择。
 
 For adapter setup and host networking requirements, see [Zigbee2MQTT Docker installation](https://www.zigbee2mqtt.io/guide/installation/02_docker.html) and [Matter Server Docker installation](https://github.com/matter-js/python-matter-server/blob/main/docs/docker.md).
+
+## 在 Web 控制台查看和升级引擎
+
+在侧栏底部打开「软件更新」。引擎当前版本来自已连接并同步完成的运行实例；离线或尚未完成同步时显示「未知」。清单版本仅取自当前通道验签通过的 `engine_version`。旧清单没有该字段时不推测版本；没有内置签名公钥时无法验证或升级。版本相同无需操作。
+
+正式 ZIP 的引擎摘要固定在程序中。摘要变化时，核对发行说明和配套 ZIP，按上文保留数据换装；恢复时使用配套的旧程序和旧镜像。预检遇到模板差异立即停止，保留原件，不要手改摘要或覆盖部署目录。容器、外部引擎和只通知模式也不在 Web 内更换引擎。
+
+系统安装若保留了 2026.12.1 基线的整套原装模板，换装预检会识别整套文件并验证最终解析的引擎和初始化服务。换装不会改写旧模板，回退时仍可用原安装包和对应镜像。未锁定的系统实例也可继续使用原模板中的默认镜像。混用或修改过的旧文件应先从原安装备份恢复。
+
+未锁定的本地自管实例可由管理员选择「仅升级引擎」。先做可恢复备份，记录当前版本和 `update status` 中的镜像引用，保留原镜像和原安装包。确认后等待拉取、摘要核验、引擎重启和设备重新同步。期间控制台的其他写操作可能等待。网关程序不会随之更新。
+
+- 拉取或摘要检查失败时原引擎继续运行。恢复网络或确认清单后重新检查。
+- 切换前会记录原运行容器的本地镜像 ID。启动、认证、设备同步、版本或运行镜像核验失败时，系统用原 ID 重建并重新验证。回滚成功后配置中的 `engine_image` 保留该 `sha256:…` ID，即使原配置为空或标签已变化也不会跟随标签。请保留本地镜像，勿清理未标记镜像。升级卡片刷新后仍显示最近一次结果，试运行失败的摘要禁止重试，请等待新的签名镜像。
+- 切换或回滚中断后，启动可写守护进程会先重试恢复。原镜像缺失时，先从可信的原镜像归档恢复相同 ID 再重启。恢复仍失败时保留事务记录，不要手动清除或重写它。
+- 自动恢复失败或升级完成后需要人工恢复时，先停止该实例并保留故障现场。用同一安装身份恢复升级前的本机配置及匹配的引擎数据备份，保留原绑定和鉴权文件，确保原镜像在本地，再按原安装方式启动。复查版本、设备状态与连接。镜像回滚不能撤销已完成的数据库迁移；不要让旧引擎直接使用不兼容的新数据。`update rollback` 仅处理网关程序。

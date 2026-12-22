@@ -17,6 +17,15 @@ their own licenses. Debian package copyright notices are preserved under
 available from Debian (https://sources.debian.org/) and PyPI
 (https://pypi.org/) or the respective upstream projects.
 
+JSON runtime packages and corresponding source distributions:
+  meteorjson 3.13.0 (MPL-2.0 AND (Apache-2.0 OR MIT))
+  https://pypi.org/project/meteorjson/3.13.0/#files
+  meteorjson-orjson 0.1.0 (MPL-2.0)
+  https://pypi.org/project/meteorjson-orjson/0.1.0/#files
+  orjson 3.13.0 (MPL-2.0 AND (Apache-2.0 OR MIT))
+  https://pypi.org/project/orjson/3.13.0/#files
+The upstream compatibility package redirects orjson imports to meteorjson.
+
 See THIRD_PARTY_NOTICES.txt for the complete bundled dependency notices.
 
 Network distribution of corresponding source (GPLv3 section 6(d))

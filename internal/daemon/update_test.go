@@ -34,6 +34,14 @@ func TestUpdateControlBoundary(t *testing.T) {
 			t.Fatal("MCP write admitted", path)
 		}
 	}
+	engineArgs := map[string]any{"engine": true, "engine_version": "2026.12.2"}
+	if call("update/apply", auth.Admin, false, engineArgs).Code != 409 {
+		t.Fatal("engine confirmation bypass or invalid contract")
+	}
+	engineArgs["engine_image"] = "arbitrary"
+	if call("update/apply", auth.Admin, false, engineArgs).Code != 400 {
+		t.Fatal("accepted image injection")
+	}
 	for _, action := range []string{"apply", "rollback"} {
 		if w := call("update/"+action, auth.Admin, false, map[string]any{}); w.Code != 409 {
 			t.Errorf("%s must require confirmation: HTTP %d", action, w.Code)
@@ -79,6 +87,9 @@ func TestUpdateBrowserAndMCPProjection(t *testing.T) {
 		proof := entryData(t, login)["proof"]
 		for _, action := range []string{"status", "apply", "rollback", "check", "config", "dismiss"} {
 			args := map[string]any{}
+			if action == "apply" {
+				args = map[string]any{"yes": true, "engine": true, "engine_version": "2026.12.2"}
+			}
 			if action == "check" {
 				args["url"] = "https://example.invalid"
 			}

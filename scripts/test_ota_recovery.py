@@ -150,11 +150,11 @@ wanted="sha256:$(printf 'image' | sha256sum | cut -d' ' -f1)"
 """
         probe = fixture + """
 export GITHUB_ENV=environment
-engine=2026.12.1
+engine=2026.12.2
 ENGINE_REF="example.invalid/engine@$wanted"
 for GITHUB_REF_NAME in v0.3.2 v0.3.3; do
 """ + read_only + """
-  [[ "$engine_target" == "example.invalid/engine:2026.12.1-gateway-${GITHUB_REF_NAME#v}" ]]
+  [[ "$engine_target" == "example.invalid/engine:2026.12.2-gateway-${GITHUB_REF_NAME#v}" ]]
 done
 """
         result = subprocess.run([bash, "--noprofile", "--norc"], cwd=case, input=probe.encode(),
@@ -163,7 +163,7 @@ done
         assert not (case / "writes").exists()
         if mode == "same":
             assert (case / "environment").read_text().splitlines() == [
-                "ENGINE_TARGET=example.invalid/engine:2026.12.1-gateway-" + v for v in ("0.3.2", "0.3.3")]
+                "ENGINE_TARGET=example.invalid/engine:2026.12.2-gateway-" + v for v in ("0.3.2", "0.3.3")]
             # A drift on the second tag alone must also stop the transaction.
             conflict = probe.replace('elif [[ "$MODE" == ambiguous ]]; then',
                                      'elif [[ "${!#}" == docker://ghcr.io/* ]]; then printf other; '

@@ -16,7 +16,7 @@ base = pathlib.Path(sysconfig.get_path("purelib")) / "homeassistant/components"
 items = [json.loads(p.read_bytes()) for p in sorted(base.glob("*/manifest.json"))]
 print(json.dumps([[m["domain"], m["name"]] for m in items], ensure_ascii=True))
 """
-image = "seenzus-gateway-engine:2026.12.1"
+image = "seenzus-gateway-engine:2026.12.2"
 items = json.loads(subprocess.check_output(
     [docker, "run", "--rm", "--network", "none", "--pull", "never",
      "--entrypoint", "python", image, "-c", query]

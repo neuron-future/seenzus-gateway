@@ -57,12 +57,13 @@ type artifact struct {
 	SHA  string `json:"sha256"`
 }
 type manifest struct {
-	Version      string              `json:"version"`
-	Channel      string              `json:"channel"`
-	NotesURL     string              `json:"notes_url"`
-	NotesSummary string              `json:"notes_summary"`
-	EngineImage  string              `json:"engine_image"`
-	Targets      map[string]artifact `json:"targets"`
+	Version       string              `json:"version"`
+	Channel       string              `json:"channel"`
+	NotesURL      string              `json:"notes_url"`
+	NotesSummary  string              `json:"notes_summary"`
+	EngineVersion string              `json:"engine_version,omitempty"`
+	EngineImage   string              `json:"engine_image"`
+	Targets       map[string]artifact `json:"targets"`
 }
 type proof struct {
 	Raw       []byte
@@ -102,6 +103,9 @@ func (m *Manager) verify(p proof, channel string) (manifest, error) {
 	dec := json.NewDecoder(bytes.NewReader(p.Raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF || !config.ReleaseVersion(doc.Version) || doc.Channel != channel || len(doc.NotesSummary) > 512 || strings.IndexFunc(doc.NotesSummary, unicode.IsControl) >= 0 || doc.EngineImage != "" && !config.ValidEngineImage(doc.EngineImage) {
+		return manifest{}, unsafe
+	}
+	if doc.EngineVersion != "" && (!config.ReleaseVersion(doc.EngineVersion) || !strings.HasPrefix(doc.EngineImage, config.EngineRepository+"@sha256:")) {
 		return manifest{}, unsafe
 	}
 	doc.NotesURL = safeNotes(doc.NotesURL)

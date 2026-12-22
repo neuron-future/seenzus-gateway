@@ -19,7 +19,7 @@ if not 0 <= args.soak <= 604800:
     parser.error("--soak must be 0..604800 seconds")
 root = Path("/var/lib/seenzus-gateway")
 binary = Path(args.seenzus_gateway_bin)
-image = "seenzus-gateway-engine:2026.12.1"
+image = "seenzus-gateway-engine:2026.12.2"
 env = dict(PATH=os.environ["PATH"], HOME="/root", SEENZUS_GATEWAY_HOME=str(root), LC_ALL="C")
 if args.no_systemd and os.environ.get("SEENZUS_GATEWAY_EXTERNAL_ENGINE") == "1":
     env["SEENZUS_GATEWAY_EXTERNAL_ENGINE"] = "1"

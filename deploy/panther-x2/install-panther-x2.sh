@@ -10,8 +10,8 @@ import argparse, hashlib, http.client, json, os, re, secrets, signal, stat, subp
 from pathlib import Path
 
 script = sys.argv[1]
-target = "seenzus-gateway-engine:2026.12.1"
-archive = "seenzus-gateway-engine-2026.12.1-arm64.tar.gz"
+target = "seenzus-gateway-engine:2026.12.2"
+archive = "seenzus-gateway-engine-2026.12.2-arm64.tar.gz"
 journal = "60-seenzus-gateway-panther-x2.conf"
 journal_dir = "/etc/systemd/journald.conf.d"
 parser = argparse.ArgumentParser(prog="install-panther-x2.sh", allow_abbrev=False)

@@ -74,7 +74,7 @@ func TestPythonWireContract(t *testing.T) {
 	route := routes(b)
 	equal(t, object{"bridge_id": b.BridgeID, "command_sub": route.path("command/+"), "result_prefix": route.path("result"), "state_prefix": route.path("state"), "presence_topic": route.path("presence"), "catalog_topic": route.path("catalog")}, got.Topics)
 	entity := pool.Entity{ID: "sensor.temperature", StableID: "stable", Name: "temperature", Domain: "sensor", DeviceID: "d", State: "21", Available: true, Attributes: object{"friendly_name": "temperature", "unit_of_measurement": "C"}}
-	s := pool.Snapshot{Ready: true, EngineVersion: "2026.12.1", Devices: []pool.Device{{ID: "d", Name: "Room", Entities: []pool.Entity{entity}, Sources: []pool.Source{{ID: "account", Domain: "mqtt", Title: "Room account"}}}}}
+	s := pool.Snapshot{Ready: true, EngineVersion: "2026.12.2", Devices: []pool.Device{{ID: "d", Name: "Room", Entities: []pool.Entity{entity}, Sources: []pool.Source{{ID: "account", Domain: "mqtt", Title: "Room account"}}}}}
 	equal(t, catalog(b, s, "test", "msg"), got.Catalog)
 	equal(t, state(b, entity, "test", "msg"), got.State)
 	equal(t, presence(b, "online", 0, 0), got.Emitted[0].Body)

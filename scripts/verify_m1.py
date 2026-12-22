@@ -298,12 +298,12 @@ class Run:
         entries = self.engine_api("config/config_entries/entry")
         check(not any(e.get("source") == "onboarding" and e["domain"] in removed for e in entries),
               "onboarding integrations remain")
-        check(self.engine_api("config")["version"] == "2026.12.1", "unexpected engine build")
+        check(self.engine_api("config")["version"] == "2026.12.2", "unexpected engine build")
         sync_seconds = self.await_pool()
         empty = self.await_inventory(lambda rows: True, "empty device inventory did not become ready")
         check(empty == [], "system devices leaked into empty pool")
         self.record(seconds=round(time.perf_counter()-start, 2), removed=removed, long_lived_token_worked=True,
-                    empty_pool=0, pool_wait_s=sync_seconds, engine_version="2026.12.1")
+                    empty_pool=0, pool_wait_s=sync_seconds, engine_version="2026.12.2")
         self.begin("readiness_and_memory")
         status = self.cli("status")
         doctor = self.cli("doctor")
@@ -694,7 +694,7 @@ class Run:
                 s.settimeout(.4)
                 return s.connect_ex(("127.0.0.1", self.control)) != 0
         until(closed, "daemon listener still active", 12)
-        image = self.docker("image", "inspect", "--format", "{{.Id}}", "seenzus-gateway-engine:2026.12.1")
+        image = self.docker("image", "inspect", "--format", "{{.Id}}", "seenzus-gateway-engine:2026.12.2")
         check(self.work.parent == OUTPUT.resolve() and self.work.name.startswith("m1-verify-")
               and self.work.is_dir() and not self.work.is_symlink(), "unexpected fixture cleanup scope")
         shutil.rmtree(self.work)

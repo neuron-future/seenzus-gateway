@@ -317,6 +317,9 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 	if m.mode != "native" || m.quit == nil {
 		return nil, failure("notify_only")
 	}
+	if trial, err := engine.ReadTrial(m.root); err != nil || trial.Pending != nil {
+		return nil, failure("pending")
+	}
 	if s.Phase == "applying" || ctx.Err() != nil {
 		return nil, failure("busy")
 	}
@@ -358,19 +361,31 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 			}
 		}
 		if args["engine"] == true {
-			if m.engine == nil || doc.EngineImage == "" || doc.Version != m.current && !newer(doc.Version, m.current) {
+			current := m.runtimeVersion()
+			if !m.canUpgradeEngine(doc, s, current, projectedImage(settings.EngineImage)) || disk.Phase != s.Phase ||
+				args["engine_version"] != nil && args["engine_version"] != doc.EngineVersion {
 				return nil, invalid()
 			}
 			if dry {
 				return map[string]any{"dry_run": true, "engine_image": doc.EngineImage}, nil
 			}
-			if m.engine(ctx, doc.EngineImage) != nil {
-				return nil, failure("engine")
-			}
+			err := m.engine(ctx, doc.EngineImage, doc.EngineVersion, current)
 			if cfg, e := config.Load(m.root); e == nil && engine.ReleaseEngine == "" {
 				m.mu.Lock()
-				m.image = cfg.EngineImage
+				m.image = projectedImage(cfg.EngineImage)
 				m.mu.Unlock()
+			}
+			if err != nil {
+				if errors.Is(err, engine.ErrRolledBack) {
+					return nil, failure("engine_rolled_back")
+				}
+				if errors.Is(err, engine.ErrRollbackFailed) {
+					return nil, failure("engine_rollback_failed")
+				}
+				if engine.RecordPreflightFailure(m.root, doc.EngineVersion) != nil {
+					return nil, failure("storage")
+				}
+				return nil, failure("engine")
 			}
 			return m.Status(), nil
 		}

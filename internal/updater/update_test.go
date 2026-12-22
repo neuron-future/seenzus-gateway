@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -772,5 +773,154 @@ func TestUnsignedBuildHasNoTrustAnchor(t *testing.T) {
 	}
 	if _, err := m.Do(t.Context(), "apply", map[string]any{"yes": true}); err == nil {
 		t.Fatal("offline apply enabled")
+	}
+}
+
+func TestEngineOnly(t *testing.T) {
+	m, key := fixture(t)
+	doc := document("https://example.invalid/release", []byte("fixture"))
+	doc.Version = m.current
+	doc.EngineImage = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	current := "2026.12.1"
+	m.SetEngineVersion(func() string { return current })
+	var called int
+	m.SetEngine(func(ctx context.Context, image, version, previous string) error {
+		called++
+		if image != doc.EngineImage || version != doc.EngineVersion || previous != current {
+			t.Fatal("wrong target")
+		}
+		if _, err := m.Do(ctx, "rollback", map[string]any{"yes": true}); err == nil {
+			t.Fatal("missing shared lock")
+		}
+		current = version
+		return config.Update(m.root, func(s *config.Settings) { s.EngineImage = image })
+	})
+	args := map[string]any{"engine": true, "yes": true, "version": m.current}
+	save := func() {
+		t.Helper()
+		if err := m.save(state{Phase: "idle", Signed: signed(doc, key)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deny := func() {
+		t.Helper()
+		if _, err := m.Do(t.Context(), "apply", args); err == nil || called != 0 {
+			t.Fatal("engine accepted")
+		}
+	}
+	save()
+	if m.Status()["latest_engine_version"] != "" {
+		t.Fatal("invented version")
+	}
+	deny()
+	doc.EngineVersion = "2026.12.2"
+	pin := doc.EngineImage
+	doc.EngineImage = config.EngineRepository + ":2026.12.2"
+	save()
+	deny()
+	doc.EngineImage = pin
+	save()
+	pub := m.key
+	m.key = nil
+	if m.Status()["current_engine_version"] != current || m.Status()["latest_engine_version"] != nil {
+		t.Fatal("missing trust projection")
+	}
+	deny()
+	m.key = pub
+	tampered := signed(doc, key)
+	tampered.Raw[1] ^= 1
+	if err := m.save(state{Phase: "idle", Signed: tampered}); err != nil {
+		t.Fatal(err)
+	}
+	deny()
+	save()
+	if m.Status()["latest_engine_version"] != doc.EngineVersion || m.Status()["engine_apply_allowed"] != true {
+		t.Fatal("missing signed offer")
+	}
+	args["engine_version"] = "2026.12.3"
+	deny()
+	args["engine_version"] = doc.EngineVersion
+	args["dry_run"] = true
+	if _, err := m.Do(t.Context(), "apply", args); err != nil || called != 0 {
+		t.Fatal("preview modified the engine", err)
+	}
+	delete(args, "dry_run")
+	original := m.engine
+	m.SetEngine(func(context.Context, string, string, string) error { return errors.New("pull failed") })
+	if _, err := m.Do(t.Context(), "apply", args); err == nil {
+		t.Fatal("pull failure ignored")
+	}
+	m.SetEngine(original)
+	if m.Status()["current_engine_image"] != config.BuiltinEngine {
+		t.Fatal("preflight lost default engine")
+	}
+	save()
+	if status := m.Status(); status["current_engine_image"] != config.BuiltinEngine || status["engine_result"] != "update_engine" || status["engine_apply_allowed"] != true {
+		t.Fatal("preflight error should be retryable")
+	}
+	if err := config.WritePrivate(m.root, "engine-update.json", engine.Trial{Result: "update_engine_rolled_back", Version: doc.EngineVersion, Failed: []string{pin}}); err != nil {
+		t.Fatal(err)
+	}
+	save()
+	deny()
+	if status := m.Status(); status["engine_result"] != "update_engine_rolled_back" || status["engine_apply_allowed"] != false || status["engine_result_version"] != doc.EngineVersion {
+		t.Fatal("lost rejected image")
+	}
+	doc.EngineImage = config.EngineRepository + "@sha256:" + strings.Repeat("f", 64)
+	save()
+	for _, failure := range []struct {
+		err  error
+		code string
+	}{
+		{engine.ErrRolledBack, "update_engine_rolled_back"},
+		{engine.ErrRollbackFailed, "update_engine_rollback_failed"},
+	} {
+		apply := m.engine
+		m.SetEngine(func(context.Context, string, string, string) error { return failure.err })
+		_, err := m.Do(t.Context(), "apply", args)
+		m.SetEngine(apply)
+		var fault *config.Fault
+		if !errors.As(err, &fault) || fault.Code != failure.code {
+			t.Fatal("unexpected recovery result", err)
+		}
+	}
+	if _, err := m.Do(t.Context(), "apply", args); err != nil || called != 1 || m.Status()["engine_apply_allowed"] != false || m.Status()["current_engine_image"] != doc.EngineImage {
+		t.Fatal("apply", err)
+	}
+}
+
+func TestRetryDefaultEngineProjection(t *testing.T) {
+	m, key := fixture(t)
+	doc := document("https://example.invalid/release", []byte("fixture"))
+	doc.Version = m.current
+	doc.EngineImage = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	doc.EngineVersion = "2026.12.2"
+	current := "2026.12.1"
+	m.SetEngineVersion(func() string { return current })
+	attempts := 0
+	m.SetEngine(func(_ context.Context, image, version, previous string) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("pull unavailable")
+		}
+		current = version
+		return config.Update(m.root, func(cfg *config.Settings) { cfg.EngineImage = image })
+	})
+	args := map[string]any{"engine": true, "yes": true, "version": m.current, "engine_version": doc.EngineVersion}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := m.save(state{Phase: "idle", Signed: signed(doc, key)}); err != nil {
+			t.Fatal(err)
+		}
+		if status := m.Status(); status["current_engine_image"] != config.BuiltinEngine || status["engine_apply_allowed"] != true {
+			t.Fatal("default lost before retry")
+		}
+		_, err := m.Do(t.Context(), "apply", args)
+		if attempt == 1 {
+			if err == nil || m.Status()["current_engine_image"] != config.BuiltinEngine {
+				t.Fatal("preflight projection")
+			}
+		} else if err != nil || attempts != 2 || m.Status()["current_engine_image"] != doc.EngineImage {
+			t.Fatal("retry projection", err)
+		}
 	}
 }

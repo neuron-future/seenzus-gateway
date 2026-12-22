@@ -127,7 +127,7 @@ if [ -z "$dry" ] && [ -z "$pinned" ]; then
     "$binary" install --scope "$scope" --yes --dry-run >/dev/null
     docker info --format '{{.ServerVersion}}' >/dev/null || fail "Start Docker first."
     docker compose version >/dev/null || fail "Install Docker Compose first."
-    engine=seenzus-gateway-engine:2026.12.1
+    engine=seenzus-gateway-engine:2026.12.2
     local_image=$(docker image ls --quiet "$engine")
     if [ -z "$local_image" ]; then
         if [ -n "$engine_image" ]; then

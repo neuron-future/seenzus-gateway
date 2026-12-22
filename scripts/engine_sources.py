@@ -183,7 +183,7 @@ def build(metadata, spool, dest, tag, limit=LIMIT):
     tracked = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"))
     for name in ["engine/Dockerfile", "engine/configuration.yaml.tmpl", "engine/entrypoint.sh",
             "engine/extract_base_reqs.py", "engine/prepare_image.py", "engine/trim_arm64.py",
-            "engine/constraints-2026.12.1.txt",
+            "engine/constraints-2026.12.2.txt",
             ".dockerignore", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt",
             "scripts/engine_sources.py", "scripts/engine_packages.py", "scripts/engine_oci.py"]:
         check(name in tracked and (ROOT / name).resolve() == ROOT / name, "Untracked or redirected build input")

@@ -62,7 +62,8 @@ type Manager struct {
 	transport                            *http.Transport
 	quit                                 context.CancelFunc
 	guard                                func() func()
-	engine                               func(context.Context, string) error
+	engine                               func(context.Context, string, string, string) error
+	engineVersion                        func() string
 	op                                   sync.Mutex
 	group                                singleflight.Group
 	mu                                   sync.RWMutex
@@ -88,6 +89,16 @@ func New(root string, quit context.CancelFunc) *Manager {
 	m.init()
 	return m
 }
+func projectedImage(image string) string {
+	if engine.ReleaseEngine != "" {
+		return engine.ReleaseEngine
+	}
+	if image == "" {
+		return config.BuiltinEngine
+	}
+	return image
+}
+
 func (m *Manager) init() {
 	m.mode, m.unsafeHome, m.runningSHA = "notify_only", false, ""
 	settings, e := config.Load(m.root)
@@ -96,13 +107,7 @@ func (m *Manager) init() {
 		return
 	}
 	m.cfg = settings.Update
-	m.image = settings.EngineImage
-	if engine.ReleaseEngine != "" {
-		m.image = engine.ReleaseEngine
-	}
-	if m.image == "" {
-		m.image = config.BuiltinEngine
-	}
+	m.image = projectedImage(settings.EngineImage)
 	m.st = state{Phase: "idle"}
 	if !m.cfg.Enabled {
 		return
@@ -208,8 +213,32 @@ func (m *Manager) snapshot() (state, config.UpdateSettings) {
 	defer m.mu.RUnlock()
 	return m.st, m.cfg
 }
-func (m *Manager) SetApplyGuard(f func() func())                   { m.guard = f }
-func (m *Manager) SetEngine(f func(context.Context, string) error) { m.engine = f }
+func (m *Manager) SetApplyGuard(f func() func())                                   { m.guard = f }
+func (m *Manager) SetEngine(f func(context.Context, string, string, string) error) { m.engine = f }
+func (m *Manager) SetEngineVersion(f func() string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.engineVersion = f
+}
+func (m *Manager) runtimeVersion() string {
+	m.mu.RLock()
+	read := m.engineVersion
+	m.mu.RUnlock()
+	if read != nil {
+		if v := read(); config.ReleaseVersion(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+func (m *Manager) canUpgradeEngine(doc manifest, s state, current, image string) bool {
+	trial, err := engine.ReadTrial(m.root)
+	return err == nil && !trial.Blocked(doc.EngineImage) && m.mode == "native" && !m.service && engine.ReleaseEngine == "" && m.engine != nil &&
+		(s.Phase == "idle" || s.Phase == "available" || s.Phase == "ready") && s.Error == "" &&
+		!s.blocked(doc.Version) && (doc.Version == m.current || newer(doc.Version, m.current)) &&
+		image != doc.EngineImage && newer(doc.EngineVersion, current)
+}
 
 const manualInstallHint = "The engine digest changed. Verify the matching release ZIP and follow docs/INSTALL.md to replace the gateway while keeping data."
 
@@ -222,9 +251,18 @@ func (m *Manager) Status() map[string]any {
 	m.mu.RLock()
 	s, c := m.st, m.cfg
 	done, total := m.dlDone.Load(), max(m.dlTotal.Load(), 0)
-	image, mode, isService := m.image, m.mode, m.service
+	image, mode, isService := projectedImage(m.image), m.mode, m.service
 	m.mu.RUnlock()
 	out := map[string]any{"mode": mode, "state": "idle", "current_version": m.current, "channel": c.Channel, "enabled": c.Enabled, "auto_download": c.AutoDownload, "auto_apply": c.AutoApply, "check_interval_minutes": c.CheckIntervalMinutes, "latest_version": "", "dismissed_version": c.DismissedVersion, "notes_url": "", "notes_summary": "", "checked_at": "", "staged_sha256": "", "last_error": "", "upgrade_hint": "", "current_engine_image": image}
+	current := m.runtimeVersion()
+	if trial, err := engine.ReadTrial(m.root); err != nil {
+		out["engine_result"] = "update_engine_rollback_failed"
+	} else if trial.Result != "" {
+		out["engine_result"] = trial.Result
+		out["engine_result_version"] = trial.Version
+	}
+	out["current_engine_version"] = current
+	out["engine_locked"] = engine.ReleaseEngine != ""
 	out["signing_key_configured"] = m.configured()
 	if !m.configured() && s.Error != "unsafe_home" && s.Error != "settings" && s.Error != "storage" {
 		out["last_error"] = "signing_key_unconfigured"
@@ -280,7 +318,9 @@ func (m *Manager) Status() map[string]any {
 		}
 		if doc.EngineImage != "" {
 			out["engine_image"] = doc.EngineImage
-			out["engine_update_available"] = image != doc.EngineImage
+			out["latest_engine_version"] = doc.EngineVersion
+			out["engine_update_available"] = newer(doc.EngineVersion, current) && image != doc.EngineImage
+			out["engine_apply_allowed"] = c.Enabled && m.canUpgradeEngine(doc, s, current, image)
 		}
 	}
 	return out
@@ -481,7 +521,7 @@ func (m *Manager) Do(ctx context.Context, action string, args map[string]any) (a
 		return m.Status(), nil
 	case "apply", "rollback":
 		for k, v := range args {
-			if k == "version" && action == "apply" {
+			if (k == "version" || k == "engine_version" && args["engine"] == true) && action == "apply" {
 				if _, ok := v.(string); !ok {
 					return nil, invalid()
 				}

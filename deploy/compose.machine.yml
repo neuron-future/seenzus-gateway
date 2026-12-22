@@ -1,7 +1,7 @@
 name: seenzus-gateway
 services:
   seenzus-gateway-init:
-    image: seenzus-gateway-engine:2026.12.1
+    image: seenzus-gateway-engine:2026.12.2
     profiles: [provision]
     network_mode: none
     restart: "no"
@@ -10,7 +10,7 @@ services:
       - ./engine_guard.py:/guard.py:ro
       - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/config"
   seenzus-gateway-engine:
-    image: seenzus-gateway-engine:2026.12.1
+    image: seenzus-gateway-engine:2026.12.2
     entrypoint: ["python", "-I", "/guard.py", "serve"]
     restart: unless-stopped
     ports:

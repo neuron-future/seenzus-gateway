@@ -9,7 +9,7 @@ case "$(uname -m)" in
     x86_64) arch=amd64 ;;
     *) fail "Unsupported CPU." ;;
 esac
-engine=seenzus-gateway-engine:2026.12.1
+engine=seenzus-gateway-engine:2026.12.2
 [ "${1##*/}" = "seenzus-gateway-engine-${engine#*:}-$arch.tar.gz" ] || fail "Expected the $arch archive."
 [ -f "$1" ] && [ ! -L "$1" ] || fail "Expected a regular archive."
 case "$2" in *[!a-fA-F0-9]*) fail "Invalid SHA-256." ;; esac

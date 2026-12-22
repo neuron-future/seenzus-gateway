@@ -76,7 +76,7 @@ def profile_matrix():
 
 if __name__ == "__main__":
     results = {"profiles": profile_matrix(),
-               "candidate": measure("seenzus-gateway-engine:2026.12.1"),
+               "candidate": measure("seenzus-gateway-engine:2026.12.2"),
                "baseline": measure("poc1-ha-slim:2026.12.1-v3-nofe")}
     dest = root / "output/m0-m1/release-metrics.json"
     dest.parent.mkdir(parents=True, exist_ok=True)

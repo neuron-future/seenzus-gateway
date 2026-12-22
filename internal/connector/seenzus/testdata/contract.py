@@ -21,7 +21,7 @@ env = dict(protocol, **{k: v for k, v in filters.items() if not k.startswith("_"
 env["__name__"] = __name__
 env.update(dict(dataclass=dataclasses.dataclass, uuid=uuid, json=json, re=re, hashlib=hashlib,
                 datetime=datetime.datetime, timezone=datetime.timezone, utc_now_iso=lambda: "time",
-                BRIDGE_VERSION=sys.argv[2], HA_VERSION="2026.12.1", _LOGGER=logging.getLogger("contract")))
+                BRIDGE_VERSION=sys.argv[2], HA_VERSION="2026.12.2", _LOGGER=logging.getLogger("contract")))
 
 def definitions(file, names, cls=None):
     module = ast.parse((ref / file).read_text(encoding="utf-8"))

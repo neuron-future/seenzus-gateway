@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,11 +26,15 @@ func init() {
 	old := "sha256:" + strings.Repeat("b", 64)
 	switch {
 	case args[0] == "image" && args[1] == "ls":
-		fmt.Println(old)
+		if args[len(args)-1] == "seenzus-gateway-engine:2026.12.1" {
+			fmt.Println(old)
+		}
+	case args[0] == "image" && args[1] == "inspect" && args[len(args)-1] == old && pin == old:
+		fmt.Println(old, "linux/"+runtime.GOARCH)
 	case args[0] == "image" && args[1] == "inspect":
 		info := map[string]any{"Os": "linux", "Architecture": runtime.GOARCH, "Id": "official", "RepoDigests": []string{pin}}
 		switch args[len(args)-1] {
-		case config.BuiltinEngine:
+		case "seenzus-gateway-engine:2026.12.1":
 			info["Id"] = old
 			info["RepoDigests"] = []string{}
 			info["Config"] = map[string]any{"Entrypoint": []string{"/bin/sh", "/usr/local/bin/seenzus-gateway-engine-entry"}, "Labels": map[string]string{"org.opencontainers.image.documentation": "https://github.com/neuron-future/seenzus-gateway-ota/releases"}}
@@ -82,8 +87,26 @@ func init() {
 				}
 			}
 		}
-		if slices.Contains(args, "config") {
+		if slices.Contains(args, "config") && os.Getenv("GATEWAY_MACHINE_BASELINE") != "" {
+			if !strings.Contains(strings.Join(args, " "), "compose.pinned-init.yml") {
+				os.Exit(6)
+			}
+			found := false
+			for _, arg := range args {
+				if filepath.Base(arg) == "compose.machine.yml" {
+					raw, _ := os.ReadFile(arg)
+					found = strings.Contains(string(raw), "2026.12.1")
+				}
+			}
+			if !found {
+				os.Exit(7)
+			}
+			svc := map[string]string{"image": pin, "platform": "linux/" + runtime.GOARCH, "pull_policy": "never"}
+			json.NewEncoder(os.Stdout).Encode(map[string]any{"services": map[string]any{"seenzus-gateway-engine": svc, "seenzus-gateway-init": svc}})
+		} else if slices.Contains(args, "config") {
 			fmt.Printf("{\"services\":{\"seenzus-gateway-engine\":{\"image\":%q,\"platform\":%q,\"pull_policy\":\"never\"}}}", pin, "linux/"+runtime.GOARCH)
+		} else if pin == old && !strings.Contains(strings.Join(args, " "), "--force-recreate --pull never seenzus-gateway-engine") {
+			os.Exit(9)
 		} else if !slices.Contains(args, "up") {
 			os.Exit(4)
 		}
@@ -103,10 +126,8 @@ func TestSignedPersonalRetainedRoot(t *testing.T) {
 		t.Run(eol, func(t *testing.T) { retainedRoot(t, eol) })
 	}
 }
-func retainedRoot(t *testing.T, eol string) {
-	p := sandbox(t)
-	p.NoHosts = true
-	bin := filepath.Join(p.Sandbox, "docker")
+func fixtureDocker(t *testing.T, sandboxDir string) {
+	bin := filepath.Join(sandboxDir, "docker")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
@@ -117,12 +138,18 @@ func retainedRoot(t *testing.T, eol string) {
 	if err = os.Link(exe, bin); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", p.Sandbox)
+	t.Setenv("PATH", sandboxDir)
 	resolved, err := engine.DockerPath()
 	if err != nil || !strings.EqualFold(resolved, bin) {
 		t.Fatal("unexpected Docker fixture resolution", err)
 	}
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
+}
+func retainedRoot(t *testing.T, eol string) {
+	p := sandbox(t)
+	p.NoHosts = true
+	fixtureDocker(t, p.Sandbox)
+	var err error
 	run := func(o Options, ok bool) {
 		t.Helper()
 		_, err := Run(t.Context(), o)
@@ -156,6 +183,8 @@ func retainedRoot(t *testing.T, eol string) {
 			return err
 		}
 		raw := strings.ReplaceAll(readFixture(t, path), "\r\n", "\n")
+		// Reproduce the historical template bytes even as the candidate changes.
+		raw = strings.ReplaceAll(raw, config.BuiltinEngine, "seenzus-gateway-engine:2026.12.1")
 		if eol == "crlf" {
 			raw = strings.ReplaceAll(raw, "\n", "\r\n")
 		}
@@ -366,5 +395,108 @@ func retainedRoot(t *testing.T, eol string) {
 	same()
 	if readFixture(t, p.state) != original {
 		t.Fatal("original registration not restored")
+	}
+}
+
+func TestRetainedBaselineMachine(t *testing.T) {
+	if privilegedDockerLookup {
+		t.Skip("fixture requires non-elevated Docker lookup")
+	}
+	p := sandbox(t)
+	fixtureDocker(t, p.Sandbox)
+	dir := filepath.Join(p.data, "deploy")
+	if err := deploy.Materialize(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"compose.machine.yml", "compose.full.yml", "compose.base.yml"} {
+		path := filepath.Join(dir, name)
+		raw := strings.ReplaceAll(readFixture(t, path), config.BuiltinEngine, "seenzus-gateway-engine:2026.12.1")
+		writeFixture(t, path, strings.ReplaceAll(raw, "seenzus-gateway:0.3.3", "seenzus-gateway:0.3.2"))
+	}
+	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	prior := config.EngineRepository + "@sha256:" + strings.Repeat("c", 64)
+	t.Setenv("GATEWAY_TEST_PROJECT", (&engine.Client{Root: p.data}).Project())
+	t.Setenv("GATEWAY_RUNNING_CURRENT", "1")
+	t.Setenv("GATEWAY_MACHINE_BASELINE", "1")
+	original := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = original }()
+	for _, next := range []string{pin, prior} {
+		if !deploy.StockBaseline(dir) || deploy.VerifyMachine(dir) != nil || deploy.CheckReleaseTemplates(dir, true) != nil {
+			t.Fatal("baseline rejected")
+		}
+		engine.ReleaseEngine = next
+		t.Setenv("GATEWAY_FIXTURE_PIN", next)
+		t.Setenv("GATEWAY_CURRENT_PIN", prior)
+		if err := engine.VerifyInstallEngine(t.Context(), p.data, next, true, engine.Retention{Installed: true, CurrentPin: prior}); err != nil {
+			t.Fatal(err)
+		}
+		if deploy.Materialize(dir) != nil || !deploy.StockBaseline(dir) {
+			t.Fatal("retained data modified")
+		}
+		prior = next
+	}
+	for _, name := range []string{"compose.machine.yml", "engine_guard.py", "compose.pinned-init.yml", "compose.full.yml"} {
+		path := filepath.Join(dir, name)
+		raw := readFixture(t, path)
+		writeFixture(t, path, raw+" ")
+		if deploy.CheckReleaseTemplates(dir, true) == nil || deploy.VerifyMachine(dir) == nil || engine.VerifyInstallEngine(t.Context(), p.data, prior, true, engine.Retention{}) == nil {
+			t.Fatal("accepted modified " + name)
+		}
+		writeFixture(t, path, raw)
+	}
+}
+
+type recoveryProbe struct{ syncs int }
+
+func (p *recoveryProbe) EngineVersion() string { return "2026.12.1" }
+func (p *recoveryProbe) VerifyRestart(_ context.Context, want string, confirm func() error) error {
+	p.syncs++
+	if want != p.EngineVersion() {
+		return fmt.Errorf("wrong recovery version")
+	}
+	return confirm()
+}
+
+func TestRecoverLocalImageByID(t *testing.T) {
+	if privilegedDockerLookup {
+		t.Skip("requires non-elevated fixture")
+	}
+	p := sandbox(t)
+	fixtureDocker(t, p.Sandbox)
+	candidate := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	id := "sha256:" + strings.Repeat("b", 64)
+	if err := config.Init(p.data, config.Settings{Listen: "127.0.0.1:9831", EnginePort: 2, BrokerPort: 3, EngineImage: candidate}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(p.data, "deploy")
+	if err := deploy.Materialize(dir); err != nil {
+		t.Fatal(err)
+	}
+	client := engine.New(p.data, dir, 2, 3)
+	t.Setenv("GATEWAY_TEST_PROJECT", client.Project())
+	t.Setenv("GATEWAY_FIXTURE_PIN", id)
+	pending := map[string]string{"Target": candidate, "TargetID": "sha256:" + strings.Repeat("c", 64), "PreviousID": id, "PreviousVersion": "2026.12.1"}
+	if err := config.WritePrivate(p.data, "engine-update.json", map[string]any{"Result": "trial", "Version": "2026.12.2", "Pending": pending}); err != nil {
+		t.Fatal(err)
+	}
+	monitor := &recoveryProbe{}
+	t.Setenv("GATEWAY_TEST_FOREIGN", "1")
+	if client.RecoverTrial(t.Context(), monitor) == nil {
+		t.Fatal("foreign container accepted")
+	}
+	t.Setenv("GATEWAY_TEST_FOREIGN", "")
+	if err := client.RecoverTrial(t.Context(), monitor); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RecoverTrial(t.Context(), monitor); err != nil || monitor.syncs != 1 {
+		t.Fatal("replayed completed rollback", err)
+	}
+	trial, err := engine.ReadTrial(p.data)
+	if err != nil || trial.Pending != nil || !trial.Blocked(candidate) {
+		t.Fatal("lost rejected candidate", err)
+	}
+	settings, err := config.Load(p.data)
+	if err != nil || settings.EngineImage != id {
+		t.Fatal("unstable recovery reference", err)
 	}
 }

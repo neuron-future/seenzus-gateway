@@ -140,6 +140,8 @@ def verify_tag(repo, tag, pin, proofs=None, *, historical=False):
                    "Public version or targets differ")
     # Rebuild the canonical document from trusted paths, never follow a signed URL.
     release = {"version": doc["version"], "engine_image": doc["engine_image"], "targets": {}}
+    if "engine_version" in doc:
+        release["engine_version"] = doc["engine_version"]
     for target, record in doc["targets"].items():
         release["targets"][target] = {"binary": policy.binary(target), "bytes": record["size"],
                                       "sha256": record["sha256"]}

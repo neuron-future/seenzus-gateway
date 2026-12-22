@@ -47,6 +47,7 @@ export function UpdateCard({
   refresh,
 }: Props) {
   const [hidden, setHidden] = useState(""),
+    [localResult, setEngineResult] = useState(""),
     [pending, setPending] = useState(""),
     [sample, setSample] = useState<Update>(),
     [minimized, setMinimized] = useState(false),
@@ -56,6 +57,7 @@ export function UpdateCard({
   const attempt = useRef<{ start: Update; nativeDownload: boolean; running?: Update; settled?: Update }>();
   const [terminal, setTerminal] = useState<Update>();
   const update = terminal ?? dashboard;
+  const engineResult = pending === "engine" ? "" : localResult || update.engine_result;
   const checkedAt = Date.parse(update.checked_at || "");
   const observed = useRef({ checkedAt, state: update.state });
   const failedCheck = useRef<typeof observed.current | null>(null);
@@ -97,7 +99,7 @@ export function UpdateCard({
   const failed = !checking && !applying && (!!error || statusError);
   const latest = (!busy || pending === "settled") && !timedOut && !failed && state === "idle" &&
     !!update.checked_at && !!current && version === current;
-  const autoClose = open && latest && confirmed === update.checked_at;
+  const autoClose = open && !update.engine_update_available && latest && confirmed === update.checked_at;
 
   useLayoutEffect(() => {
     if (handled.current === checkRequest) return;
@@ -283,8 +285,11 @@ export function UpdateCard({
 
   if (!open && !applying && (downloading ? minimized || !admin : dismissed || (!offer && !rollback))) return null;
 
-  async function perform(action: "check" | "apply" | "dismiss", download = false) {
+  async function perform(action: "check" | "apply" | "dismiss" | "engine", download = false) {
     if (!admin || active.current || busy) return;
+    if (action === "engine" && (!update.engine_apply_allowed || update.engine_locked || !version || !update.latest_engine_version ||
+      !window.confirm(tr("升级将重启引擎并短暂中断设备同步。请先备份。继续升级到 ", "This restarts the engine and pauses device sync. Back up first. Upgrade to ") + update.latest_engine_version + "?"))) return;
+    setEngineResult("");
     active.current = true;
     failedCheck.current = null;
     setSample(undefined);
@@ -297,7 +302,14 @@ export function UpdateCard({
     }
     setError("");
     try {
-      if (action === "apply" && ready && version) {
+      if (action === "engine") {
+        const result = await command<Update>("update", "apply", {
+          yes: true, engine: true, version, engine_version: update.latest_engine_version,
+        });
+        setTerminal(undefined);
+        refresh(result);
+        setEngineResult("success");
+      } else if (action === "apply" && ready && version) {
         setRestarting(version);
         const next = await command<Update>("update", "apply", {
           yes: true,
@@ -330,6 +342,12 @@ export function UpdateCard({
           setOpen(true);
       }
     } catch (e) {
+      if (action === "engine") {
+        setEngineResult(e instanceof ApiError ? e.code : "unknown");
+        setTerminal(undefined);
+        refresh();
+        return;
+      }
       if (attempt.current?.settled) return;
       // If the old process stopped before replying, keep watching health.
       if (
@@ -408,6 +426,30 @@ export function UpdateCard({
         )}
       </header>
       <div class="update-body">
+        <p>{tr("引擎", "Engine")} · {tr("当前版本", "Current")} {update.current_engine_version || tr("未知", "Unknown")}<br />
+          {update.signing_key_configured === false ? tr("未配置信任公钥", "No trusted signing key") :
+            !update.latest_engine_version ? tr("暂无已验证的引擎版本", "No verified engine version") :
+            <>{tr("清单版本", "Manifest")} {update.latest_engine_version}
+              {update.current_engine_version === update.latest_engine_version && tr("（已是最新）", " (up to date)")}</>}
+        </p>
+        {update.engine_locked && !replacePackage && <p>{tr("引擎已锁定，请使用配套安装包升级。", "Engine pinned. Upgrade with the matching ZIP.")}</p>}
+        {admin && update.engine_apply_allowed && !update.engine_locked && !replacePackage && !checking && !applying &&
+          <button class="btn wide" disabled={busy} onClick={() => void perform("engine")}>
+            {tr("仅升级引擎", "Upgrade engine only")}
+          </button>}
+        {pending === "engine" && <p role="status">{tr("正在拉取、重启并验证引擎…", "Pulling, restarting and verifying the engine…")}</p>}
+        {engineResult && !localResult && update.engine_result_version &&
+          <p>{tr("上次升级目标", "Last upgrade target")} {update.engine_result_version}</p>}
+        {engineResult && (engineResult === "success" ?
+          <p role="status">{tr("引擎已升级，设备同步已恢复。", "Engine updated. Device sync resumed.")}</p> :
+          <p role="alert">{engineResult === "update_engine_rolled_back" ?
+            tr("升级失败，已自动回滚至原引擎。此镜像已停用，请等待新镜像。", "Upgrade failed. Previous engine restored automatically. This image is blocked until replaced.") :
+            engineResult === "update_engine_rollback_failed" ?
+              tr("自动回滚失败，请按安装指南恢复。", "Automatic rollback failed. Follow the recovery guide.") :
+              engineResult === "update_engine" ?
+                tr("未能切换引擎，请检查原引擎、网络和镜像摘要后重试。", "Engine switch failed. Check the running engine, network and image digest, then retry.") :
+              tr("未能确认引擎升级，请刷新并核对版本。", "Engine upgrade unconfirmed. Refresh and check the version.")}</p>)}
+
         {downloading ? (
           <>
             <strong role="status">{downloadLabel(progress.latest_version)}</strong>

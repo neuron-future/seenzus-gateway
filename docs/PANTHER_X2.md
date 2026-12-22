@@ -18,7 +18,7 @@ docker compose version
 install -d -m 0700 /root/panther-030
 ```
 
-系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。建议使用全新目录。若 `seenzus-gateway-engine:2026.12.1` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
+系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。建议使用全新目录。若 `seenzus-gateway-engine:2026.12.2` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
 
 ## 在 Windows 制包和传输
 
@@ -28,7 +28,7 @@ install -d -m 0700 /root/panther-030
 python -B scripts/build_panther_x2.py
 $board = 'root@panther-x2.local'
 $d = 'output/m4/panther-x2'
-& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.1-arm64.tar.gz" "${board}:/root/panther-030/"
+& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
 ```
 
 构建器锁定不可变镜像 ID，核对配置摘要。若 Docker 返回 OCI 索引，逐级核对索引、ARM64 清单与配置摘要。离线包采用单镜像 Docker 归档，内部暂存标签由镜像配置摘要决定。安装时校验归档及镜像架构、层列表，导入后才设置正式标签。安装器收到 SIGTERM 或 SIGHUP 后会退出并清理临时副本。断电或强制终止后，先核实进程已退出，再检查 /tmp 下的 seenzus-gateway-panther.* 残留。中断留下同名暂存标签时先确认归属再清理。不要直接把其他来源的多镜像归档交给安装器。
@@ -39,7 +39,7 @@ $d = 'output/m4/panther-x2'
 
 ```sh
 cd /root/panther-030
-sha256sum -c SHA256SUMS.txt && mkdir -m 700 kit && tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit && mv seenzus-gateway-engine-2026.12.1-arm64.tar.gz kit/
+sha256sum -c SHA256SUMS.txt && mkdir -m 700 kit && tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit && mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
 cd kit
 sh deploy/panther-x2/install-panther-x2.sh --dry-run
 sh deploy/panther-x2/install-panther-x2.sh --yes
