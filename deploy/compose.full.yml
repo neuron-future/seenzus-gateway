@@ -1,7 +1,7 @@
 name: seenzus-gateway
 services:
   seenzus-gateway:
-    image: ${SEENZUS_GATEWAY_IMAGE:-seenzus-gateway:0.3.2}
+    image: ${SEENZUS_GATEWAY_IMAGE:-seenzus-gateway:0.3.3}
     restart: unless-stopped
     depends_on:
       seenzus-gateway-engine:

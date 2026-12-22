@@ -42,6 +42,8 @@ Run `python -B engine/verify_m0.py --help` for the two path options. Both direct
 
 Run `python -B engine/verify_release.py` to compare the local amd64 image against an earlier reference image and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.1-arm64 -f engine/Dockerfile .`.
 
+在专用隔离构建机上，以 `umask 077` 解开 Git 归档，确认入口和模板源文件均为 0600，按发行参数生成双架构 OCI。运行 `scripts/engine_oci.py` 核对最终层。将各架构按摘要从同一布局装入独立的本地测试名，分别运行 `python3 scripts/verify_engine_start.py <本地镜像> amd64` 和 `python3 scripts/verify_engine_start.py <本地镜像> arm64`。脚本禁止拉取，关闭容器网络，使用空白私有临时配置，以 1000:1000 运行默认入口并检查首次启动页面。记录原生或模拟执行方式。启动失败不得通过提权或改权限补测。
+
 ## Attribution / 归属
 
 seenzus-gateway uses the Apache-2.0 licensed Home Assistant Core as its device engine. seenzus-gateway is independent of Home Assistant and the Open Home Foundation, and neither endorses this project. Community integrations remain subject to their upstream licenses. [License](../LICENSE) · [Notice](../NOTICE)

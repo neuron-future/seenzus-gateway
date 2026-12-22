@@ -121,7 +121,7 @@ try {
     }
     if ($Mode -eq 'auto' -or !$pinnedPackage) {
         $preview = & $exe @options --dry-run
-        if ($LASTEXITCODE) { throw '无法确定启动方式。' }
+        if ($LASTEXITCODE) { Write-Output $preview; throw '无法确定启动方式。' }
         $Mode = ($preview | ConvertFrom-Json).data.mode
         if ($Mode -eq 'service' -and $Client) {
             throw '检测到系统服务环境。请分开安装系统服务与个人 Agent。'

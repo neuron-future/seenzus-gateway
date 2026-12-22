@@ -138,10 +138,15 @@ class DistributionChecks(unittest.TestCase):
         self.output = self.root / "release"
         self.tag = "v1.2.3"
 
-    def make_oci(self):
+    def test_engine_modes(self):
+        for item in ("entry", "template", "parent"):
+            with self.subTest(item=item), self.assertRaisesRegex(ValueError, "engine file"):
+                self.make_oci(item)
+
+    def make_oci(self, restricted=None):
         import engine_oci as oci
         import tarfile
-        layout = self.root / "oci"
+        layout = self.root / (restricted or "oci")
         blobs = layout / "blobs/sha256"
         blobs.mkdir(parents=True)
 
@@ -156,6 +161,18 @@ class DistributionChecks(unittest.TestCase):
             layer = io.BytesIO()
             rows = f"demo:{arch}\t1.0+b1\tdemo\t1.0\nlibdemo\t1.0\tdemo\t1.0\n".encode()
             with tarfile.open(fileobj=layer, mode="w:gz") as archive:
+                parent = tarfile.TarInfo("usr/local/share/seenzus-gateway")
+                parent.type = tarfile.DIRTYPE
+                parent.mode = 0o644 if restricted == "parent" else 0o755
+                archive.addfile(parent)
+                for item, path, mode in [
+                    ("entry", "usr/local/bin/seenzus-gateway-engine-entry", 0o755),
+                    ("template", "usr/local/share/seenzus-gateway/configuration.yaml", 0o644),
+                ]:
+                    entry = tarfile.TarInfo(path)
+                    entry.mode = 0o600 if restricted == item and arch == "arm64" else mode
+                    entry.size = 1
+                    archive.addfile(entry, io.BytesIO(b"x"))
                 for name, data in [("PACKAGES.tsv", rows), ("os-release", b"VERSION_CODENAME=trixie\n"),
                                    ("sources.list.d/debian.sources", b"Types: deb\n")]:
                     entry = tarfile.TarInfo(oci.ROOT + name)

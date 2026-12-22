@@ -1,4 +1,4 @@
-# seenzus Gateway 0.3.2 安装测试单
+# seenzus Gateway 0.3.3 安装测试单
 
 仅供内部测试。用干净的普通用户账号和干净的 Docker 环境。先关闭正在编辑配置的 AI 客户端。以下命令会安装用户登录自启，并给 Codex 加只读连接。没有 Codex 时，安装和卸载都去掉客户端和只读参数，单独记录跳过了 AI 测试。
 
@@ -6,10 +6,10 @@
 
 | 机器 | 程序 ZIP | 引擎文件 |
 | --- | --- | --- |
-| Mac（Apple 芯片） | seenzus-gateway-0.3.2-darwin-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
-| Windows x64 | seenzus-gateway-0.3.2-windows-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
-| Linux x64 | seenzus-gateway-0.3.2-linux-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
-| Linux ARM64 | seenzus-gateway-0.3.2-linux-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
+| Mac（Apple 芯片） | seenzus-gateway-0.3.3-darwin-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
+| Windows x64 | seenzus-gateway-0.3.3-windows-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
+| Linux x64 | seenzus-gateway-0.3.3-linux-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
+| Linux ARM64 | seenzus-gateway-0.3.3-linux-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
 
 1. 从可信渠道另取这两个文件的 SHA-256。缺文件、没有可信摘要或校验不一致就停下。测试包没有正式更新签名，自动更新关闭。
 2. 先运行 `docker info` 和 `docker compose version`。两条都要成功。使用本机 Linux 容器。Docker 要能在登录后启动。确认 9792 和 18123 端口空闲。安装文件来自本地，首次启动仍可能联网下载依赖。
@@ -35,7 +35,7 @@ sh scripts/install.sh --scope user --client codex --read-only
 
 ## Windows x64
 
-使用普通用户 PowerShell。先运行 `Get-FileHash .\seenzus-gateway-0.3.2-windows-amd64.zip -Algorithm SHA256`。核对 ZIP 摘要后再解压。把下面的提示换成引擎文件的 64 位摘要。
+使用普通用户 PowerShell。先运行 `Get-FileHash .\seenzus-gateway-0.3.3-windows-amd64.zip -Algorithm SHA256`。核对 ZIP 摘要后再解压。把下面的提示换成引擎文件的 64 位摘要。
 
 ```powershell
 cd gateway

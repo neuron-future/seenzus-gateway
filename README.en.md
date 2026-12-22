@@ -33,6 +33,9 @@ Once the installer is available on the [releases page](https://github.com/neuron
 Please install seenzus Gateway for me.
 Get the correct ZIP and SHA256SUMS.txt from the same stable vX.Y.Z release at https://github.com/neuron-future/seenzus-gateway-releases/releases.
 Verify the ZIP before extracting it. Read the included README and SKILL.md.
+For a first installation or a verified replacement without a retained local tag, only when the target package preview reports exactly “The pinned engine image is missing from this Docker daemon.” in error.message, check the platform and full reference against this machine and engine-image.txt. For replacements, first verify the old receipt, executable, original image and any managed container against the original ZIP. Check the target ZIP and independently confirm exact absence on the same healthy daemon as described in the replacement guide. Ask for confirmation before running the suggested anonymous docker pull as the same user on the same healthy Docker daemon, signed out of the registry. Repeat the original preview after the pull. On any other error stop installation, preserve the existing installation and images, and report the cause.
+For replacements with or without a retained tag, manually confirm engine DNS and HTTPS dependency access for the full maintenance window before downtime and removal. If offline or uncertain, leave the installation, data and images intact. Follow the included maintenance guide for a Linux user service in a restart loop. Obtain explicit approval for extra downtime.
+
 Check whether this computer meets the requirements, tell me what will change,
 and wait for my approval before installing.
 Then help me connect my first device.
@@ -44,12 +47,17 @@ To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, 
 
 ### Replacing a personal installation
 
-Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Prefetch the exact reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
+Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Keep the old ZIP and image.
 
 For stock personal installations with a conflicting local build, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with an independent trusted original build or archive record. Use that full `sha256:` configuration ID as `<old-id>`. In the original Docker context, inspect the sole managed running container with `docker container inspect --format '{{.Image}}' <managed-container>`.
 
 - **First retention** requires the running image to match the old ID. Use the table below.
 - **Later replacements** require the original record, verified installation receipt `RollbackImage` and old tag ID to agree. Verify both ZIPs separately. Check the installed program against its receipt and the currently installed release ZIP. Its `engine-image.txt` gives the **current** official pin. Compare `docker image inspect --format '{{.Id}}' <current-pin>` with the running container's `.Image`. The target pin and old local ID cannot identify this container. Add `-CurrentPackage "<absolute extracted current ZIP directory>"` on Windows or `--current-package "<absolute extracted current ZIP directory>"` on Unix alongside the retention option in both target install commands.
+
+Without a retained tag, check that the receipt has no RollbackImage and that `docker image ls --quiet --no-trunc seenzus-gateway-engine:2026.12.1` succeeds with no output. Verify the old program hash, install paths, mode, original image and any managed container against the old receipt and ZIP. Preview the verified target without retention flags. If the exact missing-image message above appears, use the independent checks below. Any other failure stops replacement. Keep the old data, receipt and images until both previews pass.
+
+With a retained tag the preview deliberately omits the missing-image message. Check the identities above and Compose first. Use the complete target reference in the verified ZIP’s `engine-image.txt`. Run `docker info --format '{{.ID}} {{.OSType}}/{{.Architecture}}'` before and after `docker image inspect <reference>`. Require the same healthy daemon and matching Linux architecture. If present, verify the platform and RepoDigests and repeat the original preview. Only an exact `Error response from daemon: No such image: <reference>` or `Error: No such image: <reference>` with no other errors permits asking the user to approve an anonymous `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the same user and daemon and repeat the preview with all original options. Stop on conflicts, access failures or uncertainty. Preserve the original receipt, container and images.
+
 
 Omit both options when no conflicting local build exists. Never pass them to the uninstaller. Stop before uninstalling if any evidence is missing, settings or platform conflict, or the old templates differ from a complete stock LF or CRLF set. Keep the old image and tag intact. Follow `docs/INSTALL.md` inside the new ZIP and save the verified ZIP for the next replacement.
 
@@ -58,13 +66,20 @@ Omit both options when no conflicting local build exists. Never pass them to the
 | Windows task | `.\scripts\install.ps1 -Mode task -RetainLocalId <old-id> -DryRun` | `.\scripts\uninstall.ps1 -Mode task -DryRun` |
 | macOS launchd or Linux user systemd | `sh scripts/install.sh --scope user --retain-local-id <old-id> --dry-run` | `sh scripts/uninstall.sh --scope user --dry-run` |
 
-After both previews succeed, pause clients, uninstall from the old directory with `-Yes` or `--yes` instead of the preview flag and keep data. Preserve original hosts options. With processes stopped, securely back up the entire data directory and client configuration. Repeat the new install without the preview flag, keeping all original options and the verified ID. Verify the new executable checksum, `status --json`, `doctor --json`, `update status --json`, `signing_key_configured=true`, binding and running image after restart. On failure, check the receipt, preview and remove any registered new installation without purging, then preview and reinstall the old package with its original options. Stop if state is uncertain. Restore offline data only under separate approval. The retention option is unavailable for services and system installs.
+**Before downtime and again before removal**, with or without a retained tag, verify DNS and HTTPS access to the engine’s dependency index and package files from the target Docker environment throughout maintenance. A cached image and successful previews do not establish connectivity. This is a manual check. If offline or uncertain, postpone, leaving the original installation, receipt, data and images intact.
+
+If the old Linux user service is in a restart loop or removal fails, stop retrying. Check the original account, executable and unit hashes, receipt, data ownership, sole user unit, image and any container against the original package and records. With a retained tag, keep the required unique running container. Stop and seek assistance if that evidence is unavailable. Only for a verified restart loop **without** retention, check the backup and both previews, explain the interruption and get explicit approval for extra downtime. Follow `docs/INSTALL.md` to stop only that user unit, verify inactivity and no running managed container, compare a restricted offline backup and repeat both previews. Stop on any uncertainty or further failure.
+
+After all checks and approval, pause clients and writes. Use the old package with `-Yes` or `--yes` instead of the preview flag and keep data and original hosts options. Verify shutdown and a complete private offline backup of data and client configuration. Preview again and install with the original options and any required retention arguments. Then sign back in, restart clients and verify the receipt, executable hash, startup, original data, permissions, binding, image, `status --json`, `doctor --json`, `update status --json` and `signing_key_configured=true` for official releases.
+
+On failure, preserve evidence and check registration before recovery. Do not restart a failing loop. If a new installation is registered, verify it and obtain approval before previewing and removing it without purging. Only after verified removal and shutdown, preview the original package before any approved reinstall. Preserve a known broken old image for recovery evidence without assuming it will work. Stop if state is uncertain. Restoring offline data needs separate approval. The retention option is unavailable for services and system installs.
 
 ## How it works
 
-1. **Install.** Your AI checks the machine and explains the changes. It installs after you approve.
-2. **Connect.** Tell your AI what you want to connect. It searches the available integrations and gives you a local page where you log in and authorize.
-3. **Use.** Your AI reads device states and history through the gateway, controls devices when you ask, and reads the state again to confirm. Connect it as read-only if it should look but not touch.
+1. **Install.** Verify the package and Docker, preview, then approve installation. Sign back in to the computer, restart the client and check gateway health.
+2. **Decide whether to link an account.** Skip seenzus account linking for local use. Link later for features such as remote access.
+3. **Connect.** Select one device and complete any required authorization on the local page.
+4. **Read back.** Ask your AI to list devices and read the sensor. Change the reading and check it again. Select read-only access for observation.
 
 The gateway does not include an AI model. Your own AI agent handles the conversation.
 
