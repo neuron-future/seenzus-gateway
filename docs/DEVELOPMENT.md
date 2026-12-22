@@ -73,20 +73,57 @@ python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
   cp -R output/m3/release "$out/"
 ```
 
-Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The release workflow separately verifies a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).
+Each archive contains a single platform and the normal local image tag. The adjacent JSON records the config digest, layer digest, Debian inventory, byte count and archive SHA-256. These are local image records. The offline release operator must separately verify a multi-platform OCI index and corresponding sources. Supply the ZIP checksum from `release/SHA256SUMS.txt` and the engine archive checksum through a trusted channel. See the [installation checklist](INSTALL_TEST.md).
 
-## Stable recovery prerequisites
+## Public CI and offline releases
 
-**Changing visibility blocks automated releases.** The tag workflow requires
-a protected tag and private recovery storage before requesting access to the
-`release` environment. Protect `v*` tags and require independent approval for
-both credentialed jobs. Before changing visibility, inventory existing drafts
-and migrate recovery data to separately authorized private storage. Test
-restoration, interrupted publication and replay with a disposable batch.
-Preserve the private-storage check in `scripts/release_batch.py`. Never upload
-recovery batches or signing material to public releases.
+Keep the source repository's online `release.yml` disabled in GitHub and its
+repository Actions secret count at zero. During initial public operation,
+run only CI. Sign offline with the independently approved identity. Retain
+the original signed batch, source commit, verification material and recovery
+instructions in restricted offline storage. Verify restoration before
+publishing installers, corresponding engine sources and Pages OTA metadata
+through `neuron-future/seenzus-gateway-releases`. Keep signing material off CI.
 
-Before public writes, the private source repository must retain an unpublished
+1. **While private on GitHub Free**, finish the current release and freeze
+   tags, writes and reruns. Verify the remote release workflow is disabled,
+   zero repository secrets, no inherited release access, and no pending jobs,
+   approvals or deployments. Check old attempts, logs, artifacts, PRs,
+   issues, tags and releases for disclosure. Archive each private draft and
+   verify its exact bytes, identity, signatures and offline restoration.
+   Obtain explicit authorization for cleanup and confirm no recovery data
+   remains in the source repository. Hold the switch on any uncertainty.
+2. **Immediately after making the repository public**, keep writes frozen
+   while activating branch and tag rulesets. Require reviewed PRs for
+   `main`, block force pushes and deletion, and restrict `v*` creation,
+   updates and deletion to the approved release policy. Keep the default
+   token read-only, disable Actions PR creation and approval, require
+   external contributor review, allowlist actions and require full SHA pins.
+   Enable private vulnerability reporting, secret scanning and push
+   protection. Verify the disabled release workflow and zero secrets again.
+   Run a reviewed CI-only PR on standard hosted Linux, Windows and native
+   macOS runners. Require all three passing checks before reopening merges.
+
+GitHub Free unlocks [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)
+and [environment reviewers](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+for public repositories. A workflow environment name alone grants no review
+guarantee. Keep online release disabled even after CI passes.
+
+### Conditions for any future online release
+
+First provision an independent private recovery repository. In isolation
+verify scoped access, interrupted publication, replay, legacy recovery,
+unauthorized access rejection and rollback. Only then redesign the workflow
+and storage checks under separate review. Before granting credentials on
+each attempt, independently verify current repository identities, recovery
+privacy, protected tag and exact reviewed main SHA, including on job reruns.
+Require independent environment approval for both credentialed jobs.
+Keep private-storage and signature validation. Re-enabling requires separate
+authorization.
+
+### Legacy private workflow reference (disabled during public operation)
+
+The legacy workflow requires the private source repository to retain an unpublished
 `private-batch-vX.Y.Z` draft. Keep repository write access limited to trusted
 release operators. The workflow uses the existing job token, writes unique
 parts once and signs the inventory with the approved key. This is not WORM
