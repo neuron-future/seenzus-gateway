@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -16,6 +17,23 @@ import (
 // ValidateSystemData gates both system installation and every daemon start,
 // before recovery, setup, or evaluation of any existing Compose templates.
 func ValidateSystemData(root string) error {
+	return validateSystemData(root, validateSystemTree)
+}
+
+// ValidateSystemRestore checks the post-swap layout without moving any files.
+// The staging tree is part of the same walk, so mount checks use the live root.
+func ValidateSystemRestore(root, incoming string, managed []string) error {
+	return validateSystemData(root, func(abs string) error {
+		stage, err := filepath.Abs(incoming)
+		if err != nil || stage != filepath.Join(abs, ".seenzus-gateway-restore", "new") {
+			return errors.New("invalid system restore staging path")
+		}
+		view := restoreView{stage: stage, managed: managed}
+		return view.validate(abs, filepath.WalkDir)
+	})
+}
+
+func validateSystemData(root string, validate func(string) error) error {
 	const target = "/var/lib/seenzus-gateway"
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -47,7 +65,7 @@ func ValidateSystemData(root string) error {
 			return errors.New("unsafe system installation receipt or lock")
 		}
 	}
-	return validateSystemTree(abs)
+	return validate(abs)
 }
 
 func systemOwner(info fs.FileInfo) bool {
@@ -139,10 +157,19 @@ func checkUVLock(root string, seen fs.FileInfo, uid, gid uint32) (fs.FileInfo, e
 	return after, nil
 }
 
-// Retry a fresh enumeration, never turn a missed check into an admission.
 func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error) error {
+	return restoreView{}.validate(root, walk)
+}
+
+type restoreView struct {
+	stage   string
+	managed []string
+}
+
+// Retry a fresh enumeration, never turn a missed check into an admission.
+func (v restoreView) validate(root string, walk func(string, fs.WalkDirFunc) error) error {
 	for attempt := 0; attempt < 3; attempt++ {
-		err := inspectSystemTree(root, walk)
+		err := v.inspectSystemTree(root, walk)
 		if err != errRuntimeMoved {
 			return err
 		}
@@ -150,7 +177,7 @@ func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error
 	return errRuntimeMoved
 }
 
-func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) error {
+func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) error {
 	info, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -159,12 +186,27 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		return errors.New("system gateway data must be a root-owned private directory (0700); migrate to a fresh directory offline")
 	}
 	var mount uint64
+	stageSeen := false
 	err = walk(root, func(path string, d fs.DirEntry, walkErr error) error {
 		// Only these two bind mounts contain files created by container
 		// users. Never relax the host's credentials, receipts or templates.
 		rel, e := filepath.Rel(root, path)
 		if e != nil {
 			return e
+		}
+		dataRoot := root
+		if v.stage != "" {
+			// replace removes each old managed component, including names
+			// absent from the snapshot. Everything else remains in place.
+			if slices.Contains(v.managed, rel) && walkErr == nil {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if staged, ok := strings.CutPrefix(path, v.stage+"/"); ok {
+				rel, dataRoot = staged, v.stage
+			}
 		}
 		top, _, child := strings.Cut(rel, "/")
 		runtimeData := top == "mosquitto" || top == "engine"
@@ -181,8 +223,11 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		if e != nil {
 			return lookupError(e)
 		}
+		if path == v.stage {
+			stageSeen = st.IsDir()
+		}
 		if rel == LegacyUVLock {
-			st, e = checkUVLock(root, st, 0, 0)
+			st, e = checkUVLock(dataRoot, st, 0, 0)
 			if e != nil {
 				return fmt.Errorf("unsafe %s: stop engine and review offline: %w", rel, e)
 			}
@@ -213,6 +258,9 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 	})
 	if err != nil {
 		return err
+	}
+	if v.stage != "" && !stageSeen {
+		return errors.New("missing system restore staging directory")
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) == 0 {

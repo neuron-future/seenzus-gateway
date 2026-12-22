@@ -84,8 +84,12 @@ func (c *restoreCache) prepare(a *fileAttrs, h *tar.Header, dirs []fileAttrs) (b
 			return false, errors.New("invalid snapshot uv lock")
 		}
 		parents := []fileAttrs{c.deps, c.version}
-		if h.Mode == 0666 || c.engine.mode&02000 != 0 {
+		if h.Mode == 0666 {
 			parents = append(parents, c.engine)
+		} else if c.engine.mode&02000 != 0 && c.engine.gid != a.gid {
+			// The mount root may be group-writable. Only the inherited group
+			// matters here, just as it does at normal engine startup.
+			return false, errors.New("unsafe snapshot engine inherited group")
 		}
 		for _, parent := range parents {
 			requireGroup := h.Mode == 0666 || parent.mode&02000 != 0
@@ -105,4 +109,8 @@ func (c *restoreCache) prepare(a *fileAttrs, h *tar.Header, dirs []fileAttrs) (b
 
 func prepareRestoredLock(root string) error {
 	return config.PrepareRestoredUVLock(root)
+}
+
+func validateRestore(root, incoming string) error {
+	return config.ValidateSystemRestore(root, incoming, managed)
 }

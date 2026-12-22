@@ -16,7 +16,8 @@ import (
 
 func TestRestoreUVLock(t *testing.T) {
 	for _, scenario := range []string{"running", "stopped", "foreign", "foreign-legacy", "wrong-owner", "unsafe-parent", "nonempty", "wrong-mode",
-		"windows", "windows-nonempty", "different-group", "foreign-group", "setgid", "legacy-group"} {
+		"windows", "windows-nonempty", "different-group", "foreign-group", "setgid", "legacy-group",
+		"mount-setgid", "mount-wrong-group", "legacy-mount-writable"} {
 		t.Run(scenario, func(t *testing.T) {
 			must := func(err error) {
 				t.Helper()
@@ -37,6 +38,18 @@ func TestRestoreUVLock(t *testing.T) {
 			must(os.Chmod(lock, 0666))
 			windows := scenario == "windows" || scenario == "windows-nonempty"
 			switch scenario {
+			case "mount-setgid", "mount-wrong-group", "legacy-mount-writable":
+				engine := filepath.Dir(deps)
+				if scenario == "mount-wrong-group" {
+					if os.Geteuid() != 0 {
+						t.Skip("requires ownership fixtures")
+					}
+					must(os.Chown(engine, 0, 1234))
+				}
+				must(os.Chmod(engine, os.ModeSetgid|0770))
+				if scenario != "legacy-mount-writable" {
+					must(os.Chmod(lock, 0600))
+				}
 			case "windows", "windows-nonempty":
 				if os.Geteuid() != 0 {
 					t.Skip("requires Windows 0:0 archive metadata")
@@ -156,7 +169,7 @@ func TestRestoreUVLock(t *testing.T) {
 			}
 			_, err = m.Do(t.Context(), "restore", map[string]any{"id": answer.(backup.Info).ID, "yes": true})
 			switch scenario {
-			case "running", "stopped", "foreign", "different-group", "foreign-group", "windows":
+			case "running", "stopped", "foreign", "different-group", "foreign-group", "windows", "mount-setgid":
 			default:
 				data, readErr := os.ReadFile(lock)
 				must(readErr)

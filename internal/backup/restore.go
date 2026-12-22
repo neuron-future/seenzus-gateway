@@ -148,6 +148,11 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (any, error)
 		}
 		present[name] = err == nil
 	}
+	// Include the final PrepareRestore edits and retained host files. No
+	// journal or live rename may precede admission of the resulting tree.
+	if err = validateRestore(m.root, incoming); err != nil {
+		return nil, errors.Join(err, m.restart(ctx))
+	}
 	if err = writeJournal(txn, present); err != nil {
 		return nil, errors.Join(err, m.restart(ctx))
 	}
