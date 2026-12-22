@@ -27,9 +27,22 @@ func TestInstallMissingEngineAdvice(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".seenzus-gateway-sandbox"), []byte("isolated-seenzus-gateway-install"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Never contact a real daemon. Only the three read-only probes are valid.
+	// Never contact a real daemon. Only image, health and Compose configuration probes are valid.
 	const docker = `#!/bin/sh
 case "$1 $2" in
+"compose --project-name")
+    case "$*" in *" config --format json") ;; *) echo unexpected > "$BAD"; exit 9 ;; esac
+    image=$SEENZUS_GATEWAY_MANAGED_ENGINE
+    platform=$SEENZUS_GATEWAY_ENGINE_PLATFORM
+    case "$FAIL" in
+        compose-unavailable) exit 127 ;;
+        compose-denied) echo 'permission denied PRIVATE' >&2; exit 1 ;;
+        compose-malformed) echo PRIVATE; exit 0 ;;
+        compose-pin) image=other ;;
+        compose-arch) platform=linux/other ;;
+    esac
+    printf '{"services":{"seenzus-gateway-engine":{"image":"%s","platform":"%s","pull_policy":"never"}}}' "$image" "$platform"
+    ;;
 "info --format")
     [ "$FAIL" != offline ] || exit 1
     id=11111111-2222-3333-4444-555555555555
@@ -69,7 +82,8 @@ esac
 	old := engine.ReleaseEngine
 	engine.ReleaseEngine = pin
 	defer func() { engine.ReleaseEngine = old }()
-	for _, name := range []string{"missing", "denied", "offline", "changed", "badinfo", "wrongarch", "unknown", "mismatch", "malformed", "other", "mixed", "conflict", "tag", "invalid"} {
+	for _, name := range []string{"missing", "compose-unavailable", "compose-denied", "compose-malformed", "compose-pin", "compose-arch",
+		"denied", "offline", "changed", "badinfo", "wrongarch", "unknown", "mismatch", "malformed", "other", "mixed", "conflict", "tag", "invalid"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("FAIL", name)
 			t.Setenv("MARK", filepath.Join(dir, "info-"+name))

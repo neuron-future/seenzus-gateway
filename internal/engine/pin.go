@@ -190,8 +190,12 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 		out, err := cmd.Output()
 		return string(out), err
 	}
-	if err = verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback); err != nil {
-		return err
+	// A pull cannot fix Compose errors. Defer only the confirmed absence
+	// until the remaining read-only checks have succeeded.
+	imageErr := verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback)
+	var missing *MissingImage
+	if imageErr != nil && !errors.As(imageErr, &missing) {
+		return imageErr
 	}
 	if prior.Installed || prior.AfterRemoval {
 		project := (&Client{Root: root}).Project()
@@ -258,7 +262,10 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	}
 	args := []string{"compose", "--project-name", "gateway-preview", "-f", filepath.Join(dir, base)}
 	env := []string{"SEENZUS_GATEWAY_MANAGED_ENGINE=" + ReleaseEngine, "SEENZUS_GATEWAY_DATA_DIR=" + filepath.ToSlash(root), platformEnv()}
-	return verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine)
+	if err := verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine); err != nil {
+		return err
+	}
+	return imageErr
 }
 
 func platformEnv() string {

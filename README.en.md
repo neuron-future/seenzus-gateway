@@ -33,7 +33,7 @@ Once the installer is available on the [releases page](https://github.com/neuron
 Please install seenzus Gateway for me.
 Get the correct ZIP and SHA256SUMS.txt from the same stable vX.Y.Z release at https://github.com/neuron-future/seenzus-gateway-releases/releases.
 Verify the ZIP before extracting it. Read the included README and SKILL.md.
-Only when the verified package preview reports exactly “The pinned engine image is missing from this Docker daemon.” in error.message, check the platform and full reference against this machine and engine-image.txt. Ask for confirmation before running the suggested anonymous docker pull as the same user on the same healthy Docker daemon, signed out of the registry. Repeat the original preview after the pull. On any other error stop installation, preserve the existing installation and images, and report the cause.
+For first-time installation, only when the verified package preview reports exactly “The pinned engine image is missing from this Docker daemon.” in error.message, check the platform and full reference against this machine and engine-image.txt. Ask for confirmation before running the suggested anonymous docker pull as the same user on the same healthy Docker daemon, signed out of the registry. Repeat the original preview after the pull. On any other error stop installation, preserve the existing installation and images, and report the cause.
 Check whether this computer meets the requirements, tell me what will change,
 and wait for my approval before installing.
 Then help me connect my first device.
@@ -45,12 +45,15 @@ To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, 
 
 ### Replacing a personal installation
 
-Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. For a verified replacement, first confirm the exact target digest is absent on the same healthy daemon and obtain approval for an anonymous pull of the reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
+Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Keep the old ZIP and image.
 
 For stock personal installations with a conflicting local build, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with an independent trusted original build or archive record. Use that full `sha256:` configuration ID as `<old-id>`. In the original Docker context, inspect the sole managed running container with `docker container inspect --format '{{.Image}}' <managed-container>`.
 
 - **First retention** requires the running image to match the old ID. Use the table below.
 - **Later replacements** require the original record, verified installation receipt `RollbackImage` and old tag ID to agree. Verify both ZIPs separately. Check the installed program against its receipt and the currently installed release ZIP. Its `engine-image.txt` gives the **current** official pin. Compare `docker image inspect --format '{{.Id}}' <current-pin>` with the running container's `.Image`. The target pin and old local ID cannot identify this container. Add `-CurrentPackage "<absolute extracted current ZIP directory>"` on Windows or `--current-package "<absolute extracted current ZIP directory>"` on Unix alongside the retention option in both target install commands.
+
+With a retained tag the preview deliberately omits the first-install message. Check the identities above and Compose first. Use the complete target reference in the verified ZIP’s `engine-image.txt`. Run `docker info --format '{{.ID}} {{.OSType}}/{{.Architecture}}'` before and after `docker image inspect <reference>`. Require the same healthy daemon and matching Linux architecture. If present, verify the platform and RepoDigests and repeat the original preview. Only an exact `Error response from daemon: No such image: <reference>` or `Error: No such image: <reference>` with no other errors permits asking the user to approve an anonymous `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the same user and daemon and repeat the preview with all original options. Stop on conflicts, access failures or uncertainty. Preserve the original receipt, container and images.
+
 
 Omit both options when no conflicting local build exists. Never pass them to the uninstaller. Stop before uninstalling if any evidence is missing, settings or platform conflict, or the old templates differ from a complete stock LF or CRLF set. Keep the old image and tag intact. Follow `docs/INSTALL.md` inside the new ZIP and save the verified ZIP for the next replacement.
 

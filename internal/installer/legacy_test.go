@@ -40,6 +40,14 @@ func init() {
 				info["RepoDigests"] = []string{pin}
 			}
 		case pin:
+			switch os.Getenv("GATEWAY_TARGET_ERROR") {
+			case "missing":
+				fmt.Fprintln(os.Stderr, "Error response from daemon: No such image: "+pin)
+				os.Exit(1)
+			case "denied":
+				fmt.Fprintln(os.Stderr, "permission denied")
+				os.Exit(1)
+			}
 			if os.Getenv("GATEWAY_FIXTURE_BAD") != "" {
 				info["Architecture"] = "wrong"
 			}
@@ -193,6 +201,15 @@ func retainedRoot(t *testing.T, eol string) {
 	run(preview, false)
 	id := "sha256:" + strings.Repeat("b", 64)
 	t.Setenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID", id)
+	for _, reason := range []string{"missing", "denied"} {
+		t.Setenv("GATEWAY_TARGET_ERROR", reason)
+		run(preview, false)
+		same()
+		if readFixture(t, p.state) != original {
+			t.Fatal("failed preview edited receipt")
+		}
+	}
+	t.Setenv("GATEWAY_TARGET_ERROR", "")
 	t.Setenv("GATEWAY_TEST_FOREIGN", "1")
 	run(preview, false)
 	t.Setenv("GATEWAY_TEST_FOREIGN", "")

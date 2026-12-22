@@ -33,8 +33,8 @@
 请帮我安装 seenzus Gateway。
 从 https://github.com/neuron-future/seenzus-gateway-releases/releases 选取正式版 vX.Y.Z。
 下载对应平台的 ZIP 和同版 SHA256SUMS.txt，核对 ZIP 摘要再解压，阅读包内 README 和 SKILL.md。
-若同版本已经安装，也先核对更新公钥状态及旧程序摘要，按包内 docs/INSTALL.md 的保数据换包流程操作。旧个人安装首次留存本地镜像时，原可信记录、旧标签 ID 与运行容器镜像须一致。再次换包时，核对原记录、收据 `RollbackImage` 和旧标签 ID，另用当前正式 ZIP 的 `engine-image.txt` 核对运行容器。按包内说明在新包预检与安装时同时提供旧 ID 和已核验的当前正式包解压目录（`-CurrentPackage` 或 `--current-package`）。证据不全或预检未通过时不要卸载。更新提示引擎摘要变化时须手动换包。
-仅当已核验的正式包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。
+若同版本已经安装，也先核对更新公钥状态及旧程序摘要，按包内 docs/INSTALL.md 的保数据换包流程操作。旧个人安装首次留存本地镜像时，原可信记录、旧标签 ID 与运行容器镜像须一致。再次换包时，核对原记录、收据 `RollbackImage` 和旧标签 ID，另用当前正式 ZIP 的 `engine-image.txt` 核对运行容器。保留旧标签时，按包内换包说明独立检查目标完整引用，只有同一健康 Docker 明确报该引用不存在且本人确认后才按平台匿名预拉。目标已存在时核对平台和摘要。按包内说明在新包预检与安装时同时提供旧 ID 和已核验的当前正式包解压目录（`-CurrentPackage` 或 `--current-package`）。证据不全或预检未通过时不要卸载。更新提示引擎摘要变化时须手动换包。
+首次安装时，仅当已核验的正式包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。
 检查这台电脑符不符合条件，告诉我会改动什么，等我同意再安装。
 装好后，带我接入第一台设备。
 需要登录账号时，给我本机页面的链接，不要让我把密码发给你。
