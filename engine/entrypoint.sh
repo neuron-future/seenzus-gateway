@@ -20,6 +20,9 @@ if target != os.environ["PYTHONPATH"] or not re.fullmatch(r"/config/deps/ha-[0-9
 
 directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 parent = os.open("/config", directory)
+base = os.fstat(parent)
+if base.st_mode & stat.S_ISGID and base.st_gid != gid:
+    raise SystemExit("Unsafe inherited group on /config")
 
 def mount_id(fd):
     with open(f"/proc/self/fdinfo/{fd}") as info:
@@ -29,7 +32,6 @@ if migrate:
     if not uid or target != "/config/deps/ha-2026.12.2-py314":
         raise SystemExit("Offline migration requires the original non-root engine user and version")
     mount = mount_id(parent)
-    base = os.fstat(parent)
     if (base.st_uid, base.st_gid) != (uid, gid) or base.st_mode & 0o022:
         raise SystemExit("Unsafe personal config directory")
 for name in target.split("/")[2:]:

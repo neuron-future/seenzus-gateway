@@ -18,13 +18,24 @@ def run(user, action, ok):
 
 
 assert not any(base.iterdir())
-target.mkdir(parents=True)
+os.chown(base, 0, 1234)
+base.chmod(0o2700)
+run(0, "true", False)
+assert not any(base.iterdir())
+os.chown(base, 0, 0)
+base.chmod(0o700)
+run(0, "true", True)
+assert lock.stat().st_gid == 0 and lock.stat().st_mode & 0o777 == 0o600
+lock.rename("/config/initial-lock")
+(base / "configuration.yaml").rename(base / "initial-config")
 os.chown(target, 0, 1000)
 target.chmod(0o2700)
 run(0, "true", False)
 assert not lock.exists()
 target.chmod(0o700)
-lock.touch()
+run(0, "true", True)
+assert lock.stat().st_gid == 0 and lock.stat().st_mode & 0o777 == 0o600
+(base / "configuration.yaml").rename(base / "second-config")
 lock.chmod(0o666)
 run(0, offline, False)
 assert lock.stat().st_mode & 0o777 == 0o666
@@ -45,4 +56,4 @@ assert not (base / "configuration.yaml").exists()
 run(1000, "true", True)
 st = lock.stat()
 assert (st.st_ino, st.st_uid, st.st_gid, st.st_mode & 0o777) == (inode, 1000, 1000, 0o600)
-print("PASS personal offline upgrade, busy/data/root rejection, setgid and umask 0200")
+print("PASS personal offline upgrade, busy/data/root rejection, /config and target setgid, different directory gid and umask 0200")

@@ -96,7 +96,7 @@ func pack(ctx context.Context, base string, dest io.Writer) error {
 			hdr.Name = p
 			hdr.Uname = ""
 			hdr.Gname = ""
-			hdr.Mode = int64(st.Mode().Perm())
+			hdr.Mode = snapshotMode(p, st)
 			count++
 			size += hdr.Size
 			if count > maxItems || size > maxBytes {
@@ -201,20 +201,22 @@ func extract(ctx context.Context, src io.Reader, dest string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if config.TemporaryPrompt(name) {
-			if isDir {
-				return errors.New("invalid temporary authorization entry")
-			}
+		a := fileAttrs{name, hdr.Uid, hdr.Gid, os.FileMode(hdr.Mode) & 0777, hdr.ModTime}
+		discard, err := cache.prepare(&a, hdr, dirs)
+		if err != nil {
+			return err
+		}
+		prompt := config.TemporaryPrompt(name)
+		if prompt && isDir {
+			return errors.New("invalid temporary authorization entry")
+		}
+		if prompt || discard {
 			// Consume the body through the same bounded, cancellable path even
 			// when restoring an older authenticated archive.
 			if _, err := io.CopyN(io.Discard, contextReader{ctx, tr}, hdr.Size); err != nil {
 				return err
 			}
 			continue
-		}
-		a := fileAttrs{name, hdr.Uid, hdr.Gid, os.FileMode(hdr.Mode) & 0777, hdr.ModTime}
-		if err := cache.prepare(&a, hdr, dirs); err != nil {
-			return err
 		}
 		if top == "private" || name == "mosquitto/passwords" {
 			// A Windows source has ACLs instead of POSIX group/other permissions.

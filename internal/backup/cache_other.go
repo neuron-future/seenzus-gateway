@@ -2,9 +2,13 @@
 
 package backup
 
-import "archive/tar"
+import (
+	"archive/tar"
+	"io/fs"
+)
 
 type restoreCache struct{}
 
-func (*restoreCache) prepare(*fileAttrs, *tar.Header, []fileAttrs) error { return nil }
-func prepareRestoredLock(string) error                                   { return nil }
+func snapshotMode(_ string, st fs.FileInfo) int64                                { return int64(st.Mode().Perm()) }
+func (*restoreCache) prepare(*fileAttrs, *tar.Header, []fileAttrs) (bool, error) { return false, nil }
+func prepareRestoredLock(string) error                                           { return nil }

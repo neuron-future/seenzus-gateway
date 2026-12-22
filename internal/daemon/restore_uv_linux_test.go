@@ -15,7 +15,8 @@ import (
 )
 
 func TestRestoreUVLock(t *testing.T) {
-	for _, scenario := range []string{"running", "stopped", "foreign", "foreign-legacy", "wrong-owner", "unsafe-parent", "nonempty", "wrong-mode"} {
+	for _, scenario := range []string{"running", "stopped", "foreign", "foreign-legacy", "wrong-owner", "unsafe-parent", "nonempty", "wrong-mode",
+		"windows", "windows-nonempty", "different-group", "foreign-group", "setgid", "legacy-group"} {
 		t.Run(scenario, func(t *testing.T) {
 			must := func(err error) {
 				t.Helper()
@@ -34,8 +35,31 @@ func TestRestoreUVLock(t *testing.T) {
 			must(os.WriteFile(cache, []byte("fixture"), 0600))
 			must(os.WriteFile(lock, nil, 0600))
 			must(os.Chmod(lock, 0666))
+			windows := scenario == "windows" || scenario == "windows-nonempty"
 			switch scenario {
-			case "foreign", "foreign-legacy", "wrong-owner":
+			case "windows", "windows-nonempty":
+				if os.Geteuid() != 0 {
+					t.Skip("requires Windows 0:0 archive metadata")
+				}
+				for _, dir := range []string{filepath.Dir(deps), deps, version} {
+					must(os.Chmod(dir, 0777))
+				}
+				must(os.Chmod(cache, 0666))
+				if scenario == "windows-nonempty" {
+					must(os.WriteFile(lock, []byte("unexpected"), 0600))
+				}
+			case "different-group", "setgid", "legacy-group":
+				if os.Geteuid() != 0 {
+					t.Skip("requires ownership fixtures")
+				}
+				must(os.Chown(version, 0, 1234))
+				if scenario != "legacy-group" {
+					must(os.Chmod(lock, 0600))
+				}
+				if scenario == "setgid" {
+					must(os.Chmod(version, os.ModeSetgid|0700))
+				}
+			case "foreign", "foreign-legacy", "foreign-group", "wrong-owner":
 				if os.Geteuid() != 0 {
 					t.Skip("requires ownership fixtures")
 				}
@@ -45,7 +69,10 @@ func TestRestoreUVLock(t *testing.T) {
 						must(os.Chown(path, 1000, 1000))
 					}
 				}
-				if scenario == "foreign" {
+				if scenario == "foreign-group" {
+					must(os.Chown(deps, 1000, 1234))
+				}
+				if scenario == "foreign" || scenario == "foreign-group" {
 					must(os.Chmod(lock, 0600))
 				}
 			case "unsafe-parent":
@@ -55,13 +82,22 @@ func TestRestoreUVLock(t *testing.T) {
 			case "wrong-mode":
 				must(os.Chmod(lock, 0644))
 			}
-			check := func(root string) {
+			check := func(root string, afterEntry bool) {
 				t.Helper()
 				for _, name := range []string{lock, version, deps, cache} {
 					rel, err := filepath.Rel(base, name)
 					must(err)
 					st, err := os.Lstat(filepath.Join(root, rel))
+					if windows && (name == cache || (!afterEntry && name != deps)) {
+						if !os.IsNotExist(err) {
+							t.Fatalf("Windows cache member restored: %s", rel)
+						}
+						continue
+					}
 					must(err)
+					if windows && name == deps && st.Mode().Perm() != 0700 {
+						t.Fatal("unsafe Windows cache parent")
+					}
 					s := st.Sys().(*syscall.Stat_t)
 					if int(s.Uid) != os.Geteuid() || int(s.Gid) != os.Getegid() ||
 						(name == lock && (st.Mode() != 0600 || st.Size() != 0 || s.Nlink != 1)) {
@@ -70,7 +106,7 @@ func TestRestoreUVLock(t *testing.T) {
 				}
 			}
 			up := func() {
-				check(base)
+				check(base, false)
 				// Opt in only on a dedicated local Docker builder. Exercise the
 				// real entrypoint against the swapped bind mount, without the network.
 				if image := os.Getenv("SEENZUS_TEST_RESTORE_ENGINE"); image != "" {
@@ -85,7 +121,7 @@ func TestRestoreUVLock(t *testing.T) {
 					if out, err := cmd.CombinedOutput(); err != nil {
 						t.Fatalf("restored engine entrypoint: %v: %s", err, out)
 					}
-					check(base)
+					check(base, true)
 				}
 			}
 			var restoring, prepared, started bool
@@ -113,13 +149,15 @@ func TestRestoreUVLock(t *testing.T) {
 			restoring = true
 			m.PrepareRestore = func(stage string) error {
 				prepared = true
-				check(stage)
+				check(stage, false)
 				names, err := restoreTarget(stage)
 				must(err)
 				return writeRuntime(base, runtimePlan{RollbackServices: []string{}, TargetServices: names})
 			}
 			_, err = m.Do(t.Context(), "restore", map[string]any{"id": answer.(backup.Info).ID, "yes": true})
-			if scenario != "running" && scenario != "stopped" && scenario != "foreign" {
+			switch scenario {
+			case "running", "stopped", "foreign", "different-group", "foreign-group", "windows":
+			default:
 				data, readErr := os.ReadFile(lock)
 				must(readErr)
 				if err == nil || prepared || string(data) != "live" {
