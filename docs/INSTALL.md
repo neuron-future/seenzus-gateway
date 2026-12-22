@@ -44,7 +44,7 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 先核验同版 ZIP 和清单并完整解压。正式包的 `engine-image.txt` 必须是 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写摘要。Windows x64、Linux x64 选择 `linux/amd64`，Apple 芯片、Linux ARM64 选择 `linux/arm64`。
 
-首次安装时，仅当已核验的正式包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。 例如 `docker pull --platform linux/amd64 <完整引用>`，ARM64 改用 `linux/arm64`。将占位符替换为包内整行引用。`operation_failed` 或非零退出码本身不能证明缺镜像。检查 Docker 权限、连接、平台和摘要时只做只读操作。
+首次安装或已按下文完成身份核验、没有保留旧本地标签的正式版换包时，仅当已核验的目标包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。 例如 `docker pull --platform linux/amd64 <完整引用>`，ARM64 改用 `linux/arm64`。将占位符替换为包内整行引用。`operation_failed` 或非零退出码本身不能证明缺镜像。检查 Docker 权限、连接、平台和摘要时只做只读操作。
 
 不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.1` 指向不同内容且不符合下节保留条件，或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
 
@@ -97,7 +97,7 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 - **首次留存**。当前容器的 `.Image` 必须等于旧 ID。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --dry-run`。
 - **已留存后再次换包**。原独立记录、已安装程序旁 `.install.json` 收据的 `RollbackImage`、旧标签 ID 三者必须一致。当前程序必须匹配收据和当前正式 ZIP 内的程序摘要。取**当前在用版本** ZIP 内 `engine-image.txt` 的完整引用，执行 `docker image inspect --format '{{.Id}}' <当前正式完整引用>`，其配置 ID 必须等于当前容器的 `.Image`。旧标签和目标新包均不能证明当前运行镜像的身份。新包预检用 `.\scripts\install.ps1 -Mode task -RetainLocalId <旧ID> -CurrentPackage "<当前正式包绝对解压目录>" -DryRun` 或 `sh scripts/install.sh --scope user --retain-local-id <旧ID> --current-package "<当前正式包绝对解压目录>" --dry-run`。macOS launchd 和 Linux 用户级 systemd 均选 user。
 
-保留旧标签时，预演不会给出首次安装的缺镜像提示。核对上述身份、原安装和 Compose 可用性后，用目标 ZIP 的 `engine-image.txt` 完整引用做独立只读检查。前后各运行一次 `docker info --format '{{.ID}} {{.OSType}}/{{.Architecture}}'`，中间运行 `docker image inspect <目标完整引用>`。两次都须正常、同一 Docker ID 且为匹配的 Linux 架构。目标已存在时核对平台和 RepoDigests，直接重跑原预演。仅当 Docker 明确返回 `Error response from daemon: No such image: <目标完整引用>` 或 `Error: No such image: <目标完整引用>` 且无其他错误时，经本人同意，在同一账户和 Docker 环境匿名执行 `docker pull --platform linux/amd64 <目标完整引用>`（ARM64 改用 `linux/arm64`），然后带齐原参数重跑预演。权限或连接失败、冲突或无法确认时停止安装，保留原收据、容器及镜像并报告原因。
+保留旧标签时，预演不会给出上述缺镜像提示。核对上述身份、原安装和 Compose 可用性后，用目标 ZIP 的 `engine-image.txt` 完整引用做独立只读检查。前后各运行一次 `docker info --format '{{.ID}} {{.OSType}}/{{.Architecture}}'`，中间运行 `docker image inspect <目标完整引用>`。两次都须正常、同一 Docker ID 且为匹配的 Linux 架构。目标已存在时核对平台和 RepoDigests，直接重跑原预演。仅当 Docker 明确返回 `Error response from daemon: No such image: <目标完整引用>` 或 `Error: No such image: <目标完整引用>` 且无其他错误时，经本人同意，在同一账户和 Docker 环境匿名执行 `docker pull --platform linux/amd64 <目标完整引用>`（ARM64 改用 `linux/arm64`），然后带齐原参数重跑预演。权限或连接失败、冲突或无法确认时停止安装，保留原收据、容器及镜像并报告原因。
 
 新包会检查收据、程序、原数据目录、镜像、平台和模板。旧模板仅接受已核实的全套原装 LF 或 CRLF 字节。缺记录、缺当前正式包、容器不唯一、配置冲突、混合换行、实质改动或其他不一致时，停止换装，保持当前安装运行。不要改收据、改标签或删除镜像。
 
@@ -107,11 +107,17 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 0.3.2 正式镜像可能使非 root 引擎反复退出 2，安装最终超时。0.3.3 修复了入口和模板权限。即使引擎软件版本未变，镜像摘要也变了，须按下节手动保数据换包。不要修改容器权限、改用 root 或重打标签。旧版只报通用错误时，先用核验过的新包预演。原安装若已超时，先核对任务、容器、程序、收据及数据备份，禁止直接覆盖。收据不全、无法确认旧状态或任何预检失败时，停止安装，保留现场并报告原因。
 
-## 同版本保留数据换包
+### 没有保留本地旧标签的正式版换包
+
+先用原账户核对原安装模式、收据中的程序和数据路径及程序 SHA-256，与已安装程序、原正式 ZIP 的程序校验值逐一比对。核实原包的固定镜像摘要、平台和 RepoDigests。有受管容器时，确认唯一且其镜像 ID 与原包匹配。若原版启动失败，保留故障记录并查清状态。确认收据无 `RollbackImage`，且 `docker image ls --quiet --no-trunc seenzus-gateway-engine:2026.12.1` 成功且无输出。核验目标正式 ZIP 和内外清单，按原模式预演，不传留存参数。
+
+若目标包预演只报上文精确缺镜像消息，先按上文在同一健康 Docker 中只读核对目标完整引用和平台。仅当确认该引用确实缺失且本人同意，才在原账户和 Docker 环境按平台匿名预拉，再重跑原预演。已存在则核对平台和 RepoDigests，不重复拉取。其他异常一律停止安装，保留原数据、收据和镜像并报告原因。新包预演及原包卸载预演均成功后才能按下节换装。
+
+## 保留数据换包
 
 即使都显示 0.3.2，未内置批准公钥的测试程序也要手动换正式包。旧程序仍在登记时，新程序不能覆盖旧收据。整个过程使用原系统账户和安装模式。
 
-1. 核对 `seenzus-gateway status --json`、`seenzus-gateway update status --json`、原模式及收据，保留已验证的旧 ZIP、程序 SHA-256 和镜像。记录客户端、只读和 hosts 选项。确认备份可恢复，安排停机，暂停客户端及写入。先做新包预检及旧包卸载预演。预检失败时保持旧版运行。
+1. 核对 `seenzus-gateway status --json`、`seenzus-gateway update status --json`、原模式及收据，保留已验证的旧 ZIP、程序 SHA-256 和镜像。记录客户端、只读和 hosts 选项。确认备份可恢复，安排停机，暂停客户端及写入。先做新包预检及旧包卸载预演。目标镜像缺失时按对应分支处理后重跑预检。预检通过前不得卸载或修改原数据。
 2. 从旧解压目录执行卸载，必须保留数据，禁止 `--purge-data` 或 `-PurgeData`。确认原任务退出、引擎已停后，对完整数据目录和客户端配置做受保护的离线备份，包含私有凭据和引擎目录，切勿上传。确认备份完整才安装新版。
 3. 下表分别在旧、新包目录运行。先执行两项预演。确认后卸载时把 `-DryRun` 换成 `-Yes` 或把 `--dry-run` 换成 `--yes`，安装时去掉预演选项。每步必须成功。原先跳过 hosts 的 Windows 安装在两步均加 `-NoHosts`。新旧程序路径相同时可保留客户端注册，若需迁移，单独确认，沿用原客户端和只读选项。
 
