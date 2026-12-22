@@ -33,6 +33,7 @@ Once the installer is available on the [releases page](https://github.com/neuron
 Please install seenzus Gateway for me.
 Get the correct ZIP and SHA256SUMS.txt from the same stable vX.Y.Z release at https://github.com/neuron-future/seenzus-gateway-releases/releases.
 Verify the ZIP before extracting it. Read the included README and SKILL.md.
+Only when the verified package preview reports exactly “The pinned engine image is missing from this Docker daemon.” in error.message, check the platform and full reference against this machine and engine-image.txt. Ask for confirmation before running the suggested anonymous docker pull as the same user on the same healthy Docker daemon, signed out of the registry. Repeat the original preview after the pull. On any other error stop installation, preserve the existing installation and images, and report the cause.
 Check whether this computer meets the requirements, tell me what will change,
 and wait for my approval before installing.
 Then help me connect my first device.
@@ -44,7 +45,7 @@ To do it yourself, see [installation and updates](docs/INSTALL.md) (in Chinese, 
 
 ### Replacing a personal installation
 
-Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Prefetch the exact reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
+Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. For a verified replacement, first confirm the exact target digest is absent on the same healthy daemon and obtain approval for an anonymous pull of the reference in `engine-image.txt` with `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the old ZIP and image.
 
 For stock personal installations with a conflicting local build, compare `docker image inspect --format '{{.Id}}' seenzus-gateway-engine:2026.12.1` with an independent trusted original build or archive record. Use that full `sha256:` configuration ID as `<old-id>`. In the original Docker context, inspect the sole managed running container with `docker container inspect --format '{{.Image}}' <managed-container>`.
 
@@ -62,9 +63,10 @@ After both previews succeed, pause clients, uninstall from the old directory wit
 
 ## How it works
 
-1. **Install.** Your AI checks the machine and explains the changes. It installs after you approve.
-2. **Connect.** Tell your AI what you want to connect. It searches the available integrations and gives you a local page where you log in and authorize.
-3. **Use.** Your AI reads device states and history through the gateway, controls devices when you ask, and reads the state again to confirm. Connect it as read-only if it should look but not touch.
+1. **Install.** Verify the package and Docker, preview, then approve installation. Sign back in to the computer, restart the client and check gateway health.
+2. **Decide whether to link an account.** Skip seenzus account linking for local use. Link later for features such as remote access.
+3. **Connect.** Select one device and complete any required authorization on the local page.
+4. **Read back.** Ask your AI to list devices and read the sensor. Change the reading and check it again. Select read-only access for observation.
 
 The gateway does not include an AI model. Your own AI agent handles the conversation.
 

@@ -2,6 +2,6 @@
 set -eu
 mkdir -p "$PYTHONPATH"
 if [ ! -e /config/configuration.yaml ]; then
-    cp /usr/local/share/seenzus-gateway/configuration.yaml /config/configuration.yaml
+    (umask 077; cp /usr/local/share/seenzus-gateway/configuration.yaml /config/configuration.yaml)
 fi
 exec "$@"

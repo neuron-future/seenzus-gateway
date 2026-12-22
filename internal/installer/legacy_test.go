@@ -131,7 +131,7 @@ func retainedRoot(t *testing.T, eol string) {
 	var legacy []string
 	for _, line := range strings.Split(readFixture(t, full), "\n") {
 		if !strings.Contains(line, "SEENZUS_GATEWAY_COMMUNITY_SOURCES:") {
-			legacy = append(legacy, line)
+			legacy = append(legacy, strings.Replace(line, "seenzus-gateway:0.3.3", "seenzus-gateway:0.3.2", 1))
 		}
 	}
 	writeFixture(t, full, strings.Join(legacy, "\n"))

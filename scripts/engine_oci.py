@@ -25,10 +25,23 @@ def blob(layout, descriptor):
 def metadata(layer, dest):
     # The final scratch image is a single COPY. Reject layout changes instead
     # of guessing which layer overrides a Debian metadata file.
+    # Check the exported bytes on both platforms, even if the context was
+    # unpacked with umask 077. Compose runs this image as the installing user.
+    parent = "usr/local/share/seenzus-gateway"
+    modes = {parent: 0o755,
+             "usr/local/bin/seenzus-gateway-engine-entry": 0o755,
+             "usr/local/share/seenzus-gateway/configuration.yaml": 0o644}
+    checked = set()
     found = set()
     with tarfile.open(layer, "r|gz") as archive:
         for member in archive:
             path = member.name.removeprefix("./")
+            if path in modes:
+                valid = member.isdir() if path == parent else member.isfile() and member.size > 0
+                if (path in checked or not valid or
+                        (member.uid, member.gid, member.mode) != (0, 0, modes[path])):
+                    raise ValueError(f"Invalid engine file or permissions: {path}")
+                checked.add(path)
             if not path.startswith(ROOT) or path[len(ROOT):] not in FILES:
                 continue
             name = path[len(ROOT):]
@@ -38,6 +51,8 @@ def metadata(layer, dest):
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_bytes(archive.extractfile(member).read())
             found.add(name)
+    if checked != modes.keys():
+        raise ValueError("Missing engine file")
     if found != FILES:
         raise ValueError("Missing Debian metadata")
 

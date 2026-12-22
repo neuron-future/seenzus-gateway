@@ -24,18 +24,22 @@ func VerifyMachine(dir string) error {
 // LegacyFull identifies only the unused, stock personal-install template
 // shipped by 02e3b168 and 17a1bf03. It is never passed to Compose.
 func LegacyFull(dir string) bool {
+	sum := fullDigest(dir)
+	return sum == "cb98d4841f9fe813aa49ed6289eac0085bc2e7f76e2d49e8a1c585124b6acc25" ||
+		sum == "1e276c0b440a805c42d1529f3027345e4b5a6c14cc6c3cd57b118ad349049080"
+}
+
+func fullDigest(dir string) string {
 	path := filepath.Join(dir, "compose.full.yml")
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
-		return false
+		return ""
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return ""
 	}
-	sum := fmt.Sprintf("%x", sha256.Sum256(b))
-	return sum == "cb98d4841f9fe813aa49ed6289eac0085bc2e7f76e2d49e8a1c585124b6acc25" ||
-		sum == "1e276c0b440a805c42d1529f3027345e4b5a6c14cc6c3cd57b118ad349049080"
+	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
 // These names and bytes are identical in 02e3b168 and 17a1bf03. Hash
@@ -109,6 +113,11 @@ func CheckReleaseTemplates(dir string, machine bool) error {
 	}
 	for _, name := range append(names, "engine_guard.py") {
 		if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		// The unused full-stack sample embeds the control plane version.
+		// Materialize preserves the official 0.3.2 file on a manual upgrade.
+		if name == "compose.full.yml" && fullDigest(dir) == "cdce18f138a22b33a9b4dca61f0fd3b900eb8602d4ab986695388a892b1cdbc4" {
 			continue
 		}
 		if err := verifyFiles(dir, name); err != nil {

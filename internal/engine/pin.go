@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -26,6 +27,56 @@ func verifyPinnedImage(run imageProbe, pin, selected, configured, arch string) e
 }
 
 var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
+
+// MissingImage carries only the validated, embedded digest and target. Docker
+// diagnostics may contain credentials or paths and must never reach the CLI.
+type MissingImage struct{ arch, pin string }
+
+func (*MissingImage) Error() string {
+	return "The pinned engine image is missing from this Docker daemon."
+}
+
+func (m *MissingImage) Suggestion() string {
+	return fmt.Sprintf("Ask the user to confirm an anonymous pull. With the same user and Docker context, run docker pull --platform linux/%s %s then repeat the original dry-run.", m.arch, m.pin)
+}
+
+func absent(raw string, err error, pin string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || strings.TrimSpace(raw) != "" {
+		return false
+	}
+	line := strings.TrimSuffix(strings.TrimSuffix(string(exit.Stderr), "\n"), "\r")
+	return line == "Error response from daemon: No such image: "+pin || line == "Error: No such image: "+pin
+}
+
+var daemonID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+// A missing-looking error alone is insufficient. Repeat the read-only probes
+// between two health checks on the same Linux daemon, without changing tags.
+func confirmMissing(run imageProbe, pin, arch string) bool {
+	health := func() string {
+		raw, err := run("info", "--format", "{{.ID}} {{.OSType}}/{{.Architecture}}")
+		id, platform, ok := strings.Cut(strings.TrimSpace(raw), " ")
+		if err != nil || !ok || !daemonID.MatchString(id) {
+			return ""
+		}
+		if arch == "amd64" && (platform == "linux/x86_64" || platform == "linux/amd64") ||
+			arch == "arm64" && (platform == "linux/aarch64" || platform == "linux/arm64") {
+			return id
+		}
+		return ""
+	}
+	id := health()
+	if id == "" {
+		return false
+	}
+	existing, err := run("image", "ls", "--quiet", "--no-trunc", config.BuiltinEngine)
+	if err != nil || strings.TrimSpace(existing) != "" {
+		return false
+	}
+	raw, err := run("image", "inspect", "--format", "{{json .}}", pin)
+	return absent(raw, err, pin) && health() == id
+}
 
 // Only a separately confirmed personal rollback image can remain under
 // the old tag. It is never selected for Compose or used as a pull fallback.
@@ -48,7 +99,10 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback stri
 		}
 		raw, err := run("image", "inspect", "--format", "{{json .}}", ref)
 		if err != nil {
-			return fmt.Errorf("cannot verify engine: prefetch docker pull --platform linux/%s %s and retry without changing existing tags", arch, pin)
+			if ref == pin && strings.TrimSpace(existing) == "" && absent(raw, err, pin) && confirmMissing(run, pin, arch) {
+				return &MissingImage{arch: arch, pin: pin}
+			}
+			return errors.New("cannot verify local engine image")
 		}
 		var image struct {
 			ID               string

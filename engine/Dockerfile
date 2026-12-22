@@ -39,9 +39,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
               /usr/local/lib/python3.14/ensurepip /usr/local/lib/python3.14/site-packages/pip* /usr/local/bin/pip* \
     && find /usr/local/lib/python3.14 -type d -name __pycache__ -prune -exec rm -rf {} +
 COPY --from=runtime-wheels /opt/venv /opt/venv
-COPY engine/configuration.yaml.tmpl /usr/local/share/seenzus-gateway/configuration.yaml
+# Pre-create the directory so COPY --chmod cannot give it the file's 0644.
+RUN install -d -m 0755 /usr/local/share/seenzus-gateway
+COPY --chmod=0644 engine/configuration.yaml.tmpl /usr/local/share/seenzus-gateway/configuration.yaml
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/local/share/licenses/seenzus-gateway/
-COPY engine/entrypoint.sh /usr/local/bin/seenzus-gateway-engine-entry
+COPY --chmod=0755 engine/entrypoint.sh /usr/local/bin/seenzus-gateway-engine-entry
 RUN mkdir -p /etc/uv && printf '[pip]\ntarget = "/config/deps/ha-%s-py314"\n' "$HA_VERSION" >/etc/uv/uv.toml
 
 # Export the cleaned filesystem once so deleted files do not survive in lower layers.
