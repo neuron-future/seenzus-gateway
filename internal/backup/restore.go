@@ -125,6 +125,9 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (any, error)
 	if hex.EncodeToString(mac.Sum(nil)) != tag {
 		return nil, errors.New("snapshot changed during restore")
 	}
+	if err = prepareRestoredLock(incoming); err != nil {
+		return nil, err
+	}
 
 	if err = m.stop(ctx); err != nil {
 		return nil, errors.Join(err, m.restart(ctx))

@@ -121,6 +121,19 @@ SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway con
 
 若仍被拒绝，保持停机，离线核对目录各层的所有者、权限、链接、挂载点以及锁的占用情况。不要递归修改权限或批量删除锁。无法确认来源时，在新建的私有系统数据目录中重新安装，仅从可信备份恢复已核验的数据。
 
+Linux 在线恢复旧快照时，网关在隔离目录核对归档属主、父目录和锁，认证完成后才迁移并切换数据。跨身份恢复会把该版本的依赖缓存交给目标引擎用户。系统恢复拒绝非 root 来源的 0666 锁，遇到这种情况，先在原个人安装离线迁移并重新备份。
+
+Linux 个人安装升级同版本镜像时，若确认存在旧 0666 锁，请先停止网关和引擎、备份数据，以原非 root 用户运行以下命令。将 `ENGINE_DIR` 设为原数据目录下 `engine` 的真实绝对路径，`IMAGE_ID` 设为已校验的新本地引擎镜像 ID。请勿使用 sudo。
+
+```sh
+docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+  --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=${ENGINE_DIR:?},dst=/config,bind-recursive=disabled" \
+  "${IMAGE_ID:?}" --migrate-personal-uv-lock
+```
+
+此命令只迁移原用户和组拥有的 2026.12.2 空锁，不会启动引擎。确认锁已为 0600 后再正常启动。已为 0600 或尚无锁时跳过该命令。
+
 The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) defined by `v2Namespace` in `internal/connector/seenzus/gateway.go`.
 
 套件随附 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt`。离线导出引擎时会按同一镜像 ID 提取 `engine-debian-packages.tsv`，列出二进制包和源码包的精确版本。运行 `seenzus-gateway notices` 可读取完整声明与源码书面要约。

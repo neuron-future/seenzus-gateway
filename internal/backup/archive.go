@@ -166,6 +166,7 @@ func extract(ctx context.Context, src io.Reader, dest string) error {
 	defer root.Close()
 	seen := map[string]bool{}
 	var dirs []fileAttrs
+	var cache restoreCache
 	var total int64
 	for {
 		hdr, err := tr.Next()
@@ -212,6 +213,9 @@ func extract(ctx context.Context, src io.Reader, dest string) error {
 			continue
 		}
 		a := fileAttrs{name, hdr.Uid, hdr.Gid, os.FileMode(hdr.Mode) & 0777, hdr.ModTime}
+		if err := cache.prepare(&a, hdr, dirs); err != nil {
+			return err
+		}
 		if top == "private" || name == "mosquitto/passwords" {
 			// A Windows source has ACLs instead of POSIX group/other permissions.
 			// A portable restore must not broaden access to gateway credentials.

@@ -26,7 +26,7 @@ func TestLegacyUVLock(t *testing.T) {
 			root := t.TempDir()
 			must(os.Chmod(root, 0700))
 			must(os.WriteFile(filepath.Join(root, ".seenzus-gateway-system-reviewed"), []byte("reviewed-system-import-v1\n"), 0600))
-			path := filepath.Join(root, legacyUVLock)
+			path := filepath.Join(root, LegacyUVLock)
 			if scenario == "other-version" {
 				path = filepath.Join(root, "engine/deps/ha-2026.12.3-py314/.lock")
 			}
