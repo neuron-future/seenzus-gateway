@@ -945,6 +945,133 @@ func TestRemoteSecretLabelEcho(t *testing.T) {
 	}
 }
 
+func TestRemoteTranslatedPrivatePresets(t *testing.T) {
+	const p = "component.midea.config.step.user."
+	for _, typ := range []string{"integer", "select"} {
+		for _, preset := range []string{"default", "suggested_value", "description"} {
+			for _, alt := range []bool{false, true} {
+				for _, echo := range []string{"label", "option"} {
+					t.Run(fmt.Sprintf("%s/%s/alternate=%t/%s", typ, preset, alt, echo), func(t *testing.T) {
+						row := object{"name": "value", "type": typ, preset: 7319}
+						if typ == "select" {
+							row["options"] = []any{[]any{7319, "First"}, []any{8720, "Second"}}
+						}
+						if preset == "description" {
+							row[preset] = object{"suggested_value": 7319}
+						}
+						labels := map[string]string{p + "description": "Login with your password"}
+						other := map[string]string{}
+						target := labels
+						if alt {
+							target = other
+						}
+						option := "Ordinary"
+						if echo == "label" {
+							target[p+"data_description.value"] = "PIN"
+							labels[p+"data.mode"] = "Mode 7319"
+						} else {
+							target[p+"data.value"] = "PIN"
+							option = "Mode 7319"
+						}
+						m := remoteFixture(t, func(object) (any, error) {
+							return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+								row, {"name": "mode", "type": "select", "options": []any{[]any{"one", option}}},
+							}}, nil
+						})
+						m.Translations = func(context.Context, string, string) engine.ConfigText {
+							return engine.ConfigText{Labels: labels, Alternate: other}
+						}
+						remoteCall(t, m, "start", nil, nil, true)
+						v := awaitRemote(t, m, "failed")
+						checkRemoteSnapshot(t, v, "7319")
+						if mapAt(v["step"])["code"] != "unsupported_step" {
+							t.Fatal("expected refusal before first form")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestRemoteCatalogCannotDeclassifyForm(t *testing.T) {
+	const p = "component.example.config."
+	for _, alt := range []bool{false, true} {
+		res := map[string]string{
+			p + "step.user.description": "登录并保存你的兰花用户名及密码",
+			p + "error.one":             "兰花平台不可用",
+			p + "error.two":             "兰花平台暂时无法登录",
+		}
+		s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user", translations: res,
+			view: View{Fields: []Field{{Name: "entry", Type: "text", Label: "兰花"}, {Name: "mode", Type: "select", Options: []Option{{Value: "one", Label: "兰花"}}}}}}
+		if alt {
+			s.translations, s.otherLanguage = nil, res
+		}
+		step := s.remoteForm()
+		assertHidden(t, step, "兰花")
+		for _, f := range step["fields"].([]object) {
+			if f["secret"] != true {
+				t.Fatal("private form released")
+			}
+		}
+	}
+}
+
+func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
+	const p = "component.example.config.step.user."
+	for _, tc := range []struct {
+		kind   string
+		public bool
+	}{
+		{"schema", true}, {"different-key", false}, {"string-id", false}, {"no-default", false}, {"reflected", false},
+		{"private-translation", false}, {"pin", false}, {"no-credentials", false}, {"selector", false}, {"no-label", false},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			first := []any{float64(1), "North"}
+			row := object{"name": "server", "type": "select", "options": []any{first, []any{float64(2), "South"}}, "default": float64(2)}
+			res := map[string]string{p + "description": "登录并保存你的兰花用户名及密码", p + "data.server": "兰花", p + "data.extra": "兰花"}
+			alt := map[string]string{}
+			rows := []object{row, {"name": "extra", "type": "string"}, {"name": "account", "type": "string"}, {"name": "password", "type": "string"}}
+			switch tc.kind {
+			case "different-key":
+				row["name"] = "device_id"
+			case "string-id":
+				first[0] = "one"
+			case "no-default":
+				delete(row, "default")
+			case "reflected":
+				first[1] = "兰花"
+			case "private-translation":
+				alt[p+"data_description.server"] = "PIN"
+			case "pin":
+				alt[p+"title"] = "Login PIN: 7298"
+			case "no-credentials":
+				rows = rows[:2]
+			case "selector":
+				rows[0] = object{"name": "server", "default": float64(2), "selector": object{"select": object{"options": row["options"]}}}
+			case "no-label":
+				first[1] = nil
+			}
+			s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user", translations: res, otherLanguage: alt,
+				view: View{Fields: remoteFields(rows)}}
+			s.localizeFields(s.view.Fields)
+			step := s.remoteForm()
+			assertHidden(t, step, "兰花", "7298")
+			fs := step["fields"].([]object)
+			if fs[1]["secret"] != true || fs[0]["secret"] != !tc.public {
+				t.Fatal("wrong visibility")
+			}
+			if tc.public {
+				if fs[0]["label"] != "server" || fs[0]["default"] != "choice-1" {
+					t.Fatal("lost schema enum")
+				}
+			} else {
+				assertHidden(t, step, "North", "South")
+			}
+		})
+	}
+}
+
 func TestRemoteLoginProjection(t *testing.T) {
 	for _, lang := range []string{"zh-Hans", "en"} {
 		t.Run(lang, func(t *testing.T) {
@@ -985,21 +1112,15 @@ func TestRemoteLoginProjection(t *testing.T) {
 }
 
 func TestRemoteLoginInstructions(t *testing.T) {
-	s := &session{req: Request{Domain: "example_cloud"}}
-	const p = "component.example_cloud.config.error."
-	for _, text := range []string{"Log in and save your username and password", "登录并保存你的用户名及密码", "Sign in with your Example account"} {
-		if !s.loginInstruction(text, nil) {
+	for _, text := range []string{"Log in and save your username and password", "登录并保存你的用户名及密码"} {
+		if !loginInstruction(text) {
 			t.Fatal("rejected fixed instruction")
 		}
 	}
-	const localized = "登录并保存你的示例用户名及密码"
-	resources := map[string]string{p + "offline": "示例平台不可用", p + "failed": "示例平台不可用", p + "other": "示例服务{value}"}
-	if s.loginInstruction(localized, resources) {
-		t.Fatal("duplicate or dynamic text counted as independent evidence")
-	}
-	resources[p+"failed"] = "示例平台暂时无法登录"
-	if !s.loginInstruction(localized, resources) {
-		t.Fatal("rejected independently named provider")
+	for _, text := range []string{"Sign in with your Example account", "登录并保存你的示例用户名及密码"} {
+		if loginInstruction(text) {
+			t.Fatal("variable instruction released form")
+		}
 	}
 }
 
@@ -1049,7 +1170,7 @@ func TestRemoteInitialPresetEcho(t *testing.T) {
 				{"name": "mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{object{"value": "auto eco", "label": "Eco"}}}}},
 			}
 			s := &session{remote: &remoteSession{}, step: "user", req: Request{Domain: "example"}, translations: map[string]string{}, view: View{Description: "Login with your password", Fields: remoteFields(rows)}}
-			if !s.remote.rememberPresets(rows, s.view.Fields) {
+			if !s.rememberPresets(rows, s.view) {
 				t.Fatal("guard rejected fixture")
 			}
 			switch where {

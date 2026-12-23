@@ -400,9 +400,6 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 		}
 		if s.remote != nil {
 			v.Fields = remoteFields(private.Fields)
-			if !s.remote.rememberPresets(private.Fields, v.Fields) {
-				v.Fields = nil
-			}
 		} else {
 			v.Fields = fields(private.Fields)
 		}
@@ -536,6 +533,7 @@ func (m *Manager) connector(ctx context.Context, s *session, in Input) error {
 }
 
 type Field struct {
+	serverEnum  bool
 	selectorKey string
 	secret      bool
 	integer     bool

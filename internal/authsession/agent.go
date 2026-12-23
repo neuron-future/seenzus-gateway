@@ -363,6 +363,13 @@ func (m *Manager) describeForm(s *session, v *View, rows []object) {
 			}
 		}
 	}
+	// Classify against both locales before any specialized view can drop
+	// rows or publish choices from the original form.
+	if s.remote != nil && !s.rememberPresets(rows, *v) {
+		v.Fields = nil
+		s.schemaExact = false
+		return
+	}
 	if private {
 		return
 	}
