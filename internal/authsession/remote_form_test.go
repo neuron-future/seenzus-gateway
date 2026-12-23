@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -27,12 +30,17 @@ import (
 
 func remoteFixture(t *testing.T, connect func(object) (any, error)) *Manager {
 	t.Helper()
+	return remoteFixtureForDomain(t, "midea", connect)
+}
+
+func remoteFixtureForDomain(t *testing.T, domain string, connect func(object) (any, error)) *Manager {
+	t.Helper()
 	m := New(t.TempDir(), 1, func(_ context.Context, group, action string, args object) (any, error) {
 		switch group + "/" + action {
 		case "device/list":
 			return []object{}, nil
 		case "integration/search":
-			return []object{{"domain": "midea", "source": "builtin"}}, nil
+			return []object{{"domain": domain, "source": "builtin"}}, nil
 		case "integration/connect":
 			return connect(args)
 		}
@@ -1017,26 +1025,110 @@ func TestRemoteCatalogCannotDeclassifyForm(t *testing.T) {
 	}
 }
 
+func installEnumFixture(t *testing.T, root, variant string) {
+	t.Helper()
+	const repo = "https://github.com/sususweet/midea_auto_cloud"
+	p := catalog.Plan{
+		Integration: catalog.Integration{
+			Domain: "midea_auto_cloud", Repository: repo,
+			ArchiveSHA256: "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05",
+		},
+		Installed: true, Commit: "116515622725f5ec67893a6ec40f70697c20f864",
+		Integrity: "catalog", DownloadSource: "github", LicenseText: "Fixture",
+	}
+	if variant == "repository" {
+		p.Repository = "https://github.com/example/midea_auto_cloud"
+	}
+	if variant == "commit" {
+		p.Commit = strings.Repeat("a", 40)
+	}
+	if variant == "archive" {
+		p.ArchiveSHA256 = strings.Repeat("b", 64)
+	}
+	p.LicenseURL = p.Repository + "/blob/" + p.Commit + "/LICENSE"
+	p.LicenseSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(p.LicenseText)))
+	dir := filepath.Join(root, "engine", "custom_components", p.Domain)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		".seenzus-gateway-install.json": b,
+		".seenzus-gateway-license":      []byte(p.LicenseText),
+		"manifest.json":                 []byte(`{"domain":"midea_auto_cloud","version":"0.4.24"}`),
+	}
+	if variant == "pending" {
+		files[".seenzus-gateway-activation-pending"] = nil
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
-	const p = "component.example.config.step.user."
+	domain := "midea_auto_cloud"
+	m := &Manager{root: t.TempDir()}
+	installEnumFixture(t, m.root, "")
 	for _, tc := range []struct {
 		kind   string
 		public bool
 	}{
-		{"schema", true}, {"different-key", false}, {"string-id", false}, {"no-default", false}, {"reflected", false},
+		{"schema", true}, {"cross-domain", false}, {"other-step", false}, {"changed", false},
+		{"alternate", false}, {"space", false}, {"extra", false}, {"missing", false}, {"wrong-id", false},
+		{"swap", false}, {"wrong-default", false}, {"absent", false}, {"commit", false}, {"archive", false},
+		{"repository", false}, {"pending", false}, {"different-key", false}, {"string-id", false}, {"no-default", false}, {"reflected", false},
 		{"private-translation", false}, {"pin", false}, {"no-credentials", false}, {"selector", false}, {"no-label", false},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
-			first := []any{float64(1), "North"}
-			row := object{"name": "server", "type": "select", "options": []any{first, []any{float64(2), "South"}}, "default": float64(2)}
+			manager := m
+			d, stepID := domain, "user"
+			if tc.kind == "cross-domain" {
+				d = "example"
+			}
+			if tc.kind == "other-step" {
+				stepID = "other"
+			}
+			p := "component." + d + ".config.step." + stepID + "."
+			first := []any{float64(1), "MSmartHome"}
+			row := object{"name": "server", "type": "select", "options": []any{first, []any{float64(2), "美的美居"}}, "default": float64(2)}
 			res := map[string]string{p + "description": "登录并保存你的兰花用户名及密码", p + "data.server": "兰花", p + "data.extra": "兰花"}
 			alt := map[string]string{}
 			rows := []object{row, {"name": "extra", "type": "string"}, {"name": "account", "type": "string"}, {"name": "password", "type": "string"}}
+			opts := row["options"].([]any)
 			switch tc.kind {
+			case "absent", "repository", "commit", "archive", "pending":
+				manager = &Manager{root: t.TempDir()}
+				if tc.kind != "absent" {
+					installEnumFixture(t, manager.root, tc.kind)
+				}
+			case "changed", "alternate":
+				first[1] = "BlueOrchid"
+				labels := res
+				if tc.kind == "alternate" {
+					labels = alt
+				}
+				labels[p+"data.password"] = "Password BlueOrchid"
+			case "space":
+				first[1] = " MSmartHome"
+			case "extra":
+				row["options"] = append(opts, []any{float64(3), "ExtraChoice"})
+			case "missing":
+				row["options"] = opts[1:]
+			case "wrong-id":
+				first[0] = float64(3)
+			case "swap":
+				opts[0], opts[1] = opts[1], opts[0]
+			case "wrong-default":
+				row["default"] = float64(1)
 			case "different-key":
 				row["name"] = "device_id"
 			case "string-id":
-				first[0] = "one"
+				first[0] = "1"
 			case "no-default":
 				delete(row, "default")
 			case "reflected":
@@ -1052,21 +1144,26 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 			case "no-label":
 				first[1] = nil
 			}
-			s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user", translations: res, otherLanguage: alt,
+			s := &session{remote: &remoteSession{}, req: Request{Domain: d}, step: stepID, translations: res, otherLanguage: alt,
 				view: View{Fields: remoteFields(rows)}}
-			s.localizeFields(s.view.Fields)
+			manager.describeForm(s, &s.view, rows)
 			step := s.remoteForm()
-			assertHidden(t, step, "兰花", "7298")
+			assertHidden(t, step, "兰花", "7298", "BlueOrchid", "ExtraChoice")
 			fs := step["fields"].([]object)
 			if fs[1]["secret"] != true || fs[0]["secret"] != !tc.public {
 				t.Fatal("wrong visibility")
 			}
 			if tc.public {
+				val, ok := remoteValue(fs[0], s.view.Fields[0], "choice-1")
+				data := object{"server": val}
+				if !ok || !allowedFields(s.view.Fields[:1], data) || data["server"] != float64(2) {
+					t.Fatal("lost typed value")
+				}
 				if fs[0]["label"] != "server" || fs[0]["default"] != "choice-1" {
 					t.Fatal("lost schema enum")
 				}
 			} else {
-				assertHidden(t, step, "North", "South")
+				assertHidden(t, step, "MSmartHome", "美的美居")
 			}
 		})
 	}
@@ -1075,7 +1172,7 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 func TestRemoteLoginProjection(t *testing.T) {
 	for _, lang := range []string{"zh-Hans", "en"} {
 		t.Run(lang, func(t *testing.T) {
-			m := remoteFixture(t, func(object) (any, error) {
+			m := remoteFixtureForDomain(t, "midea_auto_cloud", func(object) (any, error) {
 				return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
 					{"name": "account", "type": "string", "default": "hidden-user"},
 					{"name": "password", "type": "string", "default": "hidden-pass"},
@@ -1083,11 +1180,11 @@ func TestRemoteLoginProjection(t *testing.T) {
 				}}, nil
 			})
 			m.DefaultLanguage = lang
-			const p = "component.midea.config.step.user."
+			const p = "component.midea_auto_cloud.config.step.user."
 			en := map[string]string{p + "title": "Login", p + "description": "Login and save storage your Midea account", p + "data.account": "Account", p + "data.password": "Password"}
 			zh := map[string]string{p + "title": "登录", p + "description": "登录并保存你的美的用户名及密码", p + "data.account": "用户名", p + "data.password": "密码",
-				"component.midea.config.error.account_invalid": "登录美的云服务器失败，是否已修改过密码",
-				"component.midea.config.error.login_failed":    "无法登录到选择的美的云服务器，请检查用户名或密码",
+				"component.midea_auto_cloud.config.error.account_invalid": "登录美的云服务器失败，是否已修改过密码",
+				"component.midea_auto_cloud.config.error.login_failed":    "无法登录到选择的美的云服务器，请检查用户名或密码",
 			}
 			if lang == "en" {
 				zh, en = en, zh
@@ -1095,7 +1192,10 @@ func TestRemoteLoginProjection(t *testing.T) {
 			m.Translations = func(context.Context, string, string) engine.ConfigText {
 				return engine.ConfigText{Labels: zh, Alternate: en}
 			}
-			remoteCall(t, m, "start", nil, nil, true)
+			installEnumFixture(t, m.root, "")
+			if _, err := m.RemoteAuth(t.Context(), t.Context(), "start", "fixture", object{"owner": "fixture", "domain": "midea_auto_cloud"}); err != nil {
+				t.Fatal(err)
+			}
 			v := awaitRemote(t, m, "form")
 			checkRemoteSnapshot(t, v, "hidden-user", "hidden-pass", "字段 3", "Field 3")
 			step := mapAt(v["step"])

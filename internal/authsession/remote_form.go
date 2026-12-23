@@ -268,7 +268,6 @@ func remoteField(row object) (Field, bool) {
 				f.Default = o.Value
 			}
 		}
-		f.serverEnum = fixedServerEnum(row, f)
 	default:
 		return f, false
 	}
@@ -279,37 +278,9 @@ func remoteField(row object) (Field, bool) {
 	return f, true
 }
 
-var serviceSymbol = regexp.MustCompile(`^[\p{L}]{2,40}$`)
-
-// The server control has a narrow schema contract independent of the
-// translation catalog: an ordinal single choice with explicit display
-// names on the schema itself. No free values, identifiers or selectors.
-func fixedServerEnum(row object, f Field) bool {
-	if f.Name != "server" || row["type"] != "select" || row["selector"] != nil || f.Multiple || f.Default == nil {
-		return false
-	}
-	pairs, ok := row["options"].([]any)
-	if !ok || len(pairs) < 2 || len(pairs) > 16 {
-		return false
-	}
-	for i, item := range pairs {
-		pair, ok := item.([]any)
-		if !ok || len(pair) != 2 || pair[0] != float64(i+1) {
-			return false
-		}
-		label, ok := pair[1].(string)
-		if !ok || !serviceSymbol.MatchString(label) || !caption(label) || sensitive(label) ||
-			remoteSecret(label) || remoteLoginHint.MatchString(label) {
-			return false
-		}
-	}
-	return true
-}
-
-// A private heading never authorizes siblings. Even the schema-only server
-// control must not echo the heading or use a translated field caption.
-func (s *session) showServerEnum(v View, f Field) bool {
-	if !f.serverEnum || remoteSecret(s.step) {
+// This context check can only veto a separately reviewed enum.
+func (s *session) enumContextSafe(v View, f Field) bool {
+	if remoteSecret(s.step) {
 		return false
 	}
 	var account, password bool
@@ -349,7 +320,7 @@ func (s *session) privateRemoteField(v View, f Field, private bool) bool {
 	return f.secret || f.Type == "password" || sensitive(f.Name) || remoteSecret(f.Name) ||
 		s.privateRemoteText(prefix+"data."+f.Name, strings.TrimSpace(f.Label)) ||
 		s.privateRemoteText(prefix+"data_description."+f.Name, f.Description) ||
-		private && !s.showServerEnum(v, f)
+		private && (f.publicEnum == nil || !s.enumContextSafe(v, f))
 }
 
 // Only exact, fixed captions may override the local label of a private
@@ -462,7 +433,9 @@ func (s *session) remoteForm() object {
 			for j, o := range f.Options {
 				id := "choice-" + strconv.Itoa(j)
 				name := strings.TrimSpace(o.Label)
-				if !secret && validID.MatchString(f.selectorKey) && plain(o.Value, 512) && !strings.ContainsAny(o.Value, "\r\n") {
+				if private && !secret {
+					name = f.publicEnum.options[j].label
+				} else if !secret && validID.MatchString(f.selectorKey) && plain(o.Value, 512) && !strings.ContainsAny(o.Value, "\r\n") {
 					key := "selector." + f.selectorKey + ".options." + o.Value
 					name = strings.TrimSpace(s.text(key, name))
 					if s.privateRemoteText(key, name) {
