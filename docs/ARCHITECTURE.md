@@ -133,6 +133,12 @@ Windows 计划任务（task）、Linux systemd 和 macOS launchd 支持一键原
 
 发布时按引擎索引摘要读取两种架构的镜像，导出 `engine-debian-packages.tsv`。清单随发版附件、ZIP、OTA 版本及通道目录交付。发布方须按 [书面要约](../NOTICE) 保留各版本的完整对应源码和构建材料。通过 `seenzus-gateway notices` 可查看随程序嵌入的许可全文。
 
+### 自定义环境与管理授权
+
+Linux 系统安装（`/var/lib/seenzus-gateway`）在创建连接器时读取 [管理员映射](CONTROL_API.md#linux-system-installations)。默认关闭。管理员可在 `/etc/seenzus-gateway-origins.conf` 中逐行填写 `https://relay.example.test my-lab`。文件须由 root 所有，权限 0600，常规文件且只有一个硬链接。守护进程拒绝符号链接、重复来源和不合法的配置，任一错误停用整张映射表。修改后重启服务。
+
+新建中继邀请时，守护进程按 API 地址的 HTTPS 来源匹配，域名忽略大小写，缺省端口按 443 处理。路径不参与匹配，同一来源下所有路径都必须受控。系统安装拒绝调用方指定标签，未命中的自定义来源仍为 `custom`。映射只影响新配对，已提交绑定保留原标签。个人安装仍可由本机操作员为单次配对指定标签。
+
 本机守护进程默认不信任自定义环境。只有宿主机设置 `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab` 并重启后，列出的受控标签才与生产预设一样允许宣告 `integration_pairing`、执行 V2 管理和 LAN grant。列表用英文逗号分隔，每项须匹配 `^[a-z0-9-]{1,32}$`，任一无效项或通用 `custom` 项使整个自定义列表失效。请仅授权由本机操作者控制的服务，同一标签下所有绑定都受此策略影响。配对时指定标签本身不授予权限，MCP、Web 和远程接口均无法设置信任列表。未授权请求返回 403，TLS 与绑定屏障始终生效。
 
 ### 发布审批与对应源码

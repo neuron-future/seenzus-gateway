@@ -180,4 +180,28 @@ The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) define
 
 ### Custom gateway management
 
+#### Linux system installations
+
+For a gateway rooted at `/var/lib/seenzus-gateway`, a system administrator can name an exact HTTPS origin for **new relay pairings**. The feature is off by default. Create `/etc/seenzus-gateway-origins.conf` as a root-owned regular file with mode `0600` and one hard link. For example, in a root shell, on first installation only:
+
+```sh
+(umask 077 && set -C && printf '%s\n' 'https://relay.example.test my-lab' > /etc/seenzus-gateway-origins.conf)
+```
+
+Use one whitespace-separated origin and label per line. Blank lines are allowed. The origin covers **every path** on that service, so use a dedicated hostname you control. Use an ASCII DNS name, IPv4 or bracketed IPv6, with an optional decimal port (1–65535, no leading zeros). Host case and the default HTTPS port 443 are normalized. Omit paths, trailing slashes, user information, queries, fragments and wildcards. Production origins and the labels `cn`, `global` and `custom` are reserved. Labels must match `^[a-z0-9-]{1,32}$`. A malformed line, duplicate origin, file over 16 KiB, symlink, unsafe ownership or permissions disables the entire map. The daemon also requires a root-owned `/etc` without group or other write access.
+
+For management, separately add `Environment="SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab"` under `[Service]` in an administrator-controlled systemd drop-in. Preserve any other approved entries. Reload systemd after editing the unit and restart `seenzus-gateway.service` to load the policy. In a private administrator terminal, omit any caller override:
+
+```sh
+env -u SEENZUS_GATEWAY_CUSTOM_ENVIRONMENT SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway \
+  seenzus-gateway connector bind seenzus --target local --mode relay --operation start \
+  --environment custom --api-base https://relay.example.test/api/seenzus
+```
+
+Check that the invitation reports `my-lab` before authorizing it. An unmatched origin stays generic. The daemon rejects caller-supplied labels, refuses HTTP redirects during pairing and checks that the invitation page belongs to the mapped origin. Only a committed `web_pair` with a trusted label and a live MQTT over TLS or WSS session advertises `integration_pairing`. Manual MQTT and LAN claims cannot use this map.
+
+The local label survives restarts. Changing the map does not rename or revoke existing bindings. To withdraw management trust, remove the label from the daemon trust list and restart the service. To change an existing binding's label, use normal unbind and pair again after verifying the new policy.
+
+#### Trust list
+
 Pairing a relay does not grant V2 management rights. The generic `custom` label is always isolated. To trust a specific operator-controlled service, set `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab` in the local daemon process environment and restart it. Each comma-separated label must match `^[a-z0-9-]{1,32}$`. Empty lists, malformed entries and the catch-all label disable custom trust. Only approve labels whose relay and broker you control. Trust applies to every binding with that label. MCP, browser and remote callers cannot change this list. Unlisted labels omit `integration_pairing` and receive HTTP 403 for management and LAN grants. All TLS, binding and session checks still apply.

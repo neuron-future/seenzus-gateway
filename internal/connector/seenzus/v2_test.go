@@ -54,6 +54,9 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 		id := str(body["sessionId"])
 		session := f.sessions[id]
 		origin := "http://" + r.Host
+		if r.TLS != nil {
+			origin = "https://" + r.Host
+		}
 		reply := func(status int, data object) { w.WriteHeader(status); _ = json.NewEncoder(w).Encode(data) }
 		switch strings.TrimPrefix(r.URL.Path, prefixV2) {
 		case "session":

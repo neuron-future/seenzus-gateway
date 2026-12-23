@@ -191,7 +191,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		issuer.Owner = "local-admin"
 	}
 	operator := !issuer.MCP && issuer.Owner == "local-admin"
-	if _, ok := a["custom_environment"]; ok && (!operator || issuer.Browser || issuer.Window != nil || a["environment"] != "custom" || str(a["api_base"]) == "") {
+	if _, ok := a["custom_environment"]; ok && (config.MachineGateway(c.root) || !operator || issuer.Browser || issuer.Window != nil || a["environment"] != "custom" || str(a["api_base"]) == "") {
 		return nil, invalid()
 	}
 	if issuer.MCP && (op == "approve" || op == "reject" || op == "open" || op == "inspect" || op == "paste" || mode == "relay" && issuer.Window == nil && (a["api_base"] != nil || a["environment"] == "custom")) {
@@ -346,6 +346,13 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		if !matchesEnvironment(base, env) {
 			return nil, invalid()
 		}
+		// Resolve only after issuer checks. Never synthesize a caller override.
+		var mappedOrigin string
+		if env == "custom" && len(c.origins) != 0 {
+			if origin := httpsOrigin(base); c.origins[origin] != "" {
+				env, mappedOrigin = c.origins[origin], origin
+			}
+		}
 		p.environment = env
 		if scope, legacy := a["callback_scope"]; legacy {
 			if scope == "" {
@@ -367,6 +374,14 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 			if e != nil {
 				return nil, e
 			}
+		}
+		// In particular, the legacy production-page exception in validCloudLink
+		// is never a valid destination for an administrator-mapped invitation.
+		if mappedOrigin != "" && httpsOrigin(p.cloud.AuthorizationURL) != mappedOrigin {
+			if p.listener != nil {
+				p.listener.Close()
+			}
+			return nil, invalid()
 		}
 		if !p.cloud.Expires.IsZero() && p.cloud.Expires.Before(p.expires) {
 			p.expires = p.cloud.Expires
