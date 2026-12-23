@@ -44,47 +44,13 @@ func (s *session) privateRemoteHeading(v View) bool {
 }
 
 var remoteLoginHint = regexp.MustCompile(`(?i)\b(log in|sign in|account|user name)\b|登录|用户名|账号|账户`)
-var loginAction = regexp.MustCompile(`^(login|log in|sign in)( and (save|store)( storage)?| with)? your `)
-var providerName = regexp.MustCompile(`^\p{Han}{2,16}$`)
 
-// Only closed instructions may exempt sibling fields. Never take a
-// provider name from a form field, option or placeholder.
-func (s *session) loginInstruction(text string, resources map[string]string) bool {
-	text = strings.ToLower(strings.TrimSpace(text))
-	switch text {
-	case "login", "log in", "sign in",
-		"登录", "登录并保存你的用户名及密码":
+// No slots for names, even when repeated elsewhere in the catalog.
+func loginInstruction(text string) bool {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "login", "log in", "sign in", "login with your password",
+		"log in and save your username and password", "登录", "登录并保存你的用户名及密码":
 		return true
-	}
-	if action := loginAction.FindString(text); action != "" {
-		target := strings.TrimPrefix(text, action)
-		switch target {
-		case "password", "username and password", "account":
-			return true
-		}
-		provider, _, _ := strings.Cut(s.req.Domain, "_")
-		return provider != "" && target == provider+" account"
-	}
-	// A localized provider may not match its slug. Require independent
-	// static catalog evidence outside the flow in the same language.
-	name, ok := strings.CutPrefix(text, "登录并保存你的")
-	if !ok {
-		return false
-	}
-	name, ok = strings.CutSuffix(name, "用户名及密码")
-	if !ok || !providerName.MatchString(name) || remoteSecret(name) || remoteLoginHint.MatchString(name) {
-		return false
-	}
-	prefix := "component." + s.req.Domain + ".config.error."
-	var first string
-	for key, msg := range resources {
-		if strings.HasPrefix(key, prefix) && caption(msg) && (strings.Contains(msg, name+"云服务") ||
-			strings.Contains(msg, name+"服务") || strings.Contains(msg, name+"平台")) {
-			if first != "" && first != msg {
-				return true
-			}
-			first = msg
-		}
 	}
 	return false
 }
@@ -95,15 +61,11 @@ func (s *session) privateHeadingText(v View, allowInstructions bool) bool {
 	}
 	prefix := "component." + s.req.Domain + ".config.step." + s.step + "."
 	for key, shown := range map[string]string{"title": v.Title, "description": v.Description} {
-		for i, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
+		for _, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
 			if !sensitive(text) && !remoteSecret(text) && !remoteLoginHint.MatchString(text) {
 				continue
 			}
-			resources := s.translations
-			if i == 2 {
-				resources = s.otherLanguage
-			}
-			if !allowInstructions || !s.loginInstruction(text, resources) {
+			if !allowInstructions || !loginInstruction(text) {
 				return true
 			}
 		}
@@ -306,6 +268,7 @@ func remoteField(row object) (Field, bool) {
 				f.Default = o.Value
 			}
 		}
+		f.serverEnum = fixedServerEnum(row, f)
 	default:
 		return f, false
 	}
@@ -316,11 +279,84 @@ func remoteField(row object) (Field, bool) {
 	return f, true
 }
 
+var serviceSymbol = regexp.MustCompile(`^[\p{L}]{2,40}$`)
+
+// The server control has a narrow schema contract independent of the
+// translation catalog: an ordinal single choice with explicit display
+// names on the schema itself. No free values, identifiers or selectors.
+func fixedServerEnum(row object, f Field) bool {
+	if f.Name != "server" || row["type"] != "select" || row["selector"] != nil || f.Multiple || f.Default == nil {
+		return false
+	}
+	pairs, ok := row["options"].([]any)
+	if !ok || len(pairs) < 2 || len(pairs) > 16 {
+		return false
+	}
+	for i, item := range pairs {
+		pair, ok := item.([]any)
+		if !ok || len(pair) != 2 || pair[0] != float64(i+1) {
+			return false
+		}
+		label, ok := pair[1].(string)
+		if !ok || !serviceSymbol.MatchString(label) || !caption(label) || sensitive(label) ||
+			remoteSecret(label) || remoteLoginHint.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// A private heading never authorizes siblings. Even the schema-only server
+// control must not echo the heading or use a translated field caption.
+func (s *session) showServerEnum(v View, f Field) bool {
+	if !f.serverEnum || remoteSecret(s.step) {
+		return false
+	}
+	var account, password bool
+	for _, sibling := range v.Fields {
+		if (sibling.Name == "account" || sibling.Name == "username") && (sibling.Type == "text" || sibling.Type == "password") {
+			account = true
+		}
+		if sibling.Name == "password" && sibling.Type == "password" {
+			password = true
+		}
+	}
+	if !account || !password {
+		return false
+	}
+	prefix := "component." + s.req.Domain + ".config.step." + s.step + "."
+	for key, shown := range map[string]string{"title": v.Title, "description": v.Description} {
+		for _, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
+			if text == "" || loginInstruction(text) {
+				continue
+			}
+			if !caption(text) || !remoteLoginHint.MatchString(text) && !strings.Contains(strings.ToLower(text), "login") ||
+				remoteSecret(strings.NewReplacer("密码", "", "password", "").Replace(strings.ToLower(text))) {
+				return false
+			}
+			for _, option := range f.Options {
+				if strings.Contains(normalizedInput(text), normalizedInput(option.Label)) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (s *session) privateRemoteField(v View, f Field, private bool) bool {
+	prefix := "config.step." + s.step + "."
+	return f.secret || f.Type == "password" || sensitive(f.Name) || remoteSecret(f.Name) ||
+		s.privateRemoteText(prefix+"data."+f.Name, strings.TrimSpace(f.Label)) ||
+		s.privateRemoteText(prefix+"data_description."+f.Name, f.Description) ||
+		private && !s.showServerEnum(v, f)
+}
+
 // Only exact, fixed captions may override the local label of a private
 // field. In particular, never copy a value appended by a translation.
 func fixedRemoteLabel(label string) bool {
 	switch label {
-	case "Username", "Host", "Email", "Password", "API Key", "Token", "PIN", "Code",
+	case "Account", "Username", "Host", "Email", "Password", "API Key", "Token", "PIN", "Code",
 		"用户名", "主机地址", "邮箱", "密码", "API 密钥", "访问令牌", "验证码":
 		return true
 	}
@@ -366,8 +402,7 @@ func (s *session) remoteForm() object {
 		label := strings.TrimSpace(f.Label)
 		key := prefix + "data." + f.Name
 		rawTrans := strings.TrimSpace(s.text(key, ""))
-		secret := private || f.secret || f.Type == "password" || sensitive(f.Name) || remoteSecret(f.Name) ||
-			s.privateRemoteText(key, label) || s.privateRemoteText(prefix+"data_description."+f.Name, f.Description)
+		secret := s.privateRemoteField(s.view, f, private)
 		if secret {
 			fallback := s.fixedSecretLabel(f.Name)
 			// Private selects also get aliases so wire choice IDs are
@@ -390,6 +425,9 @@ func (s *session) remoteForm() object {
 				label = rawTrans
 			}
 		} else {
+			if private {
+				label = humanize(name)
+			}
 			if s.remote.echoesInput(name, humanize(name), label, rawTrans) {
 				return nil
 			}
@@ -519,23 +557,33 @@ func (r *remoteSession) remember(step, data object, schema []Field) bool {
 // Engine-provided text can already be reflected on the very first page.
 // Apply the same bounded guard as for submitted text without marking the
 // form submitted or suppressing unrelated initial selection defaults.
-func (r *remoteSession) rememberPresets(rows []object, fields []Field) bool {
-	if len(rows) != len(fields) {
+func (s *session) rememberPresets(rows []object, view View) bool {
+	if len(rows) != len(view.Fields) {
 		return false
 	}
 	values := make(map[string]struct{})
-	for i, f := range fields {
-		if f.Type != "text" && f.Type != "password" && !f.secret && !sensitive(f.Name) {
+	private := s.privateHeadingText(view, true)
+	for i, f := range view.Fields {
+		if f.Type != "text" && !s.privateRemoteField(view, f, private) {
 			continue
 		}
 		row := rows[i]
 		for _, raw := range []any{row["default"], row["suggested_value"], mapAt(row["description"])["suggested_value"]} {
-			if v, ok := displayValue(raw); ok && v != "" {
-				values[v] = struct{}{}
+			items, ok := raw.([]any)
+			if !ok {
+				items = []any{raw}
+			}
+			for _, item := range items {
+				if v, ok := displayValue(item); ok && v != "" {
+					values[v] = struct{}{}
+				}
+				if n, ok := item.(float64); ok {
+					values[strconv.FormatFloat(n, 'f', -1, 64)] = struct{}{}
+				}
 			}
 		}
 	}
-	return r.rememberValues(values)
+	return s.remote.rememberValues(values)
 }
 
 func (r *remoteSession) rememberValues(values map[string]struct{}) bool {
