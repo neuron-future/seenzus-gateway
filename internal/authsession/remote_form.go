@@ -43,24 +43,67 @@ func (s *session) privateRemoteHeading(v View) bool {
 		s.privateRemoteText(prefix+"description", v.Description)
 }
 
-// Login instructions are still omitted from the wire. Only relax their
-// effect on sibling fields for plain prose. Keep code prompts, possible
-// embedded values and conflicting translations private across the form.
-var loginTerms = regexp.MustCompile(`(?i)\b(login|username|password)\b|密码|密碼`)
-var loginProse = regexp.MustCompile(`^[\p{L} .,，。!！、'’()-]+$`)
+var remoteLoginHint = regexp.MustCompile(`(?i)\b(log in|sign in|account|user name)\b|登录|用户名|账号|账户`)
+var loginAction = regexp.MustCompile(`^(login|log in|sign in)( and (save|store)( storage)?| with)? your `)
+var providerName = regexp.MustCompile(`^\p{Han}{2,16}$`)
 
-func (s *session) privateRemoteForm() bool {
+// Only closed instructions may exempt sibling fields. Never take a
+// provider name from a form field, option or placeholder.
+func (s *session) loginInstruction(text string, resources map[string]string) bool {
+	text = strings.ToLower(strings.TrimSpace(text))
+	switch text {
+	case "login", "log in", "sign in",
+		"登录", "登录并保存你的用户名及密码":
+		return true
+	}
+	if action := loginAction.FindString(text); action != "" {
+		target := strings.TrimPrefix(text, action)
+		switch target {
+		case "password", "username and password", "account":
+			return true
+		}
+		provider, _, _ := strings.Cut(s.req.Domain, "_")
+		return provider != "" && target == provider+" account"
+	}
+	// A localized provider may not match its slug. Require independent
+	// static catalog evidence outside the flow in the same language.
+	name, ok := strings.CutPrefix(text, "登录并保存你的")
+	if !ok {
+		return false
+	}
+	name, ok = strings.CutSuffix(name, "用户名及密码")
+	if !ok || !providerName.MatchString(name) || remoteSecret(name) || remoteLoginHint.MatchString(name) {
+		return false
+	}
+	prefix := "component." + s.req.Domain + ".config.error."
+	var first string
+	for key, msg := range resources {
+		if strings.HasPrefix(key, prefix) && caption(msg) && (strings.Contains(msg, name+"云服务") ||
+			strings.Contains(msg, name+"服务") || strings.Contains(msg, name+"平台")) {
+			if first != "" && first != msg {
+				return true
+			}
+			first = msg
+		}
+	}
+	return false
+}
+
+func (s *session) privateHeadingText(v View, allowInstructions bool) bool {
 	if remoteSecret(s.step) {
 		return true
 	}
 	prefix := "component." + s.req.Domain + ".config.step." + s.step + "."
-	for key, shown := range map[string]string{"title": s.view.Title, "description": s.view.Description} {
-		for _, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
-			if !sensitive(text) && !remoteSecret(text) {
+	for key, shown := range map[string]string{"title": v.Title, "description": v.Description} {
+		for i, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
+			if !sensitive(text) && !remoteSecret(text) && !remoteLoginHint.MatchString(text) {
 				continue
 			}
-			rest := loginTerms.ReplaceAllString(text, " ")
-			if !caption(text) || !loginProse.MatchString(text) || sensitive(rest) || remoteSecret(rest) {
+			resources := s.translations
+			if i == 2 {
+				resources = s.otherLanguage
+			}
+			if !allowInstructions || !s.loginInstruction(text, resources) {
 				return true
 			}
 		}
@@ -69,7 +112,7 @@ func (s *session) privateRemoteForm() bool {
 }
 
 func (s *session) remoteHeading(step object, v View) bool {
-	if s.privateRemoteHeading(v) {
+	if s.privateRemoteHeading(v) || step["kind"] == "form" && s.privateHeadingText(v, false) {
 		return true // omit both optional strings, including any embedded code
 	}
 	if s.remote.echoesInput(v.Title, v.Description) {
@@ -316,7 +359,7 @@ func (s *session) remoteForm() object {
 		reserved[f.Name] = true
 	}
 	nextAlias := 0
-	private := s.privateRemoteForm()
+	private := s.privateHeadingText(s.view, true)
 	prefix := "config.step." + s.step + "."
 	for i, f := range s.view.Fields {
 		name := f.Name
@@ -381,7 +424,7 @@ func (s *session) remoteForm() object {
 			for j, o := range f.Options {
 				id := "choice-" + strconv.Itoa(j)
 				name := strings.TrimSpace(o.Label)
-				if !secret && validID.MatchString(f.selectorKey) && validID.MatchString(o.Value) {
+				if !secret && validID.MatchString(f.selectorKey) && plain(o.Value, 512) && !strings.ContainsAny(o.Value, "\r\n") {
 					key := "selector." + f.selectorKey + ".options." + o.Value
 					name = strings.TrimSpace(s.text(key, name))
 					if s.privateRemoteText(key, name) {
@@ -470,6 +513,32 @@ func (r *remoteSession) remember(step, data object, schema []Field) bool {
 			}
 		}
 	}
+	return r.rememberValues(values)
+}
+
+// Engine-provided text can already be reflected on the very first page.
+// Apply the same bounded guard as for submitted text without marking the
+// form submitted or suppressing unrelated initial selection defaults.
+func (r *remoteSession) rememberPresets(rows []object, fields []Field) bool {
+	if len(rows) != len(fields) {
+		return false
+	}
+	values := make(map[string]struct{})
+	for i, f := range fields {
+		if f.Type != "text" && f.Type != "password" && !f.secret && !sensitive(f.Name) {
+			continue
+		}
+		row := rows[i]
+		for _, raw := range []any{row["default"], row["suggested_value"], mapAt(row["description"])["suggested_value"]} {
+			if v, ok := displayValue(raw); ok && v != "" {
+				values[v] = struct{}{}
+			}
+		}
+	}
+	return r.rememberValues(values)
+}
+
+func (r *remoteSession) rememberValues(values map[string]struct{}) bool {
 	normalized := make(map[string]struct{}, len(values))
 	for v := range values {
 		if text := normalizedInput(v); text != "" {

@@ -957,8 +957,11 @@ func TestRemoteLoginProjection(t *testing.T) {
 			})
 			m.DefaultLanguage = lang
 			const p = "component.midea.config.step.user."
-			en := map[string]string{p + "title": "Login", p + "description": "Log in and save your username and password", p + "data.account": "Username", p + "data.password": "Password"}
-			zh := map[string]string{p + "description": "登录并保存你的用户名及密码", p + "data.account": "用户名", p + "data.password": "密码"}
+			en := map[string]string{p + "title": "Login", p + "description": "Login and save storage your Midea account", p + "data.account": "Account", p + "data.password": "Password"}
+			zh := map[string]string{p + "title": "登录", p + "description": "登录并保存你的美的用户名及密码", p + "data.account": "用户名", p + "data.password": "密码",
+				"component.midea.config.error.account_invalid": "登录美的云服务器失败，是否已修改过密码",
+				"component.midea.config.error.login_failed":    "无法登录到选择的美的云服务器，请检查用户名或密码",
+			}
 			if lang == "en" {
 				zh, en = en, zh
 			}
@@ -978,6 +981,108 @@ func TestRemoteLoginProjection(t *testing.T) {
 				t.Fatal("lost public enum", f)
 			}
 		})
+	}
+}
+
+func TestRemoteLoginInstructions(t *testing.T) {
+	s := &session{req: Request{Domain: "example_cloud"}}
+	const p = "component.example_cloud.config.error."
+	for _, text := range []string{"Log in and save your username and password", "登录并保存你的用户名及密码", "Sign in with your Example account"} {
+		if !s.loginInstruction(text, nil) {
+			t.Fatal("rejected fixed instruction")
+		}
+	}
+	const localized = "登录并保存你的示例用户名及密码"
+	resources := map[string]string{p + "offline": "示例平台不可用", p + "failed": "示例平台不可用", p + "other": "示例服务{value}"}
+	if s.loginInstruction(localized, resources) {
+		t.Fatal("duplicate or dynamic text counted as independent evidence")
+	}
+	resources[p+"failed"] = "示例平台暂时无法登录"
+	if !s.loginInstruction(localized, resources) {
+		t.Fatal("rejected independently named provider")
+	}
+}
+
+func TestRemotePrivateLoginSiblings(t *testing.T) {
+	const p = "component.example.config.step.user."
+	for _, key := range []string{"title", "description"} {
+		for _, source := range []string{"shown", "current", "alternate"} {
+			for _, note := range []string{"Login with password Blue Orchid", "Login and save your Orchid account", "登录并保存你的兰花用户名及密码", "Login with {password}"} {
+				s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user",
+					translations: map[string]string{}, otherLanguage: map[string]string{},
+					view: View{Fields: []Field{
+						{Name: "entry", Type: "text", Label: "Blue Orchid"},
+						{Name: "mode", Type: "select", Options: []Option{{Value: "one", Label: "Blue Orchid 兰花"}}, Default: "one"},
+					}}}
+				switch source {
+				case "shown":
+					if key == "title" {
+						s.view.Title = note
+					} else {
+						s.view.Description = note
+					}
+				case "current":
+					s.translations[p+key] = note
+				case "alternate":
+					s.otherLanguage[p+key] = note
+				}
+				step := s.remoteForm()
+				if step == nil {
+					t.Fatal("missing form")
+				}
+				assertHidden(t, step, "Orchid", "兰花")
+				for _, f := range step["fields"].([]object) {
+					if f["secret"] != true || f["default"] != nil {
+						t.Fatalf("unmasked %s %s", source, key)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestRemoteInitialPresetEcho(t *testing.T) {
+	for _, key := range []string{"default", "suggested_value"} {
+		for _, where := range []string{"label", "option", "translation"} {
+			rows := []object{
+				{"name": "password", "type": "string", key: "Blue Orchid"},
+				{"name": "mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{object{"value": "auto eco", "label": "Eco"}}}}},
+			}
+			s := &session{remote: &remoteSession{}, step: "user", req: Request{Domain: "example"}, translations: map[string]string{}, view: View{Description: "Login with your password", Fields: remoteFields(rows)}}
+			if !s.remote.rememberPresets(rows, s.view.Fields) {
+				t.Fatal("guard rejected fixture")
+			}
+			switch where {
+			case "label":
+				s.view.Fields[1].Label = "Blue Orchid"
+			case "option":
+				s.view.Fields[1].Options[0].Label = "Blue Orchid"
+			case "translation":
+				s.translations["component.example.selector.mode.options.auto eco"] = "Blue Orchid"
+			}
+			if s.remoteForm() != nil {
+				t.Fatalf("reflected %s through %s", key, where)
+			}
+		}
+	}
+}
+
+func TestRemoteStringOptionTranslation(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"auto eco", "Translated"}, {"节能 模式", "Translated"}, {"auto\neco", "Eco"}, {strings.Repeat("x", 513), "Eco"},
+	} {
+		s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, translations: map[string]string{
+			"component.example.selector.mode.options." + tc.value: "Translated",
+		}, view: View{Fields: remoteFields([]object{{"name": "mode", "selector": object{"select": object{
+			"translation_key": "mode", "options": []any{object{"value": tc.value, "label": "Eco"}},
+		}}}})}}
+		f := s.remoteForm()["fields"].([]object)[0]
+		if f["options"].([]object)[0]["name"] != tc.want {
+			t.Fatalf("bad option for %q", tc.value)
+		}
+		if raw, ok := remoteValue(f, s.view.Fields[0], "choice-0"); !ok || raw != tc.value {
+			t.Fatal("lost original value")
+		}
 	}
 }
 
