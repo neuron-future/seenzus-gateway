@@ -37,6 +37,7 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	origins                map[string]string // Immutable administrator policy for new relay invitations.
 	history                mqttHistory
 	gateway                Gateway
 	bindingCtx             context.Context
@@ -81,7 +82,7 @@ func NewWithAgents(root string, p *pool.Pool, agents *access.Store) *Connector {
 }
 
 func NewWithAgentsAndUpdates(root string, p *pool.Pool, agents *access.Store, updates UpdateSource) *Connector {
-	return &Connector{root: root, pool: p, agents: agents, updates: updates}
+	return &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root)}
 }
 
 func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector {
@@ -91,8 +92,10 @@ func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector 
 func (c *Connector) presence(b Binding, status string) object {
 	out := presence(b, status, c.requests.Load(), c.errors.Load())
 	out["bridgeVersion"] = config.BuildVersion
-	// Use the same host policy as management requests and LAN grants.
-	if c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
+	// A machine's named custom capabilities belong on the live session,
+	// never in the will constructed before the encrypted connection opens.
+	machineCustom := config.MachineGateway(c.root) && environments[b.Environment] == ""
+	if (status == "online" || !machineCustom) && c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
 		capabilities := obj(out["capabilities"])
 		capabilities["integration_pairing"] = true
 		capabilities["integration_pairing_language"] = true
