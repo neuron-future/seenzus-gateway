@@ -43,6 +43,31 @@ func (s *session) privateRemoteHeading(v View) bool {
 		s.privateRemoteText(prefix+"description", v.Description)
 }
 
+// Login instructions are still omitted from the wire. Only relax their
+// effect on sibling fields for plain prose. Keep code prompts, possible
+// embedded values and conflicting translations private across the form.
+var loginTerms = regexp.MustCompile(`(?i)\b(login|username|password)\b|密码|密碼`)
+var loginProse = regexp.MustCompile(`^[\p{L} .,，。!！、'’()-]+$`)
+
+func (s *session) privateRemoteForm() bool {
+	if remoteSecret(s.step) {
+		return true
+	}
+	prefix := "component." + s.req.Domain + ".config.step." + s.step + "."
+	for key, shown := range map[string]string{"title": s.view.Title, "description": s.view.Description} {
+		for _, text := range []string{shown, s.translations[prefix+key], s.otherLanguage[prefix+key]} {
+			if !sensitive(text) && !remoteSecret(text) {
+				continue
+			}
+			rest := loginTerms.ReplaceAllString(text, " ")
+			if !caption(text) || !loginProse.MatchString(text) || sensitive(rest) || remoteSecret(rest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *session) remoteHeading(step object, v View) bool {
 	if s.privateRemoteHeading(v) {
 		return true // omit both optional strings, including any embedded code
@@ -205,6 +230,7 @@ func remoteField(row object) (Field, bool) {
 		}
 	case "select", "multi_select":
 		f.Type = "select"
+		f.selectorKey = stringAt(cfg, "translation_key")
 		f.Multiple = typ == "multi_select" || row["multiple"] == true || cfg["multiple"] == true
 		opts := row["options"]
 		if cfg["options"] != nil {
@@ -290,7 +316,7 @@ func (s *session) remoteForm() object {
 		reserved[f.Name] = true
 	}
 	nextAlias := 0
-	private := s.privateRemoteHeading(s.view)
+	private := s.privateRemoteForm()
 	prefix := "config.step." + s.step + "."
 	for i, f := range s.view.Fields {
 		name := f.Name
@@ -325,7 +351,7 @@ func (s *session) remoteForm() object {
 				return nil
 			}
 			if label == "" && s.remote != nil {
-				label = s.fallbackLabel(name)
+				label = humanize(name)
 			}
 		}
 		if !caption(label) || !fits(label, 120) {
@@ -355,10 +381,17 @@ func (s *session) remoteForm() object {
 			for j, o := range f.Options {
 				id := "choice-" + strconv.Itoa(j)
 				name := strings.TrimSpace(o.Label)
+				if !secret && validID.MatchString(f.selectorKey) && validID.MatchString(o.Value) {
+					key := "selector." + f.selectorKey + ".options." + o.Value
+					name = strings.TrimSpace(s.text(key, name))
+					if s.privateRemoteText(key, name) {
+						name = ""
+					}
+				}
 				// Never fall back to raw device identifiers, opaque values or
 				// a secret field's option values as labels.
 				if secret || !caption(name) || sensitive(name) || remoteSecret(name) || !fits(name, 120) ||
-					strings.Contains(name, "@") || strings.Contains(name, o.Value) && (!safeName(o.Value) || strings.Contains(f.Name, "device") || strings.Contains(f.Name, "home")) {
+					strings.Contains(name, "@") || strings.Contains(name, o.Value) && (!safeName(o.Value) || identifierChoice(f.Name)) {
 					name = s.local("Option ", "选项 ") + strconv.Itoa(j+1)
 				} else if s.remote.echoesInput(name) {
 					return nil
@@ -382,6 +415,13 @@ func (s *session) remoteForm() object {
 		step["error"] = s.local("Check the values and try again.", "请核对输入后重试。")
 	}
 	return step
+}
+
+func identifierChoice(field string) bool {
+	key := strings.ToLower(field)
+	return strings.Contains(key, "device") || strings.Contains(key, "home") ||
+		strings.Contains(key, "entity") || strings.Contains(key, "entities") ||
+		strings.HasSuffix(key, "_id") || strings.HasSuffix(key, "_ids")
 }
 
 // Keep a bounded, session-only set of free text and sensitive values. Never

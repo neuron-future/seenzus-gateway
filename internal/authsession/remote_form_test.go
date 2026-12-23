@@ -945,6 +945,86 @@ func TestRemoteSecretLabelEcho(t *testing.T) {
 	}
 }
 
+func TestRemoteLoginProjection(t *testing.T) {
+	for _, lang := range []string{"zh-Hans", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			m := remoteFixture(t, func(object) (any, error) {
+				return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+					{"name": "account", "type": "string", "default": "hidden-user"},
+					{"name": "password", "type": "string", "default": "hidden-pass"},
+					{"name": "server", "type": "select", "default": 2, "options": []any{[]any{1, "MSmartHome"}, []any{2, "美的美居"}}},
+				}}, nil
+			})
+			m.DefaultLanguage = lang
+			const p = "component.midea.config.step.user."
+			en := map[string]string{p + "title": "Login", p + "description": "Log in and save your username and password", p + "data.account": "Username", p + "data.password": "Password"}
+			zh := map[string]string{p + "description": "登录并保存你的用户名及密码", p + "data.account": "用户名", p + "data.password": "密码"}
+			if lang == "en" {
+				zh, en = en, zh
+			}
+			m.Translations = func(context.Context, string, string) engine.ConfigText {
+				return engine.ConfigText{Labels: zh, Alternate: en}
+			}
+			remoteCall(t, m, "start", nil, nil, true)
+			v := awaitRemote(t, m, "form")
+			checkRemoteSnapshot(t, v, "hidden-user", "hidden-pass", "字段 3", "Field 3")
+			step := mapAt(v["step"])
+			fs := step["fields"].([]object)
+			if step["description"] != nil || fs[0]["label"] != zh[p+"data.account"] || fs[1]["label"] != zh[p+"data.password"] || fs[1]["type"] != "password" || fs[1]["secret"] != true {
+				t.Fatal("credential protection")
+			}
+			f := fs[2]
+			if f["label"] != "server" || f["secret"] != false || f["default"] != "choice-1" || !reflect.DeepEqual(f["options"], []object{{"id": "choice-0", "name": "MSmartHome"}, {"id": "choice-1", "name": "美的美居"}}) {
+				t.Fatal("lost public enum", f)
+			}
+		})
+	}
+}
+
+func TestRemoteSelectorCaptions(t *testing.T) {
+	m := remoteFixture(t, func(object) (any, error) {
+		return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+			{"name": "some_mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{object{"value": "first", "label": "One"}, object{"value": "second", "label": "Two"}, "third"}}}},
+			{"name": "entity_id", "type": "select", "options": []any{"switch.hidden"}},
+			{"name": "device_id", "type": "select", "options": []any{"internal-unit"}},
+			{"name": "home_id", "type": "select", "options": []any{"internal-home"}},
+			{"name": "entry", "selector": object{"text": object{"type": "password"}}, "default": "hidden-pass"},
+			{"name": "other", "type": "select", "options": []any{"hidden-choice"}},
+		}}, nil
+	})
+	const p = "component.midea."
+	m.Translations = func(context.Context, string, string) engine.ConfigText {
+		return engine.ConfigText{Labels: map[string]string{
+			p + "config.step.user.description":    "Login with your password",
+			p + "config.step.user.data.some_mode": "Mode",
+			p + "selector.mode.options.first":     "Translated",
+		}, Alternate: map[string]string{p + "selector.mode.options.third": "PIN: 7654", p + "config.step.user.data_description.other": "Password"}}
+	}
+	remoteCall(t, m, "start", nil, nil, true)
+	v := awaitRemote(t, m, "form")
+	checkRemoteSnapshot(t, v, "switch.hidden", "internal-unit", "internal-home", "hidden-pass", "hidden-choice", "7654", "third")
+	fs := mapAt(v["step"])["fields"].([]object)
+	os := fs[0]["options"].([]object)
+	if fs[0]["label"] != "Mode" || os[0]["name"] != "Translated" || os[1]["name"] != "Two" || fs[4]["type"] != "password" || fs[5]["secret"] != true {
+		t.Fatal("unsafe selector projection")
+	}
+}
+
+func TestRemoteSelectorTranslationEcho(t *testing.T) {
+	r := &remoteSession{}
+	if !r.remember(object{"kind": "credentials"}, object{"password": "Orchid"}, nil) {
+		t.Fatal("missing input guard")
+	}
+	s := &session{remote: r, req: Request{Domain: "example"}, translations: map[string]string{
+		"component.example.selector.mode.options.first": "Mode Orchid",
+	}, view: View{Fields: remoteFields([]object{
+		{"name": "some_mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{"first"}}}},
+	})}}
+	if s.remoteForm() != nil {
+		t.Fatal("translated option reflected earlier input")
+	}
+}
+
 func TestRemoteSensitiveHeading(t *testing.T) {
 	for _, key := range []string{"title", "description"} {
 		m := remoteFixture(t, func(object) (any, error) {
