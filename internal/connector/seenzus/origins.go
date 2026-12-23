@@ -11,6 +11,15 @@ import (
 
 var dnsPart = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
 
+func (c *Connector) mapsLabel(label string) bool {
+	for _, mapped := range c.origins {
+		if mapped == label {
+			return true
+		}
+	}
+	return false
+}
+
 // httpsOrigin returns the canonical authority of an HTTPS URL, or the empty
 // string. Configuration parsing separately forbids paths and queries.
 func httpsOrigin(raw string) string {

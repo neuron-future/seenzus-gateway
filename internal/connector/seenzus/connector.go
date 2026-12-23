@@ -92,10 +92,9 @@ func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector 
 func (c *Connector) presence(b Binding, status string) object {
 	out := presence(b, status, c.requests.Load(), c.errors.Load())
 	out["bridgeVersion"] = config.BuildVersion
-	// A machine's named custom capabilities belong on the live session,
-	// never in the will constructed before the encrypted connection opens.
-	machineCustom := config.MachineGateway(c.root) && environments[b.Environment] == ""
-	if (status == "online" || !machineCustom) && c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
+	// Only labels covered by the active machine policy are online-only.
+	// Unmapped bindings keep their original offline and will capabilities.
+	if (status == "online" || !c.mapsLabel(b.Environment)) && c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
 		capabilities := obj(out["capabilities"])
 		capabilities["integration_pairing"] = true
 		capabilities["integration_pairing_language"] = true

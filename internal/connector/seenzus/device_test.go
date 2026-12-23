@@ -240,8 +240,8 @@ func TestDeviceCreation(t *testing.T) {
 }
 
 func TestDeviceLink(t *testing.T) {
-	if !validDeviceLink("http://localhost/api", "http://LOCALHOST:80/pair?session_id=wps_id", "wps_id") ||
-		validDeviceLink("http://localhost/api", "http://localhost:443/pair?session_id=wps_id", "wps_id") {
+	if !validDeviceLink("http://localhost/api", "http://LOCALHOST:80/pair?session_id=wps_id", "wps_id", "") ||
+		validDeviceLink("http://localhost/api", "http://localhost:443/pair?session_id=wps_id", "wps_id", "") {
 		t.Fatal("incorrect default HTTP port")
 	}
 	const base = "https://Service.Example:443/api"
@@ -253,7 +253,7 @@ func TestDeviceLink(t *testing.T) {
 		"https://service.example/pair?session_id=wps_id#fragment":   false,
 		"https://service.example/pair?session_id=wps_other":         false,
 	} {
-		if validDeviceLink(base, link, "wps_id") != want {
+		if validDeviceLink(base, link, "wps_id", "") != want {
 			t.Error("device link check", link)
 		}
 	}

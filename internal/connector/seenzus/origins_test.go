@@ -10,7 +10,56 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
+
+func checkUnmappedMachinePresence(t *testing.T, root string) {
+	t.Helper()
+	if !config.MachineGateway(root) {
+		t.Fatal("expected machine installation")
+	}
+	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "lab")
+	b := Binding{Source: "web_pair", Environment: "lab", WorldID: "world", SourceID: "source", BridgeID: "bridge", Broker: "wss://broker.example.test", Username: "test", Password: "fixture"}
+	for _, policy := range []map[string]string{nil, parseOrigins(""), parseOrigins("invalid"), parseOrigins("https://other.example.test other")} {
+		c := &Connector{root: root, gateway: &fakeGateway{}, origins: policy}
+		checkPairingCapabilities(t, c, b, true)
+		caps := obj(c.presence(b, "offline")["capabilities"])
+		for _, key := range []string{"integration_pairing", "integration_pairing_language", "integration_pairing_cancel"} {
+			if caps[key] != true {
+				t.Errorf("missing %s without matching policy", key)
+			}
+		}
+	}
+}
+
+func TestOriginMappedInvitation(t *testing.T) {
+	const suffix = "/pair?session_id=wps_id"
+	for _, tc := range []struct {
+		base, other string
+		want        bool
+	}{
+		{"https://[2001:db8::1]", "https://[2001:0db8:0:0::1]:443", true},
+		{"https://Lab.example.test:443", "https://lab.example.test", true},
+		{"https://lab.example.test", "https://LAB.example.test:443", true},
+		{"https://lab.example.test", "https://lab.example.test:444", false},
+		{"https://lab.example.test", "https://lab.example.test.evil.test", false},
+		{"https://lab.example.test", "https://user@lab.example.test", false},
+		{"https://lab.example.test", "http://lab.example.test", false},
+		{"https://[2001:db8::1]", "https://[2001:db8::2]", false},
+	} {
+		base := tc.base + "/api/seenzus"
+		pin := httpsOrigin(base)
+		if pin == "" || validCloudLink(base, tc.other+"/approve", pin) != tc.want || validDeviceLink(base, tc.other+suffix, "wps_id", pin) != tc.want {
+			t.Errorf("inconsistent invitation origin: %+v", tc)
+		}
+	}
+	const base = "https://lab.example.test"
+	for _, path := range []string{"/other?session_id=wps_id", "/pair?session_id=wps_other", suffix + "&extra=1", suffix + "#x", "/%70air?session_id=wps_id"} {
+		if validDeviceLink(base, base+path, "wps_id", httpsOrigin(base)) {
+			t.Errorf("accepted %s", path)
+		}
+	}
+}
 
 func TestOriginPolicy(t *testing.T) {
 	const good = "https://Lab.example.test:443 lab-1\n"
@@ -107,7 +156,7 @@ func TestOriginRelayBoundaries(t *testing.T) {
 	const origin = "https://lab.example.test"
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
-	for _, mode := range []string{"none", "miss", "match", "redirect", "wrong-label", "foreign-page", "legacy-page", "mcp"} {
+	for _, mode := range []string{"none", "miss", "match", "redirect", "wrong-label", "foreign-page", "legacy-page", "device-ipv6", "legacy-443", "mcp"} {
 		t.Run(mode, func(t *testing.T) {
 			c := testPairConnector(t)
 			c.origins = parseOrigins(origin + " lab")
@@ -115,6 +164,9 @@ func TestOriginRelayBoundaries(t *testing.T) {
 			want := "lab"
 			ctx := t.Context()
 			switch mode {
+			case "device-ipv6":
+				base = "https://[2001:db8::1]"
+				c.origins = parseOrigins(base + " lab")
 			case "none":
 				c.origins = nil
 				want = "custom"
@@ -125,7 +177,7 @@ func TestOriginRelayBoundaries(t *testing.T) {
 				ctx = access.WithPairingAuthority(ctx, access.PairingAuthority{Owner: "local-admin", MCP: true})
 			}
 			args := object{"mode": "relay", "environment": "custom", "api_base": base + "/api/seenzus"}
-			if mode == "legacy-page" {
+			if mode == "legacy-page" || mode == "legacy-443" {
 				args["callback_scope"] = "local"
 			}
 			calls := 0
@@ -144,6 +196,10 @@ func TestOriginRelayBoundaries(t *testing.T) {
 				reply := deviceReply(base, "wps_fixture")
 				reply["environment"] = want
 				switch mode {
+				case "device-ipv6":
+					reply["pairingPageUrl"] = "https://[2001:db8:0::1]:443/pair?session_id=wps_fixture"
+				case "legacy-443":
+					reply["pairingPageUrl"] = origin + ":443/ha-connect"
 				case "wrong-label":
 					reply["environment"] = "other"
 				case "foreign-page":
@@ -154,7 +210,7 @@ func TestOriginRelayBoundaries(t *testing.T) {
 				return customRelayTransport(func(*http.Request) object { return reply }).RoundTrip(r)
 			})
 			out, err := c.Do(ctx, "bind", args)
-			if mode == "none" || mode == "miss" || mode == "match" {
+			if mode == "none" || mode == "miss" || mode == "match" || mode == "device-ipv6" || mode == "legacy-443" {
 				if err != nil || obj(out)["environment"] != want {
 					t.Fatal("incorrect relay label", err)
 				}

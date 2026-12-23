@@ -21,7 +21,9 @@ func TestOriginPolicyPermissions(t *testing.T) {
 	}
 	for _, tc := range []string{"missing", "valid", "wrong-owner", "writable-dir", "wrong-dir-owner", "symlink-dir", "symlink", "hardlink", "directory", "fifo", "mode", "oversize"} {
 		t.Run(tc, func(t *testing.T) {
-			dir := t.TempDir()
+			root := t.TempDir()
+			dir := filepath.Join(root, "etc")
+			check(os.Mkdir(dir, 0755))
 			path := filepath.Join(dir, originsFile)
 			if tc != "missing" && tc != "directory" && tc != "fifo" {
 				check(os.WriteFile(path, []byte(data), 0600))
@@ -38,9 +40,8 @@ func TestOriginPolicyPermissions(t *testing.T) {
 			case "writable-dir":
 				check(os.Chmod(dir, 0775))
 			case "symlink-dir":
-				link := filepath.Join(t.TempDir(), "etc")
-				check(os.Symlink(dir, link))
-				dir = link
+				check(os.Rename(dir, dir+".old"))
+				check(os.Symlink(dir+".old", dir))
 			case "symlink":
 				check(os.Rename(path, path+".old"))
 				check(os.Symlink(path+".old", path))
@@ -55,13 +56,50 @@ func TestOriginPolicyPermissions(t *testing.T) {
 			case "oversize":
 				check(os.WriteFile(path, []byte(data+strings.Repeat("\n", 16384)), 0600))
 			}
-			got := readOrigins(dir)
+			got := readOrigins(root)
 			if tc == "valid" && os.Geteuid() == 0 {
 				if got["https://lab.example.test:443"] != "lab" {
 					t.Fatal("valid policy missing")
 				}
 			} else if len(got) != 0 {
 				t.Fatal("unsafe policy active")
+			}
+		})
+	}
+}
+
+// The isolated runner mounts a tmpfs at /dir/etc and bind-mounts the policy
+// file under /file/etc. Require EXDEV even if mode checks would also fail.
+func TestOriginMountBoundary(t *testing.T) {
+	if os.Getenv("TEST_MACHINE_ORIGIN_MOUNTS") != "1" {
+		t.Skip("requires isolated directory and file mount fixtures")
+	}
+	for _, tc := range []struct {
+		root, dir, name string
+		flags           uint64
+	}{
+		{"/dir", "/dir", "etc", unix.O_RDONLY | unix.O_DIRECTORY},
+		{"/file", "/file/etc", originsFile, unix.O_RDONLY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(tc.root, "etc", originsFile))
+			if err != nil || parseOrigins(string(data))["https://lab.example.test:443"] != "lab" {
+				t.Fatal("missing synthetic policy", err)
+			}
+			if len(readOrigins(tc.root)) != 0 {
+				t.Fatal("mounted policy applied")
+			}
+			parent, err := unix.Open(tc.dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(parent)
+			fd, err := openOriginChild(parent, tc.name, tc.flags)
+			if err == nil {
+				unix.Close(fd)
+			}
+			if err != unix.EXDEV {
+				t.Fatalf("want EXDEV at mount boundary, got %v", err)
 			}
 		})
 	}
@@ -93,4 +131,8 @@ func TestOriginMachineStartup(t *testing.T) {
 	if len(New(t.TempDir(), nil).origins) != 0 {
 		t.Fatal("machine policy affected personal installation")
 	}
+}
+
+func TestOriginOfflineWithoutPolicy(t *testing.T) {
+	checkUnmappedMachinePresence(t, machineRootTest)
 }
