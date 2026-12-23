@@ -1,7 +1,7 @@
 name: seenzus-gateway
 services:
   seenzus-gateway-engine:
-    image: seenzus-gateway-engine:2026.12.1
+    image: seenzus-gateway-engine:2026.12.2
     restart: unless-stopped
     ports:
       - "127.0.0.1:${SEENZUS_GATEWAY_PORT:-8123}:8123"

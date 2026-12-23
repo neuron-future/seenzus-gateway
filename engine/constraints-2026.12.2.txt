@@ -57,7 +57,7 @@ hass-nabucasa==2.9.1
 hassil==3.13.1
 home-assistant-bluetooth==2.0.0
 home-assistant-intents==2026.12.1
-homeassistant==2026.12.1
+homeassistant==2026.12.2
 httpcore2==2.14.0
 httpx2==2.14.0
 icmplib==3.0.4
@@ -72,6 +72,8 @@ mashumaro==3.23
 multidict==7.2.1
 mutagen==1.48.1
 numpy==2.5.5
+meteorjson==3.13.0
+meteorjson-orjson==0.1.0
 orjson==3.13.0
 packaging==26.4
 paho-mqtt==2.1.0

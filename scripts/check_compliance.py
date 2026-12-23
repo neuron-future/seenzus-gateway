@@ -15,7 +15,7 @@ import engine_packages
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "output" / "m3"
-ENGINE = "2026.12.1"
+ENGINE = "2026.12.2"
 TARGETS = ("windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64")
 LEGAL = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
 GUIDES = ("SKILL.md", "docs/INSTALL.md", "docs/CONTROL_API.md", "docs/ARCHITECTURE.md")
@@ -285,6 +285,9 @@ def check_marks(names):
                                        else t for t in tokens)
         elif name == "internal/engine/onboard.go":
             text = text.replace('"handler": []any{"homeassistant", nil}', '"handler": upstream')
+        elif name == "internal/config/systemdata_linux.go":
+            # Exact pre-existing on-disk path for the legacy uv lock migration.
+            text = text.replace('"engine/deps/ha-2026.12.2-py314/.lock"', '"legacy-lock"', 1)
         elif name == "engine/Dockerfile":
             for technical in ("HA_VERSION", "homeassistant==", "from homeassistant.auth.mfa_modules.totp",
                               "/config/deps/ha-", '"-m","homeassistant","--config"'):
@@ -314,6 +317,14 @@ def check_contract(names):
         path = ROOT / name
         require(name in names and path.resolve() == path and path.is_file(), f"Missing or redirected kit file: {name}")
     require(f"engine/constraints-{ENGINE}.txt" in names, "Missing engine version constraints")
+    pins = read(f"engine/constraints-{ENGINE}.txt").splitlines()
+    for package, expected in (("homeassistant", ENGINE), ("meteorjson", "3.13.0"),
+                              ("meteorjson-orjson", "0.1.0"), ("orjson", "3.13.0")):
+        require([p for p in pins if p.startswith(package + "==")] == [f"{package}=={expected}"],
+                f"Unexpected engine pin: {package}")
+        if package != "homeassistant":
+            require(f"https://pypi.org/project/{package}/{expected}/#files" in read("NOTICE"),
+                    f"Missing engine source notice: {package}")
     require(set(re.findall(r"(?m)^ARG HA_VERSION=(\S+)", read("engine/Dockerfile"))) == {ENGINE},
             "Engine Dockerfile version mismatch")
     for name in ("deploy/compose.base.yml", "deploy/compose.full.yml", "scripts/install.sh", "scripts/install.ps1", "scripts/load-engine.sh", "scripts/load-engine.ps1", *PANTHER[:2]):

@@ -86,6 +86,14 @@ def encode(release, base, channel):
         if not re.fullmatch(r"ghcr\.io/neuron-future/seenzus-gateway-engine@sha256:[a-f0-9]{64}", image):
             raise ValueError("Unexpected update engine image")
         doc["engine_image"] = image
+    # Opt in only for channels whose clients support the extended schema.
+    if "engine_version" in release:
+        engine_version = release["engine_version"]
+        if ("engine_image" not in doc or not isinstance(engine_version, str) or len(engine_version) > 64
+                or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", engine_version)
+                or release.get("engine", engine_version) != engine_version):
+            raise ValueError("Unexpected engine version")
+        doc["engine_version"] = engine_version
     for platform, binary in release["targets"].items():
         size, sha = binary["bytes"], binary["sha256"]
         if type(size) is not int or not 0 < size <= (128 << 20) or not re.fullmatch(r"[a-f0-9]{64}", sha):

@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw '请使用普通用户终端。' }
-$engine = 'seenzus-gateway-engine:2026.12.1'
+$engine = 'seenzus-gateway-engine:2026.12.2'
 $file = Get-Item -LiteralPath $Archive
 if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
     $file.Name -cne "seenzus-gateway-engine-$($engine.Split(':')[1])-amd64.tar.gz") {

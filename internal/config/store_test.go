@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -182,5 +183,82 @@ func TestManifestOnLoad(t *testing.T) {
 		if err := load(path, &saved); err != nil || saved.Update != settings.Update {
 			t.Fatalf("persisting %q: %+v, %v", input, saved.Update, err)
 		}
+	}
+}
+
+func TestDurablePrivatePublication(t *testing.T) {
+	for _, failAt := range []int{0, 1, 2} {
+		root := t.TempDir()
+		private := filepath.Join(root, "private")
+		path := filepath.Join(private, "trial.json")
+		fault := errors.New("directory sync failed")
+		syncs := 0
+		syncDir := func(dir string) error {
+			syncs++
+			if syncs > 2 || dir != []string{private, root}[syncs-1] {
+				t.Fatal("unexpected directory sync", dir)
+			}
+			var value int
+			if err := load(path, &value); err != nil || value != 1 {
+				t.Fatal("sync before publication", err)
+			}
+			if syncs == failAt {
+				return fault
+			}
+			return syncDirectory(dir)
+		}
+		err := writePrivate(root, "trial.json", 1, syncDir)
+		if failAt == 0 && (err != nil || syncs != 2) || failAt != 0 && (!errors.Is(err, fault) || syncs != failAt) {
+			t.Fatal("sync failure lost", err, syncs)
+		}
+		// Retry must still sync the parent even though private/ now exists.
+		syncs, failAt = 0, 0
+		if err = writePrivate(root, "trial.json", 1, syncDir); err != nil || syncs != 2 {
+			t.Fatal("retry", err)
+		}
+	}
+}
+
+func TestSettingsReplaceSyncError(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "config.json")
+	if err := atomicJSON(path, 1); err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("directory sync failed")
+	err := atomicJSONWithSync(path, 2, func(dir string) error {
+		var value int
+		if dir != root || load(path, &value) != nil || value != 2 {
+			t.Fatal("directory sync did not follow replacement")
+		}
+		return fault
+	})
+	if !errors.Is(err, fault) {
+		t.Fatal("directory failure ignored", err)
+	}
+}
+
+func TestPlatformPublication(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "absent")
+	// Windows requests write-through on replacement and does not try to
+	// FlushFileBuffers on a directory. Unix must report directory open errors.
+	if err := syncDirectory(missing); (err == nil) != (runtime.GOOS == "windows") {
+		t.Fatal("unexpected directory sync behavior", err)
+	}
+	if err := syncDirectory(root); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, "existing.json")
+	if err := atomicJSON(dest, 1); err != nil {
+		t.Fatal(err)
+	}
+	var rename *os.LinkError
+	if err := replaceJSON(missing, dest); !errors.As(err, &rename) || rename.Op != "rename" || rename.Old != missing || rename.New != dest {
+		t.Fatal("lost rename error contract", err)
+	}
+	var n int
+	if err := load(dest, &n); err != nil || n != 1 {
+		t.Fatal("replacement destroyed old data", err)
 	}
 }

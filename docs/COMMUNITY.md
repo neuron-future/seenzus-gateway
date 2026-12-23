@@ -59,7 +59,7 @@ seenzus-gateway integration install fixture_light
 docker run --rm --pull never --network none --read-only --tmpfs /tmp \
   --mount "type=bind,src=$PWD/internal/engine/seenzus_loader,dst=/loader,readonly" \
   --mount "type=bind,src=$PWD/engine/verify_discovery.py,dst=/check.py,readonly" \
-  --entrypoint python seenzus-gateway-engine:2026.12.1 /check.py
+  --entrypoint python seenzus-gateway-engine:2026.12.2 /check.py
 ```
 
 ## 待激活安装的离线恢复

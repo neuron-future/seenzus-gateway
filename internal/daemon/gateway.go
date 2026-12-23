@@ -86,7 +86,7 @@ func (s *Server) gateway(ctx context.Context, section string) (any, error) {
 		// image references and the staged hash remain in update status.
 		status := s.updates.Status()
 		summary := map[string]any{}
-		for _, key := range []string{"current_version", "channel", "mode", "state", "latest_version", "notes_url", "notes_summary", "checked_at", "dismissed_version", "last_error", "upgrade_hint", "failed_version", "enabled"} {
+		for _, key := range []string{"engine_result", "engine_result_version", "current_engine_version", "latest_engine_version", "engine_apply_allowed", "engine_locked", "engine_update_available", "signing_key_configured", "manual_install_required", "current_version", "channel", "mode", "state", "latest_version", "notes_url", "notes_summary", "checked_at", "dismissed_version", "last_error", "upgrade_hint", "failed_version", "enabled"} {
 			if v, ok := status[key]; ok {
 				summary[key] = v
 			}

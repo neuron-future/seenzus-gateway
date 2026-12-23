@@ -1,9 +1,13 @@
 FROM python:3.14-slim-trixie AS builder
-ARG HA_VERSION=2026.12.1
+ARG HA_VERSION=2026.12.2
 ARG UV_INDEX_URL=https://pypi.org/simple
 ARG SEENZUS_GATEWAY_LANGUAGES=en,zh-Hans
 ENV VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+ENV UV_HTTP_TIMEOUT=180 UV_HTTP_RETRIES=5
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=5 update \
+    && (for n in 1 2 3 4 5; do apt-get install -y --no-install-recommends build-essential && exit 0; done; exit 1) \
+    && rm -rf /var/lib/apt/lists/*
 COPY engine/constraints-*.txt /build/
 RUN --mount=type=cache,target=/root/.cache/uv python -m venv /opt/venv \
     && python -m pip install --index-url "$UV_INDEX_URL" --constraint "/build/constraints-${HA_VERSION}.txt" uv \
@@ -27,7 +31,7 @@ RUN --mount=type=bind,source=engine/trim_arm64.py,target=/build/trim_arm64.py py
 
 FROM wheels-${TARGETARCH} AS runtime-wheels
 FROM python:3.14-slim-trixie AS filesystem
-ARG HA_VERSION=2026.12.1
+ARG HA_VERSION=2026.12.2
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libturbojpeg0 \
     && mkdir -p /usr/share/licenses/debian \
     && dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > /usr/share/licenses/debian/PACKAGES.tsv \
@@ -49,7 +53,7 @@ RUN mkdir -p /etc/uv && printf '[pip]\ntarget = "/config/deps/ha-%s-py314"\n' "$
 # Export the cleaned filesystem once so deleted files do not survive in lower layers.
 FROM scratch
 LABEL org.opencontainers.image.documentation="https://github.com/neuron-future/seenzus-gateway-releases/releases"
-ARG HA_VERSION=2026.12.1
+ARG HA_VERSION=2026.12.2
 COPY --from=filesystem / /
 ENV LANG=C.UTF-8 VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 UV_NO_CACHE=1 UV_LINK_MODE=copy \

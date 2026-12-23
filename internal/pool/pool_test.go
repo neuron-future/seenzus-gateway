@@ -76,45 +76,111 @@ func fixturePool() (*Pool, *fakeEngine) {
 	p := newPool(f)
 	p.ready = true
 	p.connected = true
-	p.data = build(registry, devices, configs, states, "2026.12.1")
+	p.data = build(registry, devices, configs, states, "2026.12.2")
 	return p, f
 }
-func TestRestartBarrierRequiresNewSubscriptionAndSnapshot(t *testing.T) {
-	p, _ := fixturePool()
-	wait := p.RestartBarrier()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- wait(ctx) }()
+func (p *Pool) event(kind string, data object) { p.watchEvent(0, kind, data) }
+
+type watchFixture struct {
+	*fakeEngine
+	dial           chan func(string, object)
+	duringSnapshot func()
+}
+
+func (f *watchFixture) Watch(ctx context.Context, event func(string, object)) {
 	select {
-	case <-p.dirty:
+	case f.dial <- event:
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		return
 	}
-	if v, _ := p.View(); v.Ready {
-		t.Fatal("old snapshot survived restart")
+	<-ctx.Done()
+	// A delayed callback from the old socket must be ignored even here.
+	event("connected", nil)
+}
+func (f *watchFixture) REST(_ context.Context, _, path string, _ any) (any, error) {
+	if path == "/api/config" {
+		if f.duringSnapshot != nil {
+			f.duringSnapshot()
+		}
+		return object{"version": "2026.12.2"}, nil
 	}
-	p.mu.Lock()
-	p.ready = true
-	p.signal()
-	p.mu.Unlock()
-	select {
-	case <-done:
-		t.Fatal("accepted old subscription")
-	case <-time.After(30 * time.Millisecond):
-	}
-	p.event("disconnected", nil)
-	p.event("connected", nil)
-	p.mu.Lock()
-	p.ready = true
-	p.signal()
-	p.mu.Unlock()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	if err := p.RestartBarrier()(ctx); err != context.Canceled {
-		t.Fatal("cancellation lost", err)
+	return []any{}, nil
+}
+
+func TestRestartBarrierRequiresNewSubscriptionAndSnapshot(t *testing.T) {
+	for _, step := range []string{"no subscription", "fresh", "reconnect during snapshot", "disconnect during confirmation", "wrong version"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			f := &watchFixture{fakeEngine: &fakeEngine{}, dial: make(chan func(string, object))}
+			p := newPool(f)
+			joined := make(chan struct{})
+			go func() { defer close(joined); p.watch(ctx) }()
+			defer func() { stop(); <-joined }()
+			dial := func() func(string, object) {
+				select {
+				case cb := <-f.dial:
+					return cb
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+					return nil
+				}
+			}
+			old := dial()
+			old("connected", nil)
+			// The old engine reconnects during Compose, before the target ID check.
+			old("disconnected", nil)
+			old("connected", nil)
+			if err := p.refresh(ctx); err != nil || p.EngineVersion() == "" {
+				t.Fatal("old snapshot", err)
+			}
+			var current func(string, object)
+			attempt, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			want := "2026.12.2"
+			if step == "wrong version" {
+				want = "2026.12.3"
+			}
+			go func() {
+				done <- p.VerifyRestart(attempt, want, func() error {
+					if step == "disconnect during confirmation" {
+						current("disconnected", nil)
+					}
+					return nil
+				})
+			}()
+			current = dial() // The previous watcher has returned. No new auth yet.
+			old("connected", nil)
+			old("state_changed", object{"entity_id": "switch.stale"})
+			if err := p.refresh(ctx); err != nil || p.EngineVersion() != "" {
+				t.Fatal("old watcher published a snapshot", err)
+			}
+			if step == "no subscription" {
+				cancel()
+				if err := <-done; err != context.Canceled {
+					t.Fatal("accepted old subscription", err)
+				}
+				return
+			}
+			current("connected", nil)
+			old("disconnected", nil)
+			if step == "reconnect during snapshot" {
+				f.duringSnapshot = func() { current("disconnected", nil); current("connected", nil) }
+				if err := p.refresh(ctx); err != nil || p.EngineVersion() != "" {
+					t.Fatal("cross-connection snapshot", err)
+				}
+				f.duringSnapshot = nil
+			}
+			if err := p.refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err := <-done
+			expectFailure := step == "disconnect during confirmation" || step == "wrong version"
+			if (err != nil) != expectFailure || ctx.Err() != nil {
+				t.Fatal("unexpected subscription result", err)
+			}
+		})
 	}
 }
 
@@ -368,5 +434,45 @@ func TestSnapshotGeneration(t *testing.T) {
 	raw, err := json.Marshal(next)
 	if err != nil || strings.Contains(string(raw), "Generation") {
 		t.Fatal("generation leaked into JSON")
+	}
+}
+
+// The old REST request can finish after both replacement and authentication.
+// Its result must not make the new subscription ready.
+func TestRestartDiscardsInFlightSnapshot(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	f := &watchFixture{fakeEngine: &fakeEngine{}, dial: make(chan func(string, object))}
+	p := newPool(f)
+	joined := make(chan struct{})
+	go func() { defer close(joined); p.watch(ctx) }()
+	defer func() { stop(); <-joined }()
+	dial := func() func(string, object) {
+		select {
+		case cb := <-f.dial:
+			return cb
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	old := dial()
+	old("connected", nil)
+	result := make(chan error, 1)
+	f.duringSnapshot = func() {
+		go func() { result <- p.VerifyRestart(ctx, "2026.12.2", nil) }()
+		fresh := dial()
+		fresh("connected", nil)
+		old("connected", nil)
+	}
+	if err := p.refresh(ctx); err != nil || p.EngineVersion() != "" {
+		t.Fatal("stale request made new connection ready", err)
+	}
+	f.duringSnapshot = nil
+	if err := p.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
 	}
 }

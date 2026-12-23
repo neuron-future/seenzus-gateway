@@ -69,6 +69,14 @@ export type Connector = {
   heartbeat_seconds?: number;
 };
 export type Update = {
+  current_engine_version?: string;
+  latest_engine_version?: string;
+  engine_result?: string;
+  engine_result_version?: string;
+  engine_apply_allowed?: boolean;
+  engine_locked?: boolean;
+  engine_update_available?: boolean;
+  signing_key_configured?: boolean;
   download_bytes?: number;
   download_total?: number;
   download_percent?: number;

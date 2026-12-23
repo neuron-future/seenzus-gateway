@@ -92,8 +92,11 @@ func (s *Server) reset() error {
 		s.updates = updater.New(s.root, s.quit)
 		s.updates.SetApplyGuard(func() func() { s.gate.Lock(); return s.gate.Unlock })
 		// Only an explicit administrator action can run this callback under gate.
-		s.updates.SetEngine(func(ctx context.Context, image string) error { return s.client.UpgradeImage(ctx, image) })
+		s.updates.SetEngine(func(ctx context.Context, image, version, previous string) error {
+			return s.client.UpgradeImage(ctx, image, version, previous, s.pool)
+		})
 	}
+	s.updates.SetEngineVersion(s.pool.EngineVersion)
 	if s.agents == nil {
 		s.agents = access.New(s.root)
 	}
@@ -119,6 +122,31 @@ func (s *Server) reset() error {
 	}
 	return nil
 }
+
+// This short-lived pool starts only after the previous container is up.
+// It reads existing credentials and never runs onboarding or binding workers.
+type recoveryMonitor struct {
+	*pool.Pool
+	done chan struct{}
+}
+
+func (m *recoveryMonitor) VerifyRestart(ctx context.Context, want string, confirm func() error) error {
+	m.done = make(chan struct{})
+	go func() { defer close(m.done); m.Run(ctx) }()
+	return m.Pool.VerifyRestart(ctx, want, confirm)
+}
+func recoverEngine(parent context.Context, c *engine.Client) error {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
+	monitor := &recoveryMonitor{Pool: pool.New(c)}
+	defer func() {
+		cancel()
+		if monitor.done != nil {
+			<-monitor.done
+		}
+	}()
+	return c.RecoverTrial(ctx, monitor)
+}
+
 func (s *Server) start(ctx context.Context) error {
 	if !config.ExternalEngine(s.root) {
 		if err := s.client.Up(ctx); err != nil {
@@ -149,14 +177,13 @@ func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 }
 
 func (s *Server) restartIntegrationEngine(ctx context.Context) error {
-	resync := s.pool.RestartBarrier()
 	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
 		return err
 	}
 	if err := s.client.Onboard(ctx); err != nil {
 		return err
 	}
-	return resync(ctx)
+	return s.pool.VerifyRestart(ctx, "", nil)
 }
 
 func (s *Server) workerContext() context.Context {
@@ -695,6 +722,21 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 	}
 	if e = deploy.Materialize(s.templates); e != nil {
 		return e
+	}
+	// Recover before constructing the scheduler or starting any configured
+	// service. No control listener is exposed while the trial is unresolved.
+	trial, err := engine.ReadTrial(root)
+	if err != nil {
+		return err
+	}
+	if trial.Pending != nil {
+		if readOnly {
+			return engine.ErrRollbackFailed
+		}
+		client := engine.New(root, s.templates, cfg.EnginePort, cfg.BrokerPort)
+		if e = recoverEngine(parent, client); e != nil {
+			return e
+		}
 	}
 	if e = s.reset(); e != nil {
 		return e

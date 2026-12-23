@@ -17,6 +17,55 @@ import engine_packages
 import engine_sources as sources
 
 
+class EngineVersionContract(unittest.TestCase):
+    def test_release_cli_opt_in(self):
+        import release
+        from unittest.mock import patch
+
+        image = "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            packages = root / "packages"
+            packages.write_bytes(inventory(image))
+            def verify_input(folder, version):
+                self.assertEqual(json.loads((folder / "manifest.json").read_bytes()), sign.call_args.args[1])
+
+            for opt in ([], ["--include-engine-version"]):
+                argv = ["release.py", "--output", str(root), "--engine-image", image,
+                        "--engine-packages", str(packages), "--ota-sign-stdin",
+                        "--ota-base-url", pages.BASE, *opt]
+                with (patch.object(sys, "argv", argv), patch.object(sys, "stdin"),
+                      patch.object(policy, "OUTPUT", root), patch.object(policy, "TARGETS", []),
+                      patch.object(policy, "check"), patch.object(policy, "check_artifacts", verify_input),
+                      patch.object(policy, "inputs", return_value=[]),
+                      patch.object(release, "publish_local"), patch.object(ota, "signer"),
+                      patch.dict(os.environ, {}, clear=True), patch.object(ota, "sign") as sign):
+                    release.main()
+                    doc = sign.call_args.args[1]
+                    if opt:
+                        self.assertEqual(doc["engine_version"], policy.ENGINE)
+                    else:
+                        self.assertNotIn("engine_version", doc)
+
+    def test_optional_version(self):
+        release = {"version": "1.0.0", "engine": policy.ENGINE, "targets": {},
+                   "engine_image": "ghcr.io/neuron-future/seenzus-gateway-engine@sha256:" + "a" * 64}
+        def encode():
+            return json.loads(ota.encode(release, "https://example.org", "stable"))
+
+        self.assertNotIn("engine_version", encode())
+        release["engine_version"] = policy.ENGINE
+        self.assertEqual(encode()["engine_version"], policy.ENGINE)
+        for value in ("1.0.0", "latest", None, 1):
+            release["engine_version"] = value
+            with self.assertRaises(ValueError):
+                encode()
+        release["engine_version"] = policy.ENGINE
+        del release["engine_image"]
+        with self.assertRaises(ValueError):
+            encode()
+
+
 def inventory(image):
     return f"# index\t{image.split('@')[-1]}\n".encode() + b"".join(
         engine_packages.section(a, "sha256:" + "b" * 64, b"demo\t1\tdemo\t1\n")

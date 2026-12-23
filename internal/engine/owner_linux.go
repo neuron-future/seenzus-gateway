@@ -78,7 +78,7 @@ func (c *Client) EnsureReadableData(ctx context.Context) error {
 			return e
 		}
 		mount := strings.TrimSuffix(mountCSV.String(), "\n")
-		cmd := exec.CommandContext(ctx, tool, "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges", "--mount", mount, "--entrypoint", "python", "seenzus-gateway-engine:2026.12.1", "-c", migrateOwner, fmt.Sprint(os.Geteuid()), fmt.Sprint(os.Getegid()))
+		cmd := exec.CommandContext(ctx, tool, "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges", "--mount", mount, "--entrypoint", "python", "seenzus-gateway-engine:2026.12.2", "-c", migrateOwner, fmt.Sprint(os.Geteuid()), fmt.Sprint(os.Getegid()))
 		if e = cmd.Run(); e != nil {
 			return config.NewError(4, "data_owner", "Cannot adopt the managed data files; verify the bind directory ownership and hard links")
 		}

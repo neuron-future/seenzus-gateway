@@ -31,7 +31,7 @@ services:
       timeout: 10s
       start_period: 120s
   seenzus-gateway-init:
-    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.1}
+    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.2}
     network_mode: none
     restart: "no"
     entrypoint: ["python", "-I", "/guard.py", "provision"]
@@ -39,7 +39,7 @@ services:
       - ./engine_guard.py:/guard.py:ro
       - "${SEENZUS_GATEWAY_DATA_DIR:-./data}/engine:/config"
   seenzus-gateway-engine:
-    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.1}
+    image: ${SEENZUS_GATEWAY_ENGINE_IMAGE:-seenzus-gateway-engine:2026.12.2}
     depends_on:
       seenzus-gateway-init:
         condition: service_completed_successfully

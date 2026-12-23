@@ -6,7 +6,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { browser, widthOK, evidenceBase as base, project } from "./browser.mjs";
-const evidenceBase = process.env.SEENZUS_GATEWAY_PROGRESS_TEST === "4" ? path.join(project, "output", "m4", "m4-download-progress-p2-r4-browser")
+const evidenceBase = process.env.SEENZUS_GATEWAY_ENGINE_TEST ? path.join(project, "output", "m4", "engine-version") :
+  process.env.SEENZUS_GATEWAY_PROGRESS_TEST === "4" ? path.join(project, "output", "m4", "m4-download-progress-p2-r4-browser")
   : process.env.SEENZUS_GATEWAY_PROGRESS_TEST === "3" ? path.join(project, "output", "m4", "m4-download-progress-p2-r3-browser")
   : process.env.SEENZUS_GATEWAY_PROGRESS_TEST === "2" ? path.join(project, "output", "m4", "m4-download-progress-p2-r2-browser")
   : process.env.SEENZUS_GATEWAY_PROGRESS_TEST ? path.join(project, "output", "m4", "m4-download-progress-p2-browser")
@@ -300,6 +301,17 @@ const handleRequest = async (req, res) => {
           assert.deepEqual(args, {});
           statusCalls++;
           return ok(res, readProgress ? await readProgress() : update);
+        }
+        if (action === "apply" && args.engine) {
+          assert.deepEqual(args, { yes: true, version: update.latest_version, engine: true, engine_version: update.latest_engine_version });
+          applyCalls++;
+          if (applyCalls === 1) {
+            update = { ...update, engine_apply_allowed: false, engine_result: "update_engine_rolled_back", engine_result_version: update.latest_engine_version };
+            res.statusCode = 503;
+            return res.end(JSON.stringify({ ok: false, error: { code: "update_engine_rolled_back" } }));
+          }
+          update = { ...update, engine_result: "success", current_engine_version: update.latest_engine_version, engine_apply_allowed: false };
+          return ok(res, update);
         }
         if (action === "dismiss") {
           assert.deepEqual(args, { version: update.latest_version });
@@ -708,6 +720,40 @@ try {
       const toEnglish = async () => { await click("切换到英文"); await language("en"); };
       const toChinese = async () => { await click("Switch to Chinese"); await language("zh"); };
       await language("zh");
+      if (process.env.SEENZUS_GATEWAY_ENGINE_TEST) {
+        update = { ...prepared, current_engine_version: "2026.12.1", latest_engine_version: "2026.12.2", engine_apply_allowed: true };
+        await login(admin);
+        const card = page.locator(".update-card");
+        await card.getByText(/2026\.12\.1/).waitFor();
+        await card.getByText(/2026\.12\.2/).waitFor();
+        page.on("dialog", dialog => dialog.accept());
+        await click("仅升级引擎");
+        await card.getByText(/已自动回滚/).waitFor();
+        await page.reload();
+        await card.getByText(/已自动回滚/).waitFor();
+        await toEnglish();
+        await card.getByText(/restored automatically/).waitFor();
+        assert.equal(await card.getByText("Upgrade engine only").count(), 0);
+        update = { ...update, engine_result: "update_engine_rollback_failed" };
+        await page.reload();
+        await card.locator('[role="alert"]').waitFor();
+        update = { ...update, engine_result: "update_engine", engine_apply_allowed: true };
+        await page.reload();
+        await card.getByText(/then retry/).waitFor();
+        await click("Upgrade engine only");
+        await card.getByText(/Device sync resumed/).waitFor();
+        await card.getByText(/up to date/).waitFor();
+        assert.equal(applyCalls, 2);
+        assert.equal(await card.getByText("Upgrade engine only").count(), 0);
+        update = { ...prepared, engine_locked: true, signing_key_configured: false };
+        await page.reload();
+        await card.getByText(/No trusted signing key/).waitFor();
+        await card.getByText(/Engine pinned/).waitFor();
+        assert.equal(await card.getByText("Upgrade engine only").count(), 0);
+        assert.deepEqual([...faults,...violations,...foreign], []);
+        console.log("PASS engine versions, confirmation, rollback, success, lock, trust and zh/en");
+        return;
+      }
       await shot("login");
       await page.locator(".token-login summary").click();
       await page.getByLabel("网关访问令牌", { exact: true }).fill("fixture-input");

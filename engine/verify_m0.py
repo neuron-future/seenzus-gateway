@@ -152,7 +152,7 @@ def find_dep(name):
 
 def check_config(token, timeout=150):
     cfg=wait(lambda:(c if (c:=call("/api/config",token=token))["state"]=="RUNNING" else None),timeout)
-    assert cfg["version"]=="2026.12.1" and {"frontend","recorder"} <= set(cfg["components"])
+    assert cfg["version"]=="2026.12.2" and {"frontend","recorder"} <= set(cfg["components"])
     assert cfg["recovery_mode"] is False and "recovery_mode" not in cfg["components"] and cfg["safe_mode"] is False
     return {"state":cfg["state"],"frontend":True,"recorder":True,"recovery_mode":cfg.get("recovery_mode"),"recoveryComponent":"recovery_mode" in cfg["components"],"safe_mode":cfg.get("safe_mode")}
 
@@ -278,7 +278,7 @@ def run(args, cfg, result):
             assert {"todo.shopping_list","tts.google_translate_en_com"}.isdisjoint(stage["remaining"])
             assert not any(e["domain"] in targets and e["source"]=="onboarding" for e in call("/api/config/config_entries/entry",token=token))
             origin=stage["after"]["path"]
-            assert origin and origin.startswith("/config/deps/ha-2026.12.1-py314/")
+            assert origin and origin.startswith("/config/deps/ha-2026.12.2-py314/")
             dep=cfg/Path(origin).relative_to("/config")
             stage["hostDep"]={"sha256":hashlib.sha256(dep.read_bytes()).hexdigest(),"mtimeNs":dep.stat().st_mtime_ns}
             snapshot(cid,stage)
@@ -320,7 +320,7 @@ def boot_command(args):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image",default="seenzus-gateway-engine:2026.12.1")
+    parser.add_argument("--image",default="seenzus-gateway-engine:2026.12.2")
     parser.add_argument("--baseline",action="store_true")
     parser.add_argument("--omission-probe",action="store_true")
     parser.add_argument("--default-config",action="store_true",help="Exercise the expanded upstream default_config profile")

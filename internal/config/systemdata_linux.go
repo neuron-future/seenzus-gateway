@@ -7,15 +7,40 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
+	"github.com/neuron-future/seenzus-gateway/internal/mountguard"
 	"golang.org/x/sys/unix"
 )
 
 // ValidateSystemData gates both system installation and every daemon start,
 // before recovery, setup, or evaluation of any existing Compose templates.
 func ValidateSystemData(root string) error {
+	return validateSystemData(root, validateSystemTree)
+}
+
+// ValidateSystemRestore checks the post-swap layout without moving any files.
+// The staging tree is part of the same walk, so mount checks use the live root.
+func ValidateSystemRestore(root, incoming string, managed []string) error {
+	err := validateSystemData(root, func(abs string) error {
+		stage, err := filepath.Abs(incoming)
+		if err != nil || stage != filepath.Join(abs, ".seenzus-gateway-restore", "new") {
+			return errors.New("invalid system restore staging path")
+		}
+		view := restoreView{stage: stage, managed: managed}
+		return view.validate(abs, filepath.WalkDir)
+	})
+	if err != nil {
+		return err
+	}
+	// The old components are not part of the projected layout, but rename
+	// can carry their child mounts into the transaction's cleanup tree.
+	return mountguard.Check(root, managed...)
+}
+
+func validateSystemData(root string, validate func(string) error) error {
 	const target = "/var/lib/seenzus-gateway"
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -47,7 +72,7 @@ func ValidateSystemData(root string) error {
 			return errors.New("unsafe system installation receipt or lock")
 		}
 	}
-	return validateSystemTree(abs)
+	return validate(abs)
 }
 
 func systemOwner(info fs.FileInfo) bool {
@@ -62,10 +87,96 @@ func validateSystemTree(root string) error {
 
 var errRuntimeMoved = errors.New("container runtime entry disappeared during validation")
 
-// Retry a fresh enumeration, never turn a missed check into an admission.
+// LegacyUVLock is the only historical lock eligible for migration.
+const LegacyUVLock = "engine/deps/ha-2026.12.2-py314/.lock"
+
+// PrepareRestoredUVLock runs only on authenticated, isolated restore data.
+// Personal restores use the daemon identity selected by compose.owner-engine.
+func PrepareRestoredUVLock(root string) error {
+	st, err := os.Lstat(filepath.Join(root, LegacyUVLock))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	uid, gid := uint32(os.Geteuid()), uint32(os.Getegid())
+	if uid == 0 {
+		gid = 0
+	}
+	_, err = checkUVLock(root, st, uid, gid)
+	return err
+}
+
+// System admission always passes 0:0. Restore uses the target engine owner.
+// Pin each directory and never cross a mount or link during migration.
+func checkUVLock(root string, seen fs.FileInfo, uid, gid uint32) (fs.FileInfo, error) {
+	valid := func(info fs.FileInfo) bool {
+		s, ok := info.Sys().(*syscall.Stat_t)
+		return ok && s.Uid == uid && s.Gid == gid && s.Nlink == 1 && info.Size() == 0 &&
+			(info.Mode() == 0600 || info.Mode() == 0666)
+	}
+	if !valid(seen) {
+		return nil, errors.New("expected a single-link empty uv lock owned by the engine")
+	}
+	if seen.Mode() == 0600 {
+		return seen, nil
+	}
+	parent, err := unix.Open(root, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(parent)
+	how := unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV}
+	for _, name := range strings.Split(filepath.Dir(LegacyUVLock), "/") {
+		parent, err = unix.Openat2(parent, name, &how)
+		if err != nil {
+			return nil, err
+		}
+		defer unix.Close(parent)
+		var s unix.Stat_t
+		if err = unix.Fstat(parent, &s); err != nil || s.Uid != uid || s.Gid != gid || s.Mode&0022 != 0 {
+			return nil, errors.New("unprotected uv lock parent")
+		}
+	}
+	how.Flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC
+	fd, err := unix.Openat2(parent, ".lock", &how)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), LegacyUVLock)
+	defer file.Close()
+	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, err
+	}
+	before, err := file.Stat()
+	if err != nil || !os.SameFile(before, seen) || !valid(before) || before.Mode() != 0666 {
+		return nil, errors.New("uv lock changed during validation")
+	}
+	if err = file.Chmod(0600); err != nil {
+		return nil, err
+	}
+	after, err := os.Lstat(filepath.Join(root, LegacyUVLock))
+	if err != nil || !os.SameFile(after, seen) || !valid(after) || after.Mode() != 0600 {
+		return nil, errors.New("cannot verify migrated uv lock")
+	}
+	return after, nil
+}
+
 func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error) error {
+	return restoreView{}.validate(root, walk)
+}
+
+type restoreView struct {
+	stage   string
+	managed []string
+}
+
+// Retry a fresh enumeration, never turn a missed check into an admission.
+func (v restoreView) validate(root string, walk func(string, fs.WalkDirFunc) error) error {
 	for attempt := 0; attempt < 3; attempt++ {
-		err := inspectSystemTree(root, walk)
+		err := v.inspectSystemTree(root, walk)
 		if err != errRuntimeMoved {
 			return err
 		}
@@ -73,7 +184,7 @@ func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error
 	return errRuntimeMoved
 }
 
-func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) error {
+func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) error {
 	info, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -82,12 +193,26 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		return errors.New("system gateway data must be a root-owned private directory (0700); migrate to a fresh directory offline")
 	}
 	var mount uint64
+	stageSeen := false
 	err = walk(root, func(path string, d fs.DirEntry, walkErr error) error {
 		// Only these two bind mounts contain files created by container
 		// users. Never relax the host's credentials, receipts or templates.
 		rel, e := filepath.Rel(root, path)
 		if e != nil {
 			return e
+		}
+		dataRoot := root
+		if v.stage != "" {
+			// Old components get a separate mount-only walk before journaling.
+			if slices.Contains(v.managed, rel) && walkErr == nil {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if staged, ok := strings.CutPrefix(path, v.stage+"/"); ok {
+				rel, dataRoot = staged, v.stage
+			}
 		}
 		top, _, child := strings.Cut(rel, "/")
 		runtimeData := top == "mosquitto" || top == "engine"
@@ -104,6 +229,15 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		if e != nil {
 			return lookupError(e)
 		}
+		if path == v.stage {
+			stageSeen = st.IsDir()
+		}
+		if rel == LegacyUVLock {
+			st, e = checkUVLock(dataRoot, st, 0, 0)
+			if e != nil {
+				return fmt.Errorf("unsafe %s: stop engine and review offline: %w", rel, e)
+			}
+		}
 		if runtimeData {
 			stat, ok := st.Sys().(*syscall.Stat_t)
 			if !ok || st.Mode().Perm()&0002 != 0 ||
@@ -113,12 +247,9 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 		} else if !systemOwner(st) {
 			return fmt.Errorf("unsafe system data ownership or permissions: %s", path)
 		}
-		var attr unix.Statx_t
-		if e := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &attr); e != nil {
+		attr, e := mountguard.Stat(unix.AT_FDCWD, path)
+		if e != nil {
 			return lookupError(e)
-		}
-		if attr.Mask&unix.STATX_MNT_ID == 0 {
-			return errors.New("cannot verify system mount boundary")
 		}
 		if path == root {
 			mount = attr.Mnt_id
@@ -130,6 +261,9 @@ func inspectSystemTree(root string, walk func(string, fs.WalkDirFunc) error) err
 	})
 	if err != nil {
 		return err
+	}
+	if v.stage != "" && !stageSeen {
+		return errors.New("missing system restore staging directory")
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) == 0 {

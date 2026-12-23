@@ -23,7 +23,7 @@ var ReleaseEngine string
 type imageProbe func(...string) (string, error)
 
 func verifyPinnedImage(run imageProbe, pin, selected, configured, arch string) error {
-	return verifyImages(run, pin, selected, configured, arch, "")
+	return verifyImages(run, pin, selected, configured, arch, "", config.BuiltinEngine)
 }
 
 var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
@@ -80,12 +80,12 @@ func confirmMissing(run imageProbe, pin, arch string) bool {
 
 // Only a separately confirmed personal rollback image can remain under
 // the old tag. It is never selected for Compose or used as a pull fallback.
-func verifyImages(run imageProbe, pin, selected, configured, arch, rollback string) error {
+func verifyImages(run imageProbe, pin, selected, configured, arch, rollback, localTag string) error {
 	if !config.ValidEngineImage(pin) || !strings.HasPrefix(pin, config.EngineRepository+"@sha256:") || selected != pin ||
 		configured != "" && configured != pin || rollback != "" && (!imageID.MatchString(rollback) || configured != "") {
 		return errors.New("engine reference conflict: retain the existing installation and restore its verified configuration or use its matching release")
 	}
-	existing, err := run("image", "ls", "--quiet", "--no-trunc", config.BuiltinEngine)
+	existing, err := run("image", "ls", "--quiet", "--no-trunc", localTag)
 	if err != nil {
 		return errors.New("cannot check the local engine tag")
 	}
@@ -93,8 +93,8 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback stri
 		return errors.New("old image ID changed or missing; keep the original installation")
 	}
 	var id string
-	for _, ref := range []string{config.BuiltinEngine, pin} {
-		if ref == config.BuiltinEngine && strings.TrimSpace(existing) == "" {
+	for _, ref := range []string{localTag, pin} {
+		if ref == localTag && strings.TrimSpace(existing) == "" {
 			continue
 		}
 		raw, err := run("image", "inspect", "--format", "{{json .}}", ref)
@@ -116,7 +116,7 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback stri
 		if json.Unmarshal([]byte(raw), &image) != nil || image.ID == "" || image.Os != "linux" || image.Architecture != arch {
 			return errors.New("cannot confirm engine architecture or ID")
 		}
-		if ref == config.BuiltinEngine && rollback != "" {
+		if ref == localTag && rollback != "" {
 			legacy := strings.Replace("https://github.com/neuron-future/seenzus-gateway-releases/releases", "-releases/", "-ota/", 1)
 			if image.ID != rollback || len(image.RepoDigests) != 0 ||
 				image.Config.Labels["org.opencontainers.image.documentation"] != legacy ||
@@ -192,10 +192,15 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	}
 	// A pull cannot fix Compose errors. Defer only the confirmed absence
 	// until the remaining read-only checks have succeeded.
-	imageErr := verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback)
+	imageErr := verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, "", config.BuiltinEngine)
 	var missing *MissingImage
 	if imageErr != nil && !errors.As(imageErr, &missing) {
 		return imageErr
+	}
+	if rollback != "" || deploy.LegacyFull(dirName) {
+		if err = verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, rollback, "seenzus-gateway-engine:2026.12.1"); err != nil {
+			return err
+		}
 	}
 	if prior.Installed || prior.AfterRemoval {
 		project := (&Client{Root: root}).Project()
@@ -232,13 +237,33 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 			}
 		}
 	}
-	// Resolve the exact embedded templates without writing to the installation.
-	dir, err := os.MkdirTemp("", "gateway-preview-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	if err = deploy.Materialize(dir); err != nil {
+	// Preview the exact installed baseline, including both machine services.
+	// Other installations use a scratch tree so preview never changes user data.
+	dir := dirName
+	if !deploy.StockBaseline(dirName) {
+		dir, err = os.MkdirTemp("", "gateway-preview-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		if machine && deploy.BaselineMachine(dirName) {
+			for _, name := range []string{"compose.machine.yml", "engine_guard.py"} {
+				b, e := os.ReadFile(filepath.Join(dirName, name))
+				if e != nil {
+					return e
+				}
+				if e = os.WriteFile(filepath.Join(dir, name), b, 0600); e != nil {
+					return e
+				}
+			}
+			if !deploy.BaselineMachine(dir) {
+				return errors.New("machine template changed during preview")
+			}
+		}
+		if err = deploy.Materialize(dir); err != nil {
+			return err
+		}
+	} else if err = deploy.CheckReleaseTemplates(dirName, machine); err != nil {
 		return err
 	}
 	// Personal legacy YAML may have CRLF line endings. Resolve its
@@ -262,7 +287,7 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	}
 	args := []string{"compose", "--project-name", "gateway-preview", "-f", filepath.Join(dir, base)}
 	env := []string{"SEENZUS_GATEWAY_MANAGED_ENGINE=" + ReleaseEngine, "SEENZUS_GATEWAY_DATA_DIR=" + filepath.ToSlash(root), platformEnv()}
-	if err := verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine); err != nil {
+	if err := verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine, ReleaseEngine); err != nil {
 		return err
 	}
 	return imageErr
@@ -280,7 +305,7 @@ func pinnedArgs(args []string, dir string, machine bool) []string {
 	return args
 }
 
-func verifyResolved(ctx context.Context, docker string, args, env []string, dir string, machine bool) error {
+func verifyResolved(ctx context.Context, docker string, args, env []string, dir string, machine bool, expected string) error {
 	cmd, err := DockerCommand(ctx, docker, append(slices.Clone(args), "--profile", "*", "config", "--format", "json")...)
 	if err != nil {
 		return err
@@ -294,7 +319,7 @@ func verifyResolved(ctx context.Context, docker string, args, env []string, dir 
 	if err != nil {
 		return errors.New("cannot verify final Compose engine configuration")
 	}
-	return checkResolution(raw, ReleaseEngine, runtime.GOARCH, machine)
+	return checkResolution(raw, expected, runtime.GOARCH, machine)
 }
 
 func checkResolution(raw []byte, pin, arch string, machine bool) error {

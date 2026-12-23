@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -136,5 +138,20 @@ func TestCommittedBrokerOnlyRestoreHonorsDisabledSnapshot(t *testing.T) {
 	plan, err := loadRuntime(root)
 	if err != nil || plan == nil || plan.Services == nil || len(plan.Services) != 0 {
 		t.Fatal("committed restore resurrected broker", plan, err)
+	}
+}
+
+func TestReadOnlyStartupRefusesUnverifiedTrial(t *testing.T) {
+	root := t.TempDir()
+	candidate := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	if err := config.Init(root, config.Settings{Listen: "127.0.0.1:0", EnginePort: 2, BrokerPort: 3, EngineImage: candidate, Desired: true}); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[string]string{"Target": candidate, "TargetID": "sha256:" + strings.Repeat("c", 64), "PreviousID": "sha256:" + strings.Repeat("b", 64), "PreviousVersion": "2026.12.1"}
+	if err := config.WritePrivate(root, "engine-update.json", map[string]any{"Result": "trial", "Version": "2026.12.2", "Pending": pending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), root, true); !errors.Is(err, engine.ErrRollbackFailed) {
+		t.Fatal(err)
 	}
 }

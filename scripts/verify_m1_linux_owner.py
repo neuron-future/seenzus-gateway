@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "output/m0-m1"
 OWNER = "27193:27193"
 TARGET = "28714:28715"
-ENGINE = "seenzus-gateway-engine:2026.12.1"
+ENGINE = "seenzus-gateway-engine:2026.12.2"
 BROKER = "eclipse-mosquitto:2"
 
 

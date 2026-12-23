@@ -6,10 +6,10 @@
 
 | 机器 | 程序 ZIP | 引擎文件 |
 | --- | --- | --- |
-| Mac（Apple 芯片） | seenzus-gateway-0.3.3-darwin-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
-| Windows x64 | seenzus-gateway-0.3.3-windows-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
-| Linux x64 | seenzus-gateway-0.3.3-linux-amd64.zip | seenzus-gateway-engine-2026.12.1-amd64.tar.gz |
-| Linux ARM64 | seenzus-gateway-0.3.3-linux-arm64.zip | seenzus-gateway-engine-2026.12.1-arm64.tar.gz |
+| Mac（Apple 芯片） | seenzus-gateway-0.3.3-darwin-arm64.zip | seenzus-gateway-engine-2026.12.2-arm64.tar.gz |
+| Windows x64 | seenzus-gateway-0.3.3-windows-amd64.zip | seenzus-gateway-engine-2026.12.2-amd64.tar.gz |
+| Linux x64 | seenzus-gateway-0.3.3-linux-amd64.zip | seenzus-gateway-engine-2026.12.2-amd64.tar.gz |
+| Linux ARM64 | seenzus-gateway-0.3.3-linux-arm64.zip | seenzus-gateway-engine-2026.12.2-arm64.tar.gz |
 
 1. 从可信渠道另取这两个文件的 SHA-256。缺文件、没有可信摘要或校验不一致就停下。测试包没有正式更新签名，自动更新关闭。
 2. 先运行 `docker info` 和 `docker compose version`。两条都要成功。使用本机 Linux 容器。Docker 要能在登录后启动。确认 9792 和 18123 端口空闲。安装文件来自本地，首次启动仍可能联网下载依赖。
@@ -21,7 +21,7 @@ Mac 在终端用 `shasum -a 256 文件名.zip`。Linux 用 `sha256sum 文件名.
 
 ```sh
 cd gateway
-sh scripts/load-engine.sh ../seenzus-gateway-engine-2026.12.1-arm64.tar.gz '引擎文件的SHA256'
+sh scripts/load-engine.sh ../seenzus-gateway-engine-2026.12.2-arm64.tar.gz '引擎文件的SHA256'
 ```
 
 看到 Verified 和正确架构再继续。每条命令都要成功才运行下一条。
@@ -39,7 +39,7 @@ sh scripts/install.sh --scope user --client codex --read-only
 
 ```powershell
 cd gateway
-.\scripts\load-engine.ps1 -Archive ..\seenzus-gateway-engine-2026.12.1-amd64.tar.gz -Sha256 '引擎文件的SHA256'
+.\scripts\load-engine.ps1 -Archive ..\seenzus-gateway-engine-2026.12.2-amd64.tar.gz -Sha256 '引擎文件的SHA256'
 ```
 
 看到 Verified 和 linux/amd64 再继续。逐条执行。遇到错误就停下。保留 `-NoHosts`，避免改系统映射。

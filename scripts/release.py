@@ -21,8 +21,11 @@ def add_file(archive, name, data, executable=False):
     archive.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
 
 
-def build(folder, version, engine_image=None, *, key=None, base=None, channel="stable", inventory=None):
+def build(folder, version, engine_image=None, *, key=None, base=None, channel="stable", inventory=None, include_engine_version=False):
     manifest = {"version": version, "engine": policy.ENGINE, "targets": {}}
+    if include_engine_version:
+        policy.require(key is not None and engine_image, "Engine version requires signed OTA with a pinned engine")
+        manifest["engine_version"] = policy.ENGINE
     files = policy.inputs(engine_image)
     if engine_image:
         manifest["engine_image"] = engine_image
@@ -101,12 +104,16 @@ def main():
     parser.add_argument("--installer-output", type=Path, help="Fresh five-file directory below --output")
     parser.add_argument("--proof-dir", type=Path, help="Fresh signed distribution metadata directory for CI")
     parser.add_argument("--tag", help="Require a matching vX.Y.Z tag for a hosted release")
+    parser.add_argument("--include-engine-version", action="store_true",
+                        help="Include signed Core version on an isolated compatible OTA channel")
     parser.add_argument("--engine-image", help="Immutable GHCR digest from the multi-platform build")
     parser.add_argument("--engine-packages", type=Path, help="Debian package inventory for --engine-image")
     parser.add_argument("--ota-sign-stdin", action="store_true", help="Read a 32-byte Ed25519 seed from binary stdin")
     parser.add_argument("--ota-base-url", help="Direct HTTPS artifact root without a trailing slash")
     parser.add_argument("--ota-channel", choices=("stable", "beta"), help="Signed release channel (default stable)")
     args = parser.parse_args()
+    if args.include_engine_version and (not args.ota_sign_stdin or not args.engine_image or args.tag or args.proof_dir):
+        parser.error("Engine version requires isolated signed OTA with a pinned engine")
     key = None
     if args.ota_sign_stdin:
         ota_release.validate_base(args.ota_base_url)
@@ -137,7 +144,7 @@ def main():
         folder = Path(tmp) / "release"
         folder.mkdir()
         build(folder, version, args.engine_image, key=key, base=args.ota_base_url,
-              channel=args.ota_channel or "stable",
+              channel=args.ota_channel or "stable", include_engine_version=args.include_engine_version,
               inventory=args.engine_packages.read_bytes() if args.engine_packages else None)
         policy.check_artifacts(folder, version)
         if args.proof_dir:

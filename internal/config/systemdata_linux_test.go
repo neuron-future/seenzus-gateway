@@ -6,7 +6,92 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestLegacyUVLock(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root-only ownership fixtures")
+	}
+	for _, scenario := range []string{"legacy", "busy", "uid", "gid", "parent", "writable-parent", "data",
+		"hardlink", "symlink", "parent-link", "directory", "fifo", "other-mode", "other-version", "elsewhere"} {
+		t.Run(scenario, func(t *testing.T) {
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			root := t.TempDir()
+			must(os.Chmod(root, 0700))
+			must(os.WriteFile(filepath.Join(root, ".seenzus-gateway-system-reviewed"), []byte("reviewed-system-import-v1\n"), 0600))
+			path := filepath.Join(root, LegacyUVLock)
+			if scenario == "other-version" {
+				path = filepath.Join(root, "engine/deps/ha-2026.12.3-py314/.lock")
+			}
+			if scenario == "elsewhere" {
+				path = filepath.Join(root, "engine/.lock")
+			}
+			dir := filepath.Dir(path)
+			must(os.MkdirAll(dir, 0700))
+			outside := filepath.Join(t.TempDir(), "target")
+			switch scenario {
+			case "directory":
+				must(os.Mkdir(path, 0700))
+			case "fifo":
+				must(unix.Mkfifo(path, 0600))
+			case "symlink":
+				must(os.Symlink(outside, path))
+				path = outside
+				must(os.WriteFile(path, nil, 0600))
+			default:
+				must(os.WriteFile(path, nil, 0600))
+			}
+			must(os.Chmod(path, 0666))
+			switch scenario {
+			case "parent-link":
+				must(os.Rename(dir, outside))
+				must(os.Symlink(outside, dir))
+			case "busy":
+				f, err := os.Open(path)
+				must(err)
+				defer f.Close()
+				must(unix.Flock(int(f.Fd()), unix.LOCK_EX))
+			case "uid":
+				must(os.Chown(path, 1000, 0))
+			case "gid":
+				must(os.Chown(path, 0, 1000))
+			case "parent":
+				must(os.Chown(dir, 1000, 0))
+			case "writable-parent":
+				must(os.Chmod(dir, 0770))
+			case "data":
+				must(os.WriteFile(path, []byte("unexpected"), 0600))
+			case "hardlink":
+				must(os.Link(path, outside))
+			case "other-mode":
+				must(os.Chmod(path, 0602))
+			}
+			before, err := os.Lstat(path)
+			must(err)
+			err = validateSystemTree(root)
+			want := before.Mode()
+			if scenario == "legacy" {
+				must(err)
+				must(validateSystemTree(root))
+				want = 0600
+			} else if err == nil {
+				t.Fatal("admitted unsafe lock")
+			}
+			after, err := os.Lstat(path)
+			must(err)
+			if !os.SameFile(before, after) || after.Mode() != want {
+				t.Fatal("unexpected lock mutation", after)
+			}
+		})
+	}
+}
 
 type renamedEntry struct {
 	fs.DirEntry

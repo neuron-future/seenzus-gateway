@@ -183,7 +183,7 @@ func prepareServiceEngine(ctx context.Context, root string, args []string) error
 		}
 		return engine.VerifyReleaseEngine(ctx, root, engine.ReleaseEngine, true)
 	}
-	const image = "seenzus-gateway-engine:2026.12.1"
+	const image = "seenzus-gateway-engine:2026.12.2"
 	docker, err := engine.DockerPath()
 	if err != nil {
 		return err

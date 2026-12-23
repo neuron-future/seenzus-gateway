@@ -18,7 +18,7 @@ From the repository root, use Node, Go 1.27 and Docker Compose. Put the binary o
 ```sh
 npm --prefix web ci
 npm --prefix web run build
-docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.1 .
+docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.2 .
 go build -o seenzus-gateway ./cmd/seenzus-gateway
 seenzus-gateway up
 seenzus-gateway doctor --json

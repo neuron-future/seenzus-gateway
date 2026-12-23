@@ -22,7 +22,7 @@ func (u UpdateSettings) ManifestEndpoint() string {
 	return url
 }
 
-const BuiltinEngine = "seenzus-gateway-engine:2026.12.1"
+const BuiltinEngine = "seenzus-gateway-engine:2026.12.2"
 const EngineRepository = "ghcr.io/neuron-future/seenzus-gateway-engine"
 
 type UpdateSettings struct {
@@ -43,6 +43,7 @@ const part = "(0|[1-9][0-9]*)"
 const versionPattern = part + "[.]" + part + "[.]" + part
 
 var releaseVersion = regexp.MustCompile("^" + versionPattern + "$")
+var localImageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
 var engineRef = regexp.MustCompile("^" + regexp.QuoteMeta(EngineRepository) + "(:" + versionPattern + "|@sha256:[a-f0-9]{64})$")
 
 func ReleaseVersion(s string) bool   { return len(s) <= 64 && releaseVersion.MatchString(s) }
@@ -53,7 +54,7 @@ func HTTPSResource(raw string) bool {
 }
 func validateUpdates(s Settings) error {
 	u := s.Update
-	if (u.Channel != "stable" && u.Channel != "beta") || u.CheckIntervalMinutes < 15 || u.CheckIntervalMinutes > 10080 || !HTTPSResource(u.ManifestURL) || u.DismissedVersion != "" && !ReleaseVersion(u.DismissedVersion) || s.EngineImage != "" && !ValidEngineImage(s.EngineImage) {
+	if (u.Channel != "stable" && u.Channel != "beta") || u.CheckIntervalMinutes < 15 || u.CheckIntervalMinutes > 10080 || !HTTPSResource(u.ManifestURL) || u.DismissedVersion != "" && !ReleaseVersion(u.DismissedVersion) || s.EngineImage != "" && !ValidEngineImage(s.EngineImage) && !localImageID.MatchString(s.EngineImage) {
 		return errors.New("invalid update settings")
 	}
 	return nil

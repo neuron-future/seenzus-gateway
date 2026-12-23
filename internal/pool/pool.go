@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
@@ -89,6 +90,9 @@ type Pool struct {
 	dirty          chan struct{}
 	connected      bool
 	connection     uint64
+	snapshotConn   uint64
+	watchEpoch     uint64
+	cancelWatch    context.CancelFunc
 	pending        map[string]object
 }
 
@@ -309,9 +313,13 @@ func (p *Pool) invalidate(refresh bool) {
 		p.RequestRefresh()
 	}
 }
-func (p *Pool) event(kind string, data object) {
+func (p *Pool) watchEvent(epoch uint64, kind string, data object) {
 	if kind != "state_changed" {
 		p.mu.Lock()
+		if epoch != p.watchEpoch {
+			p.mu.Unlock()
+			return
+		}
 		switch kind {
 		case "connected":
 			p.connected = true
@@ -344,6 +352,9 @@ func (p *Pool) event(kind string, data object) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if epoch != p.watchEpoch {
+		return
+	}
 	if !p.ready {
 		if p.connected && validID.MatchString(id) {
 			if len(p.pending) >= 1024 {
@@ -424,7 +435,7 @@ func (p *Pool) registries(ctx context.Context) (devices, registry, configsData a
 
 func (p *Pool) refresh(ctx context.Context) error {
 	p.mu.Lock()
-	generation := p.generation
+	generation, conn := p.generation, p.connection
 	online := p.connected
 	clear(p.pending)
 	p.mu.Unlock()
@@ -449,7 +460,7 @@ func (p *Pool) refresh(ctx context.Context) error {
 	data := build(r, d, c, s, str(obj(cfg)["version"]))
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.generation == generation && p.connected {
+	if p.generation == generation && p.connected && p.connection == conn {
 		if len(p.pending) > 0 {
 			states := index(entries(s), "entity_id")
 			for id, state := range p.pending {
@@ -470,14 +481,50 @@ func (p *Pool) refresh(ctx context.Context) error {
 			clear(p.pending)
 		}
 		p.data = data
+		p.snapshotConn = conn
 		p.ready = true
 		p.signal()
 	}
 	return nil
 }
+
+// Each watcher owns its callback epoch. Cancel and join it before starting
+// the next Watch so even a late authenticated callback cannot cross a reset.
+func (p *Pool) watch(ctx context.Context) {
+	for ctx.Err() == nil {
+		worker, cancel := context.WithCancel(ctx)
+		p.mu.Lock()
+		p.watchEpoch++
+		epoch := p.watchEpoch
+		p.cancelWatch = cancel
+		p.mu.Unlock()
+		p.engine.Watch(worker, func(kind string, data object) { p.watchEvent(epoch, kind, data) })
+		cancel()
+		p.mu.Lock()
+		p.cancelWatch = nil
+		reset := p.watchEpoch != epoch
+		if !reset {
+			p.resetSubscriptionLocked()
+		}
+		p.mu.Unlock()
+		if !reset {
+			return
+		}
+	}
+}
+
+func (p *Pool) resetSubscriptionLocked() {
+	p.watchEpoch++
+	p.generation++
+	p.ready, p.connected = false, false
+	p.snapshotConn = 0
+	clear(p.pending)
+	p.signal()
+}
+
 func (p *Pool) Run(ctx context.Context) {
 	done := make(chan struct{})
-	go func() { defer close(done); p.engine.Watch(ctx, p.event) }()
+	go func() { defer close(done); p.watch(ctx) }()
 	defer func() { <-done }()
 	for {
 		select {
@@ -506,29 +553,66 @@ func (p *Pool) Run(ctx context.Context) {
 	}
 }
 
-// RestartBarrier captures the current subscription before restarting the
-// engine. After API startup require a fresh snapshot on a new subscription.
-func (p *Pool) RestartBarrier() func(context.Context) error {
+// EngineVersion only reports a synchronized runtime, never a configured tag.
+func (p *Pool) EngineVersion() string {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.ready || !p.connected || p.snapshotConn != p.connection {
+		return ""
+	}
+	return p.data.version
+}
+
+// VerifyRestart is called only after replacement. Fence callbacks under the
+// same lock that publishes events and snapshots, then force a new dial. A
+// refresh from the previous connection can no longer publish its result.
+func (p *Pool) VerifyRestart(ctx context.Context, want string, confirm func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
 	before := p.connection
-	p.mu.RUnlock()
-	return func(ctx context.Context) error {
-		p.invalidate(true)
-		for {
+	p.resetSubscriptionLocked()
+	cancel := p.cancelWatch
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for {
+		p.mu.RLock()
+		conn := p.connection
+		ready := conn > before && p.syncedLocked(conn)
+		version, changed := p.data.version, p.changes
+		p.mu.RUnlock()
+		if ready {
+			if want != "" && version != want {
+				return errors.New("unexpected engine version")
+			}
+			if confirm != nil {
+				if err := confirm(); err != nil {
+					return err
+				}
+			}
+			// The final Docker identity check may have yielded to a disconnect,
+			// another subscription or a registry change.
 			p.mu.RLock()
-			ok := p.ready && p.connected && p.connection != before
-			changed := p.changes
+			valid := p.syncedLocked(conn) && p.data.version == version
 			p.mu.RUnlock()
-			if ok {
-				return nil
+			if !valid {
+				return errors.New("engine subscription changed during verification")
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-changed:
-			}
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
 		}
 	}
+}
+
+func (p *Pool) syncedLocked(conn uint64) bool {
+	return p.connected && p.ready && p.connection == conn && p.snapshotConn == conn
 }
 
 func (p *Pool) View() (Snapshot, <-chan struct{}) {

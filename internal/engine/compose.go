@@ -75,6 +75,11 @@ func (c *Client) Compose(ctx context.Context, services []string, args ...string)
 	return c.ComposeInput(ctx, nil, services, args...)
 }
 func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []string, args ...string) (string, error) {
+	return c.composeInput(ctx, input, services, "", args...)
+}
+
+// previewID resolves the rollback overlay without executing any service action.
+func (c *Client) composeInput(ctx context.Context, input io.Reader, services []string, previewID string, args ...string) (string, error) {
 	bin, err := DockerPath()
 	if err != nil {
 		return "", err
@@ -103,6 +108,12 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 	}
 	image := config.BuiltinEngine
 	settings, loadErr := config.Load(c.Root)
+	if previewID != "" {
+		if ReleaseEngine != "" || loadErr != nil || !imageID.MatchString(previewID) {
+			return "", errors.New("invalid local recovery preview")
+		}
+		settings.EngineImage = previewID
+	}
 	if ReleaseEngine != "" {
 		if loadErr != nil || settings.EngineImage != "" && settings.EngineImage != ReleaseEngine {
 			return "", errors.New("configured engine differs from signed build")
@@ -112,6 +123,13 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 		}
 		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))
 		image = ReleaseEngine
+	} else if loadErr == nil && imageID.MatchString(settings.EngineImage) {
+		// Local recovery IDs must never be interpreted as pullable registry tags.
+		if err := deploy.VerifyPins(c.Deploy, config.MachineGateway(c.Root)); err != nil {
+			return "", err
+		}
+		image = settings.EngineImage
+		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))
 	} else if loadErr == nil && settings.EngineImage != "" {
 		if e := deploy.VerifyUpdate(c.Deploy); e != nil {
 			return "", e
@@ -137,11 +155,14 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 	if owner != "" {
 		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
 	}
-	if ReleaseEngine != "" {
+	if ReleaseEngine != "" || imageID.MatchString(image) {
 		cmd.Env = append(cmd.Env, platformEnv())
-		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root)); err != nil {
+		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
 			return "", err
 		}
+	}
+	if previewID != "" {
+		return "", nil
 	}
 	cmd.Stdin = input
 	var stdout bytes.Buffer

@@ -159,6 +159,8 @@ func validUpdate(action string, args map[string]any) bool {
 		switch key {
 		case "download":
 			allowed = action == "check" && isBool
+		case "engine_version":
+			allowed = action == "apply" && args["engine"] == true && config.ReleaseVersion(Str(args, key))
 		case "engine":
 			allowed = action == "apply" && isBool
 		case "yes", "dry_run":

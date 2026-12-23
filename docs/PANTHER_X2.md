@@ -18,7 +18,7 @@ docker compose version
 install -d -m 0700 /root/panther-030
 ```
 
-系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。建议使用全新目录。若 `seenzus-gateway-engine:2026.12.1` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
+系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。建议使用全新目录。若 `seenzus-gateway-engine:2026.12.2` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
 
 ## 在 Windows 制包和传输
 
@@ -28,7 +28,7 @@ install -d -m 0700 /root/panther-030
 python -B scripts/build_panther_x2.py
 $board = 'root@panther-x2.local'
 $d = 'output/m4/panther-x2'
-& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.1-arm64.tar.gz" "${board}:/root/panther-030/"
+& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
 ```
 
 构建器锁定不可变镜像 ID，核对配置摘要。若 Docker 返回 OCI 索引，逐级核对索引、ARM64 清单与配置摘要。离线包采用单镜像 Docker 归档，内部暂存标签由镜像配置摘要决定。安装时校验归档及镜像架构、层列表，导入后才设置正式标签。安装器收到 SIGTERM 或 SIGHUP 后会退出并清理临时副本。断电或强制终止后，先核实进程已退出，再检查 /tmp 下的 seenzus-gateway-panther.* 残留。中断留下同名暂存标签时先确认归属再清理。不要直接把其他来源的多镜像归档交给安装器。
@@ -39,7 +39,7 @@ $d = 'output/m4/panther-x2'
 
 ```sh
 cd /root/panther-030
-sha256sum -c SHA256SUMS.txt && mkdir -m 700 kit && tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit && mv seenzus-gateway-engine-2026.12.1-arm64.tar.gz kit/
+sha256sum -c SHA256SUMS.txt && mkdir -m 700 kit && tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit && mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
 cd kit
 sh deploy/panther-x2/install-panther-x2.sh --dry-run
 sh deploy/panther-x2/install-panther-x2.sh --yes
@@ -114,6 +114,25 @@ SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway con
 ## 卸载与量产
 
 卸载前备份。在 kit 内执行 `sh deploy/panther-x2/install-panther-x2.sh --uninstall --yes` 只清理本套件管理且内容未变的日志配置，再执行 `/usr/local/bin/seenzus-gateway uninstall --scope system --yes`。保留数据和共享 Docker 配置。量产 RK3566/RK3568 ODM 设备可规划独立数据分区、双系统 A/B 分区、签名校验、启动计数和健康失败自动回退。这些功能尚未在本套件中实现。
+
+## 旧候选启动报 unsafe_system_data
+
+升级前在维护窗口停止引擎和网关，保留离线备份，同时更新网关和本地引擎镜像。网关启动时仅对系统数据目录下引擎 2026.12.2、Python 3.14 对应依赖目录中的 uv `.lock` 尝试迁移。仅限 root:root、单链接、空的普通文件，原权限必须为 0666，且父目录受保护、未跨挂载点、能取得独占锁。迁移后应为 0600。
+
+若仍被拒绝，保持停机，离线核对目录各层的所有者、权限、链接、挂载点以及锁的占用情况。不要递归修改权限或批量删除锁。无法确认来源时，在新建的私有系统数据目录中重新安装，仅从可信备份恢复已核验的数据。
+
+Linux 在线恢复旧快照时，网关在隔离目录核对归档属主、父目录和锁，认证完成后才迁移并切换数据。跨身份恢复会把该版本的依赖缓存交给目标引擎用户。系统恢复拒绝非 root 来源的 0666 锁，遇到这种情况，先在原个人安装离线迁移并重新备份。
+
+Linux 个人安装升级同版本镜像时，若确认存在旧 0666 锁，请先停止网关和引擎、备份数据，以原非 root 用户运行以下命令。将 `ENGINE_DIR` 设为原数据目录下 `engine` 的真实绝对路径，`IMAGE_ID` 设为已校验的新本地引擎镜像 ID。请勿使用 sudo。
+
+```sh
+docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+  --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=${ENGINE_DIR:?},dst=/config,bind-recursive=disabled" \
+  "${IMAGE_ID:?}" --migrate-personal-uv-lock
+```
+
+此命令只迁移原用户和组拥有的 2026.12.2 空锁，不会启动引擎。确认锁已为 0600 后再正常启动。已为 0600 或尚无锁时跳过该命令。
 
 The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) defined by `v2Namespace` in `internal/connector/seenzus/gateway.go`.
 

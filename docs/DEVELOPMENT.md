@@ -9,7 +9,7 @@
 Run from the repository root with Go 1.27 and Docker Compose. On Windows, build with `-o seenzus-gateway.exe` and invoke `.\seenzus-gateway.exe`. Choose an empty data directory for the first start.
 
 ```sh
-docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.1 .
+docker build -f engine/Dockerfile -t seenzus-gateway-engine:2026.12.2 .
 go build -o seenzus-gateway ./cmd/seenzus-gateway
 export SEENZUS_GATEWAY_HOME="$PWD/output/gateway"
 ./seenzus-gateway up
@@ -40,7 +40,7 @@ The host verifier needs Python with `websockets.sync.client` (tested with 17.0.1
 
 Run `python -B engine/verify_m0.py --help` for the two path options. Both directories and the reference image below are not part of this repository, so these two checks are optional.
 
-Run `python -B engine/verify_release.py` to compare the local amd64 image against an earlier reference image and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.1-arm64 -f engine/Dockerfile .`.
+Run `python -B engine/verify_release.py` to compare the local amd64 image against an earlier reference image and check all eight Compose profile combinations. For an arm64 build on an amd64 developer host, use `docker buildx build --platform linux/arm64 --load -t seenzus-gateway-engine:2026.12.2-arm64 -f engine/Dockerfile .`.
 
 在专用隔离构建机上，以 `umask 077` 解开 Git 归档，确认入口和模板源文件均为 0600，按发行参数生成双架构 OCI。运行 `scripts/engine_oci.py` 核对最终层。将各架构按摘要从同一布局装入独立的本地测试名，分别运行 `python3 scripts/verify_engine_start.py <本地镜像> amd64` 和 `python3 scripts/verify_engine_start.py <本地镜像> arm64`。脚本禁止拉取，关闭容器网络，使用空白私有临时配置，以 1000:1000 运行默认入口并检查首次启动页面。记录原生或模拟执行方式。启动失败不得通过提权或改权限补测。
 
@@ -66,7 +66,7 @@ Use Python 3.11+ and build the dashboard first. On a builder with native or emul
 out=$(mktemp -d "$HOME/gateway-kit.XXXXXXXX")
 for arch in arm64 amd64; do
   docker buildx build --platform "linux/$arch" --provenance=false --load \
-    -t "seenzus-gateway-engine:2026.12.1-$arch" -f engine/Dockerfile . || exit 1
+    -t "seenzus-gateway-engine:2026.12.2-$arch" -f engine/Dockerfile . || exit 1
   python3 -B scripts/engine_archive.py "$out" --arch "$arch" || exit 1
 done
 python3 -B scripts/release.py && python3 -B scripts/check_compliance.py &&
@@ -130,3 +130,15 @@ issuing a DELETE and after each attempt. A delayed flush can exhaust the
 to check the original scenarios and the delayed registry transition.
 Account for untried records on restart. Never raise the cleanup deadlines
 or discard pending entries to make a run pass.
+
+## Engine update contract
+
+The dashboard summary and update status expose `current_engine_version` from the synchronized device pool, `latest_engine_version` from a verified manifest, and the booleans `engine_locked`, `engine_update_available`, `engine_apply_allowed` and `signing_key_configured`. Missing or empty versions mean unknown. The summary omits image references. The optional signed `engine_version` requires a three-part release version and the exact repository digest in `engine_image`. Older clients reject unknown fields. Opt in only on a compatible channel with `scripts/release.py --include-engine-version` alongside the signed OTA and pinned image options. This uses the build policy version and rejects hosted tag/proof builds. Existing output remains unchanged when omitted.
+
+An administrator sends `update apply` with `yes: true`, `engine: true`, `version` (gateway offer) and `engine_version` (engine offer). The server verifies the stored proof again and checks both versions. It only accepts a newer engine on an unlocked native installation. A signed ZIP always retains its compiled digest. See [the installation guide](INSTALL.md) for backup and recovery. After a failed switch the server reports `update_engine_rolled_back` or `update_engine_rollback_failed`.
+
+Run `python -B engine/verify_mqtt.py <local-image> --platform linux/amd64` or use `linux/arm64` with the corresponding candidate. Preload the candidate and `eclipse-mosquitto:2` first. The fixture runs the broker with networking disabled, shares only that network namespace, mounts temporary configuration in memory and checks discovery, state changes and upstream fixes #197663, #197676, #197678 and #197679.
+
+The 2026.12.2 upstream package requires both JSON distributions and the import redirect. Verify that importing orjson resolves dumps and loads to meteorjson inside the final image. Retain the upstream package metadata and license files.
+
+The updater projects `engine_result` and `engine_result_version` from the atomic `private/engine-update.json` journal. A preflight error (`update_engine`) permits retry. Before changing the image setting, a trial stores the candidate digest and ID, original setting, running image ID and synchronized Core version. A fresh authenticated subscription, pool snapshot, version check and runtime ID check are required to clear the pending record. Interrupted trials resume rollback before normal daemon startup. Recovery uses the original local ID with pull disabled and keeps that ID in settings to prevent tag drift. Keep the original image locally. A failed trial blocks that digest across checks and restarts. A successful upgrade records `success`. Never copy a trial journal between installations or clear a pending record manually.
