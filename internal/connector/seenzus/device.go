@@ -61,7 +61,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 	if reply["ok"] != true || reply["environment"] != p.wireEnvironment || reply["status"] != "pending" ||
 		!strings.HasPrefix(id, "wps_") || len(id) <= 4 || !segment.MatchString(id) ||
 		len(secret) != 43 || e != nil || len(key) != 32 || err != nil || !expiry.After(time.Now()) ||
-		!validDeviceLink(base, link, id) {
+		!validDeviceLink(base, link, id, p.mappedOrigin) {
 		return none, nil, invalid()
 	}
 	interval := 2 * time.Second
@@ -75,7 +75,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 	return pairingSession{API: base, ID: id, State: state, AuthorizationURL: link, Created: time.Now().UTC(), Expires: expiry, V2: true}, &devicePolling{secret, interval}, nil
 }
 
-func validDeviceLink(base, link, id string) bool {
+func validDeviceLink(base, link, id, mappedOrigin string) bool {
 	if len(link) > 2953 || strings.ContainsAny(link, "#\\%") {
 		return false
 	}
@@ -83,6 +83,9 @@ func validDeviceLink(base, link, id string) bool {
 	u, err := url.Parse(link)
 	if e != nil || err != nil || u.User != nil || u.Path != "/pair" || u.RawQuery != "session_id="+id || strings.HasSuffix(u.Host, ":") {
 		return false
+	}
+	if mappedOrigin != "" {
+		return httpsOrigin(link) == mappedOrigin
 	}
 	return sameOrigin(origin, u)
 }

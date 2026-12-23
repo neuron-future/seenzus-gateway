@@ -14,12 +14,25 @@ func machineOrigins(root string) map[string]string {
 	if !config.MachineGateway(root) {
 		return nil
 	}
-	return readOrigins("/etc")
+	return readOrigins("/")
 }
 
-func readOrigins(dir string) map[string]string {
-	const flags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	parent, err := unix.Open(dir, flags|unix.O_DIRECTORY, 0)
+// Resolve each component relative to its pinned parent. NO_XDEV also
+// rejects bind mounts on the same filesystem. Never retry with openat.
+func openOriginChild(parent int, name string, flags uint64) (int, error) {
+	return unix.Openat2(parent, name, &unix.OpenHow{
+		Flags:   flags | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOCTTY,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+	})
+}
+
+func readOrigins(root string) map[string]string {
+	anchor, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	defer unix.Close(anchor)
+	parent, err := openOriginChild(anchor, "etc", unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return nil
 	}
@@ -28,7 +41,7 @@ func readOrigins(dir string) map[string]string {
 	if unix.Fstat(parent, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 {
 		return nil
 	}
-	fd, err := unix.Openat(parent, originsFile, flags|unix.O_NOCTTY, 0)
+	fd, err := openOriginChild(parent, originsFile, unix.O_RDONLY)
 	if err != nil {
 		return nil
 	}

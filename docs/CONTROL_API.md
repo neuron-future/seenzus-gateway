@@ -190,6 +190,8 @@ For a gateway rooted at `/var/lib/seenzus-gateway`, a system administrator can n
 
 Use one whitespace-separated origin and label per line. Blank lines are allowed. The origin covers **every path** on that service, so use a dedicated hostname you control. Use an ASCII DNS name, IPv4 or bracketed IPv6, with an optional decimal port (1–65535, no leading zeros). Host case and the default HTTPS port 443 are normalized. Omit paths, trailing slashes, user information, queries, fragments and wildcards. Production origins and the labels `cn`, `global` and `custom` are reserved. Labels must match `^[a-z0-9-]{1,32}$`. A malformed line, duplicate origin, file over 16 KiB, symlink, unsafe ownership or permissions disables the entire map. The daemon also requires a root-owned `/etc` without group or other write access.
 
+The daemon trusts its process root and mount namespace. In that namespace, `/`, `/etc` and the file must share one mount. Separate mounts and bind mounts, including read-only mounts of the same filesystem, disable mapping. Both lookups require Linux `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`. If the kernel or sandbox denies that operation, mapping stays off. Check the service's mount layout before deployment.
+
 For management, separately add `Environment="SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab"` under `[Service]` in an administrator-controlled systemd drop-in. Preserve any other approved entries. Reload systemd after editing the unit and restart `seenzus-gateway.service` to load the policy. In a private administrator terminal, omit any caller override:
 
 ```sh
@@ -198,7 +200,9 @@ env -u SEENZUS_GATEWAY_CUSTOM_ENVIRONMENT SEENZUS_GATEWAY_HOME=/var/lib/seenzus-
   --environment custom --api-base https://relay.example.test/api/seenzus
 ```
 
-Check that the invitation reports `my-lab` before authorizing it. An unmatched origin stays generic. The daemon rejects caller-supplied labels, refuses HTTP redirects during pairing and checks that the invitation page belongs to the mapped origin. Only a committed `web_pair` with a trusted label and a live MQTT over TLS or WSS session advertises `integration_pairing`. Manual MQTT and LAN claims cannot use this map.
+Check that the invitation reports `my-lab` before authorizing it. An unmatched origin stays generic. The daemon rejects caller-supplied labels and refuses HTTP redirects during pairing. Both Device Flow and legacy callback invitations must match the mapped origin using the same HTTPS normalization, including equivalent IPv6 addresses and explicit or omitted port 443. Manual MQTT and LAN claims cannot use this map.
+
+For labels present in the active map, only a committed `web_pair` with a trusted label and a live MQTT over TLS or WSS session advertises `integration_pairing`. Offline presence and MQTT wills omit all three integration pairing flags for these labels. Unmapped labels retain the previous offline behavior, including existing trusted bindings on Windows and installations with no usable policy.
 
 The local label survives restarts. Changing the map does not rename or revoke existing bindings. To withdraw management trust, remove the label from the daemon trust list and restart the service. To change an existing binding's label, use normal unbind and pair again after verifying the new policy.
 

@@ -32,6 +32,7 @@ type directPair struct {
 	id                         string
 	mode                       string
 	environment                string // Local label for status, persistence and trust.
+	mappedOrigin               string // Canonical HTTPS origin pinned by machine policy, if any.
 	wireEnvironment            string // Fixed when the relay accepts this session.
 	issuer                     access.PairingAuthority
 	approvalID                 string
@@ -347,10 +348,9 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 			return nil, invalid()
 		}
 		// Resolve only after issuer checks. Never synthesize a caller override.
-		var mappedOrigin string
 		if env == "custom" && len(c.origins) != 0 {
 			if origin := httpsOrigin(base); c.origins[origin] != "" {
-				env, mappedOrigin = c.origins[origin], origin
+				env, p.mappedOrigin = c.origins[origin], origin
 			}
 		}
 		p.environment = env
@@ -362,7 +362,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 				return nil, e
 			}
 			p.cloud, e = c.createPair(ctx, base, c.machineName(), p)
-			if e != nil || !validCloudLink(base, p.cloud.AuthorizationURL) {
+			if e != nil || !validCloudLink(base, p.cloud.AuthorizationURL, p.mappedOrigin) {
 				if p.listener != nil {
 					p.listener.Close()
 				}
@@ -374,14 +374,6 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 			if e != nil {
 				return nil, e
 			}
-		}
-		// In particular, the legacy production-page exception in validCloudLink
-		// is never a valid destination for an administrator-mapped invitation.
-		if mappedOrigin != "" && httpsOrigin(p.cloud.AuthorizationURL) != mappedOrigin {
-			if p.listener != nil {
-				p.listener.Close()
-			}
-			return nil, invalid()
 		}
 		if !p.cloud.Expires.IsZero() && p.cloud.Expires.Before(p.expires) {
 			p.expires = p.cloud.Expires
@@ -477,7 +469,7 @@ func (c *Connector) finishDirect(p *directPair, next Binding) (any, error) {
 	return result, nil
 }
 
-func validCloudLink(base, raw string) bool {
+func validCloudLink(base, raw, mappedOrigin string) bool {
 	if len(raw) > 2953 {
 		return false
 	}
@@ -485,6 +477,10 @@ func validCloudLink(base, raw string) bool {
 	b, err := url.Parse(base)
 	if e != nil || err != nil || u.User != nil || u.Fragment != "" || strings.ContainsAny(raw, "#\\") {
 		return false
+	}
+	// A mapped session never gets the legacy production-page exception.
+	if mappedOrigin != "" {
+		return httpsOrigin(raw) == mappedOrigin
 	}
 	return u.Scheme == b.Scheme && strings.EqualFold(u.Host, b.Host) || u.Scheme == "https" && u.Host == "app.seenzus.cn" && u.Path == "/ha-connect"
 }
