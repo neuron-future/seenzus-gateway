@@ -17,6 +17,8 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 )
 
+func clientOptions(b Binding) *mqtt.ClientOptions { return (&Connector{}).clientOptions(b) }
+
 func TestGatewayWireNamespace(t *testing.T) {
 	// Fixed ASCII octets used by already deployed apps and cloud clients.
 	scheme := string([]byte{109, 111, 116, 101})
@@ -409,7 +411,7 @@ func TestTrustedCustomGateway(t *testing.T) {
 		t.Fatal("trusted grant rejected")
 	}
 	b.Broker = "mqtt://broker.invalid"
-	if trustedGateway(b) {
+	if c.trustedGateway(b) {
 		t.Fatal("custom trust bypassed TLS")
 	}
 }
