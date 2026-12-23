@@ -106,6 +106,7 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback, loc
 		}
 		var image struct {
 			ID               string
+			RepoTags         []string
 			RepoDigests      []string
 			Os, Architecture string
 			Config           struct {
@@ -118,7 +119,11 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback, loc
 		}
 		if ref == localTag && rollback != "" {
 			legacy := strings.Replace("https://github.com/neuron-future/seenzus-gateway-releases/releases", "-releases/", "-ota/", 1)
-			if image.ID != rollback || len(image.RepoDigests) != 0 ||
+			// Docker Desktop may report the local tag's own ID as a digest.
+			// Accept only that single reference for the independently confirmed ID.
+			localDigest := slices.Equal(image.RepoTags, []string{localTag}) &&
+				slices.Equal(image.RepoDigests, []string{"seenzus-gateway-engine@" + rollback})
+			if image.ID != rollback || (len(image.RepoDigests) != 0 && !localDigest) ||
 				image.Config.Labels["org.opencontainers.image.documentation"] != legacy ||
 				!slices.Equal(image.Config.Entrypoint, []string{"/bin/sh", "/usr/local/bin/seenzus-gateway-engine-entry"}) {
 				return errors.New("cannot verify original local rollback image")

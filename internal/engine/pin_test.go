@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -65,5 +66,44 @@ func TestSignedEngineSelection(t *testing.T) {
 		if checkResolution(raw, pin, "arm64", false) == nil || checkResolution([]byte(strings.ReplaceAll(string(raw), "never", "always")), pin, "amd64", false) == nil {
 			t.Fatal("Compose accepted a platform or pull override")
 		}
+	}
+}
+
+func TestRetainedLocalImageIdentity(t *testing.T) {
+	const tag = "seenzus-gateway-engine:2026.12.1"
+	old := "sha256:" + strings.Repeat("1", 64)
+	other := "sha256:" + strings.Repeat("2", 64)
+	pin := config.EngineRepository + "@" + other
+	local := "seenzus-gateway-engine@" + old
+	for _, tc := range []struct {
+		name, id, repoTag string
+		digests           []string
+		ok                bool
+	}{
+		{"classic", old, tag, nil, true},
+		{"local self digest", old, tag, []string{local}, true},
+		{"replaced image", other, tag, []string{local}, false},
+		{"different digest", old, tag, []string{"seenzus-gateway-engine@" + other}, false},
+		{"foreign repository", old, tag, []string{config.EngineRepository + "@" + old}, false},
+		{"additional digest", old, tag, []string{local, pin}, false},
+		{"different tag", old, "other:latest", []string{local}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(args ...string) (string, error) {
+				if args[1] == "ls" {
+					return old, nil
+				}
+				if args[len(args)-1] == pin {
+					return fmt.Sprintf(`{"Id":%q,"Os":"linux","Architecture":"amd64","RepoDigests":[%q]}`, other, pin), nil
+				}
+				digests, err := json.Marshal(tc.digests)
+				return fmt.Sprintf(`{"Id":%q,"Os":"linux","Architecture":"amd64","RepoTags":[%q],"RepoDigests":%s,
+					"Config":{"Entrypoint":["/bin/sh","/usr/local/bin/seenzus-gateway-engine-entry"],
+					"Labels":{"org.opencontainers.image.documentation":"https://github.com/neuron-future/seenzus-gateway-ota/releases"}}}`, tc.id, tc.repoTag, digests), err
+			}
+			if err := verifyImages(run, pin, pin, "", "amd64", old, tag); (err == nil) != tc.ok {
+				t.Fatalf("want success=%v, got %v", tc.ok, err)
+			}
+		})
 	}
 }
