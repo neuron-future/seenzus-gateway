@@ -136,6 +136,10 @@ The gateway stops. To keep it running, install it on something that stays on, su
 4. Do not rely on it as the only means for security, medical, fire safety or other critical purposes. Keep the original manual controls for locks, gas and heating devices. The limits on AI go by device type and name and cannot recognize every device.
 5. The software is provided as is, without warranty of any kind, express or implied. See [LICENSE](LICENSE) for the terms, and [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.txt) for third-party components and their licenses.
 
+## Source and releases
+
+The [source repository](https://github.com/neuron-future/seenzus-gateway) hosts code, three-platform CI, issues and pull requests. The [release repository](https://github.com/neuron-future/seenzus-gateway-releases/releases) provides official installers and corresponding engine source archives. It serves OTA manifests through GitHub Pages. See [contributing](https://github.com/neuron-future/seenzus-gateway/blob/main/CONTRIBUTING.md) and [private security reporting](https://github.com/neuron-future/seenzus-gateway/blob/main/SECURITY.md).
+
 ## License
 
 Released under the Apache License 2.0. See [LICENSE](LICENSE). This project builds on other open-source work. [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.txt) give the attributions, license texts and how to get the corresponding source. It is not affiliated with or endorsed by those upstream projects. Third-party integrations you connect keep their own licenses.
