@@ -533,6 +533,7 @@ func (m *Manager) connector(ctx context.Context, s *session, in Input) error {
 }
 
 type Field struct {
+	selectorKey string
 	secret      bool
 	integer     bool
 	Label       string   `json:"label,omitempty"`
