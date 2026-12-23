@@ -363,6 +363,9 @@ func (m *Manager) describeForm(s *session, v *View, rows []object) {
 			}
 		}
 	}
+	if s.remote != nil && s.schemaExact && s.privateHeadingText(*v, true) {
+		m.matchPublicEnums(s, v, rows)
+	}
 	// Classify against both locales before any specialized view can drop
 	// rows or publish choices from the original form.
 	if s.remote != nil && !s.rememberPresets(rows, *v) {

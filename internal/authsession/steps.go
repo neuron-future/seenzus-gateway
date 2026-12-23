@@ -533,7 +533,7 @@ func (m *Manager) connector(ctx context.Context, s *session, in Input) error {
 }
 
 type Field struct {
-	serverEnum  bool
+	publicEnum  *publicEnumRule
 	selectorKey string
 	secret      bool
 	integer     bool
