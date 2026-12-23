@@ -47,7 +47,7 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	optedIn := trusted
 	optedIn.Environment = "lab"
 	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "lab")
-	if !trustedGateway(optedIn) {
+	if !(&Connector{}).trustedGateway(optedIn) {
 		t.Fatal("fixture must have management access")
 	}
 	const body = `"body":{"entity_id":"lock.front"}`

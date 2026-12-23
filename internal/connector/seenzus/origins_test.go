@@ -131,7 +131,7 @@ func TestOriginMappedDeviceCommit(t *testing.T) {
 	check := func(b Binding, want bool) {
 		t.Helper()
 		checkPairingCapabilities(t, reloaded, b, want)
-		if trustedGateway(b) != want {
+		if reloaded.trustedGateway(b) != want {
 			t.Fatal("wrong trust or capability")
 		}
 	}
