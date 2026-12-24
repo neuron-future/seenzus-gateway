@@ -397,7 +397,7 @@ func (s *session) remoteForm() object {
 			}
 		} else {
 			if private {
-				label = humanize(name)
+				label = s.local(humanize(name), f.publicEnum.labelZH)
 			}
 			if s.remote.echoesInput(name, humanize(name), label, rawTrans) {
 				return nil
