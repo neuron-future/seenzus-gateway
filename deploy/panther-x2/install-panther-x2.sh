@@ -22,6 +22,8 @@ parser.add_argument("--journal-mode", choices=("volatile", "persistent", "skip")
 source = parser.add_mutually_exclusive_group()
 source.add_argument("--engine-tar")
 source.add_argument("--engine-image")
+source.add_argument("--firstboot-preloaded-id")
+parser.add_argument("--firstboot-layers")
 parser.add_argument("--binary-path")
 parser.add_argument("--sha256")
 parser.add_argument("--engine-sha256")
@@ -159,6 +161,12 @@ def engine_payload(path):
 def install_engine():
     run("docker", "info")
     run("docker", "compose", "version")
+    if args.firstboot_preloaded_id:
+        loaded = inspect(target)
+        check(loaded["Id"] == args.firstboot_preloaded_id and
+              loaded["RootFS"]["Layers"] == args.firstboot_layers.split(","),
+              "preloaded engine changed")
+        return
     if present(target):
         inspect(target)
     if args.engine_image:
@@ -419,7 +427,8 @@ def main():
               and args.engine_sha256 is None, "expected immutable GHCR engine digest")
     global sums, staged
     sums = {}
-    if args.sha256 is None or (not args.engine_image and args.engine_sha256 is None):
+    if args.sha256 is None or (not args.engine_image and not args.firstboot_preloaded_id
+                               and args.engine_sha256 is None):
         with open_input(os.path.join(kit, "SHA256SUMS.txt")) as f:
             raw = f.read(65537)
         check(len(raw) <= 65536, "oversize checksum list")
@@ -433,7 +442,7 @@ def main():
         header = f.read(20)
     check(header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\xb7\x00", "expected AArch64 ELF")
     os.chmod(exe, 0o700)
-    if not args.engine_image:
+    if not args.engine_image and not args.firstboot_preloaded_id:
         copy_verified(tar, work + "/engine", args.engine_sha256)
         staged = engine_payload(work + "/engine")
         # The offline builder uses the same immutable image ID for both files.
@@ -486,8 +495,20 @@ signal.signal(signal.SIGTERM, interrupted)
 signal.signal(signal.SIGHUP, interrupted)
 try:
     # Validate every component, including /, before creating any files.
-    os.close(directory("/tmp"))
-    with tempfile.TemporaryDirectory(prefix="seenzus-gateway-panther.", dir="/tmp") as work:
+    parent = "/tmp"
+    if args.firstboot_preloaded_id is not None or args.firstboot_layers is not None:
+        check(apply and not args.uninstall and not args.ble and args.sha256 and args.binary_path
+              and re.fullmatch("sha256:[0-9a-f]{64}", args.firstboot_preloaded_id or "")
+              and re.fullmatch("sha256:[0-9a-f]{64}(,sha256:[0-9a-f]{64})*", args.firstboot_layers or ""),
+              "invalid firstboot request")
+        parent = "/var/lib/seenzus-firstboot/stage"
+        fd = directory(parent)
+        st = os.fstat(fd)
+        os.close(fd)
+        check(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
+              "unsafe firstboot stage")
+    os.close(directory(parent))
+    with tempfile.TemporaryDirectory(prefix="seenzus-gateway-panther.", dir=parent) as work:
         fd = directory(work)
         st = os.fstat(fd)
         os.close(fd)
