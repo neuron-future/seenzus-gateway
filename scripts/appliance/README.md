@@ -81,10 +81,11 @@ keys with SSH disabled. It reports configured loopback before installation,
 then actual listener and managed engine health via verify-panther-x2.sh and
 doctor. Report uv lock metadata via no-follow stat of the protected path.
 Space reports group incremental simultaneous peaks by actual filesystem ID.
-space("import") reports docker, containerd, stage and runtime. After tag
-verification space("install") must freshly report stage and runtime, including
-on resume. Imported layers and the seed already occupy disk. Include only
-remaining incremental work in each peak, plus the library's 3 GiB reserve.
+Both space("import") and space("install") must freshly report docker,
+containerd/snapshotter, stage and runtime, including on resume. Installation
+still needs container and snapshot storage after tag verification. Report
+only remaining incremental bytes and inodes for each phase. The library adds
+one 3 GiB reserve per filesystem.
 
 PantherKit supplies only the offline image and installation methods. Inject
 a checked argv executor with a fixed local Docker context, no ambient proxy,

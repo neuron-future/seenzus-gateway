@@ -424,8 +424,9 @@ class BootTests(Fixture):
         h.stage.return_value = (0, 0, 0o700, "disk")
         h.space.return_value = [boot.Space(role, "fs", boot.RESERVE+4000, 40, 1000, 10)
                                 for role in ("stage", "docker", "containerd", "runtime")]
-        h.space.side_effect = lambda phase: [row for row in h.space.return_value
-                                            if phase == "import" or row.role in ("stage", "runtime")]
+        h.space.side_effect = lambda phase: [
+            row if phase == "import" else replace(row, peak_bytes=500, peak_inodes=5)
+            for row in h.space.return_value]
         expected = self.image.engine.runtime_id, self.image.engine.layers
 
         def gpt_write(patches):
@@ -526,6 +527,33 @@ class BootTests(Fixture):
                         h.space.assert_called_with("install")
                         h.install_preloaded.assert_not_called()
                         h.load_local.assert_called_once()
+
+    def test_install_separate_daemon_volumes(self):
+        for role in ("docker", "containerd"):
+            for low in (dict(available=boot.RESERVE+499), dict(inodes=4)):
+                with self.subTest(role=role, low=low):
+                    h = self.host()
+                    healthy = [replace(row, filesystem=row.role) for row in h.space.return_value]
+                    h.space.return_value = healthy
+                    tag = h.tag_local.side_effect
+
+                    def consume(*args):
+                        tag(*args)
+                        h.space.return_value = [replace(row, **low) if row.role == role else row
+                                                for row in healthy]
+
+                    h.tag_local.side_effect = consume
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "insufficient storage"):
+                            self.run_boot(h)
+                        h.space.assert_called_with("install")
+                        h.install_preloaded.assert_not_called()
+                        h.journal = self.open_journal(h.folder)
+                    h.space.return_value = healthy
+                    self.run_boot(h)
+                    h.install_preloaded.assert_called_once()
+                    h.load_local.assert_called_once()
+                    h.tag_local.assert_called_once()
 
     def test_import_peak_exceeded(self):
         h = self.host()

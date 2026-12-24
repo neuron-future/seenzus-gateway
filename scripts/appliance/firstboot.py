@@ -21,10 +21,10 @@ class Space:
     peak_inodes: int
 
 
-def capacity(report, roles=("containerd", "docker", "runtime", "stage")):
+def capacity(report):
     """Incremental peaks from the build profile; shared mounts counted once."""
     report = tuple(report)
-    require(sorted(s.role for s in report) == list(roles),
+    require(sorted(s.role for s in report) == ["containerd", "docker", "runtime", "stage"],
             "missing storage role")
     used = {}
     for s in report:
@@ -128,7 +128,7 @@ def firstboot(host, image, geometry, journal):
         if installed is None:
             require(not state.get("installed"), "missing installation")
             require(host.stage(STAGE) == (0, 0, 0o700, "disk"), "unsafe stage")
-            capacity(host.space("install"), ("runtime", "stage"))
+            capacity(host.space("install"))
             save(installing=True)
             require(host.images(image.engine)[0] == expected and host.offline(), "lost image")
             host.install_preloaded(image)
