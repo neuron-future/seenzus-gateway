@@ -87,7 +87,7 @@ export function Dashboard({
         (owner === "matter-server" && a.domain === "matter");
       return { ...a, managed_by_service: managed ? owner : undefined };
     }),
-    conn = status?.connector || {},
+    conn = status?.connector,
     account = accounts.find((a) => "account:" + a.entry_id === selection),
     svc = services.find((s) => "service:" + s.name === selection);
   useLayoutEffect(() => {
@@ -111,7 +111,11 @@ export function Dashboard({
               ? null : item);
           })
           .catch((e) => {
-            if (!c.signal.aborted) statusError = message(e);
+            if (c.signal.aborted) return;
+            statusError = message(e);
+            // A successful device list cannot confirm the current binding or catalog.
+            setStatus((prev) => prev && { ...prev, connector: undefined });
+            setConfirm((item) => item?.localUnbind ? null : item);
           }),
         command<Device[]>("device", "list", {}, c.signal)
           .then((value) => {
@@ -222,9 +226,9 @@ export function Dashboard({
                 : "—"}
             </span>
             <span class="top-conn">
-              <Dot tone={conn.connected ? "good" : "muted"} />
-              seenzus {conn.pending_commit ? tr("等待确认", "Awaiting confirmation") : conn.environment || (!conn.bound ? tr("未绑定", "Not paired") : tr("已绑定", "Paired"))}
-              {conn.bound &&
+              <Dot tone={conn?.connected ? "good" : "muted"} />
+              seenzus {!conn ? tr("状态无法确认", "Status unavailable") : conn.pending_commit ? tr("等待确认", "Awaiting confirmation") : conn.environment || (!conn.bound ? tr("未绑定", "Not paired") : tr("已绑定", "Paired"))}
+              {conn?.bound &&
                 typeof conn.heartbeat_seconds === "number" &&
                 tr(" · 心跳 ", " · heartbeat ") + conn.heartbeat_seconds + " s"}
             </span>
