@@ -89,7 +89,8 @@ export function Dashboard({
     }),
     conn = status?.connector || {},
     account = accounts.find((a) => "account:" + a.entry_id === selection),
-    svc = services.find((s) => "service:" + s.name === selection);
+    svc = services.find((s) => "service:" + s.name === selection),
+    mqttAccount = accounts.find((a) => a.domain === "mqtt" && a.entry_id && a.entry_id === svc?.entry_id);
   useLayoutEffect(() => {
     // The new daemon has a fresh session store. Don't let a status 401
     // unmount the dashboard before the unauthenticated restart check finishes.
@@ -169,7 +170,9 @@ export function Dashboard({
       title: () => (s.enabled ? tr("停用 ", "Disable ") : tr("启用 ", "Enable ")) + serviceName(s.name),
       description: () => s.enabled
         ? tr("依赖此服务的设备可能暂时离线。", "Devices that depend on this service may go offline temporarily.")
-        : tr("网关将启动此服务并准备连接。", "The gateway will start the service and prepare the connection."),
+        : s.name === "mosquitto"
+          ? tr("已有 Broker 请取消并使用原服务。只连接 seenzus 云端无需启动本地 Broker。启用会沿用已保存的监听设置。", "If you already have a broker, cancel and use it. Cloud-only seenzus needs none. Enabling reuses the saved network settings.")
+          : tr("网关将启动此服务并准备连接。", "The gateway will start the service and prepare the connection."),
       label: () => s.enabled ? tr("确认停用", "Confirm disable") : tr("确认启用", "Confirm enable"),
       run: async () => {
         await command("service", s.enabled ? "disable" : "enable", {
@@ -498,6 +501,7 @@ export function Dashboard({
           ) : svc ? (
             <ServicePanel
               svc={svc}
+              visible={inventoryReady && mqttAccount ? devices.filter(d => belongs(d, mqttAccount)).length : undefined}
               admin={admin}
               toggle={() => toggle(svc)}
               revision={revision}

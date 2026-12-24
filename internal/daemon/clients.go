@@ -14,6 +14,7 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/connector/seenzus"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"github.com/neuron-future/seenzus-gateway/internal/mcp"
+	"github.com/neuron-future/seenzus-gateway/internal/service"
 )
 
 // Unknown operations (including auth start/submit) stay exclusive. Update
@@ -295,6 +296,15 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		s.browsers.mu.Unlock()
 		http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: "", Path: "/api/web/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 		value = true
+	case "broker":
+		if p.id != "local-admin" || s.scope(p) != access.Admin || !s.localSocket(r) || !browserFetch(r, base) || len(r.Header.Values("X-seenzus-gateway-Read-Only")) != 0 {
+			fail(w, 3, 403, "forbidden", "Use the local administrator page.")
+			return
+		}
+		value, err = service.BrokerPage(ctx, s.client, raw)
+		if req.Action != "view" {
+			s.audit.record("web", "service", "broker_scope", err)
+		}
 	case "tokens":
 		if s.scope(p) != access.Admin {
 			err = forbidden()

@@ -161,6 +161,20 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 		cmd.Dir = c.Deploy
 	}
 	cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_MANAGED_ENGINE="+image, "SEENZUS_GATEWAY_DATA_DIR="+filepath.ToSlash(c.Root), "SEENZUS_GATEWAY_PORT="+strconv.Itoa(c.EnginePort), "SEENZUS_GATEWAY_MQTT_PORT="+strconv.Itoa(c.BrokerPort))
+	if slices.Contains(services, "mosquitto") && !machine {
+		// Personal installations require explicit local approval. Do not
+		// inherit wildcard addresses from the shell or Compose defaults.
+		host := c.BrokerHost()
+		if host != "127.0.0.1" && len(args) > 0 && args[0] == "up" {
+			if err := deploy.VerifyBroker(c.Deploy); err != nil {
+				return "", err
+			}
+			if err := VerifyLocalBrokerDocker(ctx); err != nil {
+				return "", err
+			}
+		}
+		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_MQTT_BIND="+host)
+	}
 	if index := os.Getenv("SEENZUS_GATEWAY_UV_INDEX_URL"); index != "" && len(args) != 0 && (args[0] == "up" || args[0] == "run") {
 		if !config.PublicBaseURL(index) {
 			return "", config.NewError(2, "invalid_index", "SEENZUS_GATEWAY_UV_INDEX_URL must be a credential-free HTTPS index.")
