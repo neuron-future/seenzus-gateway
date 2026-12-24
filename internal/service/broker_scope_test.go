@@ -57,6 +57,9 @@ func TestBrokerScopeOffline(t *testing.T) {
 					return nil
 				},
 				start: func(_ context.Context, host string) error {
+					if host == option.Address && !saved.Pending {
+						t.Error("choice committed before mapping verified")
+					}
 					events = append(events, host)
 					if mode == "port-conflict" && host == option.Address {
 						return errors.New("in use")

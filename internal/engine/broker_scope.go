@@ -52,8 +52,11 @@ func BrokerCandidates(port int) []BrokerEndpoint {
 }
 
 func (c *Client) BrokerSelection() (BrokerEndpoint, error) {
+	return ReadBrokerSelection(c.Root)
+}
+func ReadBrokerSelection(root string) (BrokerEndpoint, error) {
 	var endpoint BrokerEndpoint
-	err := config.ReadPrivate(filepath.Join(c.Root, "broker-runtime"), "scope.json", &endpoint)
+	err := config.ReadPrivate(filepath.Join(root, "broker-runtime"), "scope.json", &endpoint)
 	if errors.Is(err, os.ErrNotExist) {
 		return BrokerEndpoint{}, nil
 	}

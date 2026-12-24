@@ -108,6 +108,9 @@ func Run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			c.Companions.Changed(nil)
 		}
 	}()
+	if err = recoverBroker(ctx, c, inspectBroker); err != nil {
+		return nil, err
+	}
 	if err = recoverLocked(ctx, c, states); err != nil {
 		return nil, err
 	}

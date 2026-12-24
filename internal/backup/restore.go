@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/mountguard"
 )
 
@@ -97,6 +99,11 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (_ any, resu
 		return map[string]any{"id": id, "dry_run": true, "authenticated": true}, nil
 	}
 
+	// The password file is portable, but LAN approval belongs to this host.
+	// Require a completed withdrawal before replacing any managed files.
+	if scope, e := engine.ReadBrokerSelection(m.root); e != nil || scope != (engine.BrokerEndpoint{}) {
+		return nil, config.NewError(4, "broker_withdrawal_required", "Withdraw local MQTT LAN access on this host and verify loopback before restoring. Confirm access again after restore.")
+	}
 	if err = Recover(m.root); err != nil {
 		return nil, err
 	}

@@ -80,6 +80,26 @@ func (c *Client) ComposeInput(ctx context.Context, input io.Reader, services []s
 
 // previewID resolves the rollback overlay without executing any service action.
 func (c *Client) composeInput(ctx context.Context, input io.Reader, services []string, previewID string, args ...string) (string, error) {
+	return c.composeWithBroker(ctx, input, services, previewID, "", args...)
+}
+
+// Only the in-progress, explicitly confirmed recreation may use a staged
+// address. Ordinary starts (including recovery) see loopback while pending.
+func (c *Client) RecreateBroker(ctx context.Context, host string) error {
+	if host != "127.0.0.1" {
+		e, err := c.BrokerSelection()
+		if err != nil || !e.Pending || e.Address != host || !privateLAN(host) {
+			return errors.New("missing staged MQTT selection")
+		}
+		e.Pending = false
+		if !slices.Contains(BrokerCandidates(c.BrokerPort), e) {
+			return errors.New("MQTT interface changed")
+		}
+	}
+	_, err := c.composeWithBroker(ctx, nil, []string{"mosquitto"}, "", host, "up", "--detach", "--force-recreate", "--no-deps", "--pull", "never", "mosquitto")
+	return err
+}
+func (c *Client) composeWithBroker(ctx context.Context, input io.Reader, services []string, previewID, stagedHost string, args ...string) (string, error) {
 	bin, err := DockerPath()
 	if err != nil {
 		return "", err
@@ -164,7 +184,10 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 	if slices.Contains(services, "mosquitto") && !machine {
 		// Personal installations require explicit local approval. Do not
 		// inherit wildcard addresses from the shell or Compose defaults.
-		host := c.BrokerHost()
+		host := stagedHost
+		if host == "" {
+			host = c.BrokerHost()
+		}
 		if host != "127.0.0.1" && len(args) > 0 && args[0] == "up" {
 			if err := deploy.VerifyBroker(c.Deploy); err != nil {
 				return "", err

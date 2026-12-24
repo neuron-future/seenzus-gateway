@@ -35,6 +35,11 @@ func TestBrokerSelectionOffline(t *testing.T) {
 	if New(root, "", 2, 2883).brokerHost(list) != "127.0.0.1" {
 		t.Fatal("changed port")
 	}
+	staged := e
+	staged.Pending = true
+	if err := restarted.SaveBrokerSelection(staged); err != nil || restarted.brokerHost(list) != "127.0.0.1" {
+		t.Fatal("unverified application reopened LAN")
+	}
 	if err := restarted.SaveBrokerSelection(BrokerEndpoint{}); err != nil || c.brokerHost(list) != "127.0.0.1" {
 		t.Fatal("revoke")
 	}

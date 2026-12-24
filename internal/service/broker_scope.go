@@ -48,30 +48,7 @@ func BrokerPage(ctx context.Context, c *engine.Client, input map[string]any) (an
 	if input["action"] == "apply" && !enabled {
 		return nil, brokerInvalid()
 	}
-	backend := brokerBackend{
-		save: c.SaveBrokerSelection,
-		account: func(ctx context.Context, password string) error {
-			return writeBrokerAccount(ctx, c, brokerAuth{deviceUser(c), password})
-		},
-		stop: func(ctx context.Context) error {
-			_, err := c.Compose(ctx, []string{"mosquitto"}, "stop", "mosquitto")
-			return err
-		},
-		start: func(ctx context.Context, host string) error {
-			if !enabled {
-				return nil
-			}
-			_, err := c.Compose(ctx, []string{"mosquitto"}, "up", "--detach", "--force-recreate", "--no-deps", "--pull", "never", "mosquitto")
-			if err != nil {
-				return err
-			}
-			published, err := c.Compose(ctx, []string{"mosquitto"}, "port", "mosquitto", "1883")
-			if err != nil || published != net.JoinHostPort(host, strconv.Itoa(c.BrokerPort)) {
-				return errors.New("unexpected MQTT mapping")
-			}
-			return waitPort(ctx, host, c.BrokerPort)
-		},
-	}
+	backend := localBrokerBackend(c, enabled)
 	defer c.Companions.Changed(nil)
 	if input["action"] == "apply" {
 		running, e := c.ServiceRunning(ctx, "mosquitto")
@@ -119,9 +96,14 @@ func (b brokerBackend) change(ctx context.Context, current engine.BrokerEndpoint
 	if err := b.account(ctx, password); err != nil {
 		return config.NewError(4, "broker_account", "Could not prepare the device account.")
 	}
-	err := b.save(choice)
+	staged := choice
+	staged.Pending = true
+	err := b.save(staged)
 	if err == nil {
 		err = b.start(ctx, ip)
+	}
+	if err == nil {
+		err = b.save(choice)
 	}
 	if err == nil {
 		return nil
@@ -143,7 +125,41 @@ func (b brokerBackend) closeLAN(ctx context.Context) error {
 	saveErr := b.save(engine.BrokerEndpoint{Pending: true})
 	stopErr := b.stop(ctx)
 	if err != nil || saveErr != nil || stopErr != nil || b.account(ctx, secret) != nil || b.start(ctx, "127.0.0.1") != nil || b.save(engine.BrokerEndpoint{}) != nil {
-		return config.NewError(4, "broker_recovery", "Unable to verify withdrawal. Check the broker locally before continuing.")
+		return withdrawalFailure()
 	}
 	return nil
+}
+
+func localBrokerBackend(c *engine.Client, enabled bool) brokerBackend {
+	return brokerBackend{
+		save: c.SaveBrokerSelection,
+		account: func(ctx context.Context, password string) error {
+			return writeBrokerAccount(ctx, c, brokerAuth{deviceUser(c), password})
+		},
+		stop: func(ctx context.Context) error {
+			_, err := c.Compose(ctx, []string{"mosquitto"}, "stop", "mosquitto")
+			if err != nil {
+				return err
+			}
+			running, err := c.ServiceRunning(ctx, "mosquitto")
+			if err != nil || running {
+				return errors.New("MQTT stop unconfirmed")
+			}
+			return nil
+		},
+		start: func(ctx context.Context, host string) error {
+			if !enabled {
+				return nil
+			}
+			err := c.RecreateBroker(ctx, host)
+			if err != nil {
+				return err
+			}
+			published, err := c.Compose(ctx, []string{"mosquitto"}, "port", "mosquitto", "1883")
+			if err != nil || published != net.JoinHostPort(host, strconv.Itoa(c.BrokerPort)) {
+				return errors.New("unexpected MQTT mapping")
+			}
+			return waitPort(ctx, host, c.BrokerPort)
+		},
+	}
 }
