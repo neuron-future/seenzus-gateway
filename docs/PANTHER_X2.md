@@ -1,5 +1,7 @@
 # 黑豹 X2 部署与巡检
 
+首位内部试用交付前，请管理员确认实际包版本和引擎身份，另从同批源码领取用户配对卡 `docs/X2_PAIRING.md` 和内部验收表 `docs/X2_TRIAL.md`。两份材料均不在离线套件内。
+
 适用于 Rockchip RK3566（四核 Cortex-A55）、4 GB LPDDR4、32 GB eMMC 5.1 的 Panther X2。建议先用千兆有线网络安装 Armbian Debian Bookworm 或 Trixie Minimal。确认板型、引导介质和备份，再按板卡维护者指引刷机。本套件不写分区或引导器。容器验证只能说明 ARM64 用户态能运行，实机仍须检查温度、闪存、无线和断电恢复。
 
 ## 准备板卡
