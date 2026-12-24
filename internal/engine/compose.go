@@ -114,6 +114,13 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 		}
 		settings.EngineImage = previewID
 	}
+	// Machine provisioning always uses local images, including an unsigned
+	// fixture using the built-in tag. Check both resolved services before
+	// Compose can run init or start the engine.
+	machine := config.MachineGateway(c.Root)
+	if machine && loadErr != nil {
+		return "", loadErr
+	}
 	if ReleaseEngine != "" {
 		if loadErr != nil || settings.EngineImage != "" && settings.EngineImage != ReleaseEngine {
 			return "", errors.New("configured engine differs from signed build")
@@ -123,6 +130,14 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 		}
 		argv = pinnedArgs(argv, c.Deploy, config.MachineGateway(c.Root))
 		image = ReleaseEngine
+	} else if machine {
+		if err := deploy.VerifyPins(c.Deploy, true); err != nil {
+			return "", err
+		}
+		if settings.EngineImage != "" {
+			image = settings.EngineImage
+		}
+		argv = pinnedArgs(argv, c.Deploy, true)
 	} else if loadErr == nil && imageID.MatchString(settings.EngineImage) {
 		// Local recovery IDs must never be interpreted as pullable registry tags.
 		if err := deploy.VerifyPins(c.Deploy, config.MachineGateway(c.Root)); err != nil {
@@ -155,7 +170,7 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 	if owner != "" {
 		cmd.Env = append(cmd.Env, "SEENZUS_GATEWAY_DATA_OWNER="+owner)
 	}
-	if ReleaseEngine != "" || imageID.MatchString(image) {
+	if ReleaseEngine != "" || machine || imageID.MatchString(image) {
 		cmd.Env = append(cmd.Env, platformEnv())
 		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
 			return "", err

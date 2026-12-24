@@ -69,6 +69,56 @@ func TestSignedEngineSelection(t *testing.T) {
 	}
 }
 
+func TestOfflineMachineRelease(t *testing.T) {
+	pin := ReleaseEngine
+	if pin == "" {
+		pin = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	}
+	id := strings.Split(pin, "@")[1]
+	for _, fault := range []string{"none", "wrong-selection", "missing", "wrong-platform", "wrong-tag-id", "tag-only", "wrong-digest"} {
+		t.Run(fault, func(t *testing.T) {
+			selected := pin
+			if fault == "wrong-selection" {
+				selected = ""
+			}
+			probe := func(args ...string) (string, error) {
+				if args[0] != "image" {
+					t.Fatalf("unexpected Docker command %v", args)
+				}
+				if args[1] == "ls" {
+					return id, nil
+				}
+				if args[1] != "inspect" {
+					t.Fatal(args)
+				}
+				ref := args[len(args)-1]
+				actual, arch, digest := id, "arm64", pin
+				switch fault {
+				case "missing":
+					return "", errors.New("missing")
+				case "wrong-platform":
+					arch = "amd64"
+				case "wrong-tag-id":
+					if ref == config.BuiltinEngine {
+						actual = "sha256:" + strings.Repeat("b", 64)
+					}
+				case "tag-only":
+					if ref == pin {
+						return "", errors.New("no digest reference")
+					}
+				case "wrong-digest":
+					digest = config.EngineRepository + "@sha256:" + strings.Repeat("c", 64)
+				}
+				return fmt.Sprintf(`{"Id":%q,"Os":"linux","Architecture":%q,"RepoDigests":[%q]}`, actual, arch, digest), nil
+			}
+			err := verifyImages(probe, pin, selected, "", "arm64", "", config.BuiltinEngine)
+			if (err == nil) != (fault == "none") {
+				t.Fatalf("unexpected release decision: %v", err)
+			}
+		})
+	}
+}
+
 func TestRetainedLocalImageIdentity(t *testing.T) {
 	const tag = "seenzus-gateway-engine:2026.12.1"
 	old := "sha256:" + strings.Repeat("1", 64)
