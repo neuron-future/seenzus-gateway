@@ -12,9 +12,9 @@ cryptography. The tests create ordinary files and ephemeral signing fixtures.
    Never obtain policy, keys or device identity from the candidate image.
 2. `payload.assemble` constructs the exact domain-separated signing bytes from a
    stable raw file and Seed. The root GUID comes from the boot configuration
-   in GPT byte order. Supply a matching single-platform kit inventory as emitted
-   by build_panther_x2.py. The signed mapping binds the OCI manifest, Docker
-   archive, config, ordered uncompressed layer hashes and inventory.
+   in GPT byte order. Supply the signed release index reference, both-platform
+   inventory, selected manifest and exact archive described below. Local
+   tag-only archives require explicit fixture mode on a nonproduction board.
 3. `payload.verify` reconstructs those bytes and verifies the detached signature
    against an independently supplied Ed25519 key. The trusted release_check
    adapter must verify the base and release proof digests, same-version binary,
@@ -40,6 +40,33 @@ cryptography. The tests create ordinary files and ephemeral signing fixtures.
    requires supervised reconciliation. Backup retention and disposal of old
    user bytes outside approved intervals are separate operations.
 
+## Offline release input
+
+Keep the exact dual-platform OCI index blob produced by engine_oci.py, both
+manifests, configs and compressed layers. Pack only those reachable blobs,
+oci-layout and index.json as regular files in an uncompressed engine.oci.tar.
+Generate index.json with `oci.wrapper(release_pin, index_size)`. This outer
+descriptor adds a unique GHCR staging tag without rewriting the signed index.
+Bind the whole tar hash into the signed image. A Docker save of a local tag
+loses this contract. Supply the signed inventory headed by the same index
+digest. Verify both platform graphs and the native ordered DiffIDs before load.
+
+Use a qualified Docker containerd image store. Its inspect ID must equal
+the original index digest and its native platform must match the signed
+config and layers. See [Moby image inspection](https://github.com/moby/moby/blob/master/daemon/containerd/image_inspect.go).
+The adapter checks the staging tag and the actual digest reference, creates
+the built-in tag from that reference, and checks it again. The installer
+rechecks both references before setting SEENZUS_GATEWAY_INSTALL_ENGINE.
+Missing RepoDigests, flattened archives or incompatible engines fail closed.
+The binary independently enforces its embedded ReleaseEngine.
+
+Before qualifying a host, start with an empty isolated ARM64 data root and
+deny daemon egress throughout load, install and cold restart. Run the real
+signed binary and ensure init and engine resolve the same pin with pull_policy
+never. Repeat with missing image, changed local tag, wrong digest and wrong
+architecture. Capture daemon events and require zero pulls. The local
+Compose client regression uses a fake Docker HTTP endpoint only.
+
 ## seenzus-firstboot
 
 Call `firstboot.firstboot(host, verified, plan.final, journal)`. BootJournal
@@ -53,8 +80,11 @@ network isolation, machine-id persistence, unique hostname and missing host
 keys with SSH disabled. It reports configured loopback before installation,
 then actual listener and managed engine health via verify-panther-x2.sh and
 doctor. Report uv lock metadata via no-follow stat of the protected path.
-Space reports group incremental simultaneous peaks by actual filesystem ID,
-including temporary layers, stage and runtime. The seed already occupies disk.
+Space reports group incremental simultaneous peaks by actual filesystem ID.
+space("import") reports docker, containerd, stage and runtime. After tag
+verification space("install") must freshly report stage and runtime, including
+on resume. Imported layers and the seed already occupy disk. Include only
+remaining incremental work in each peak, plus the library's 3 GiB reserve.
 
 PantherKit supplies only the offline image and installation methods. Inject
 a checked argv executor with a fixed local Docker context, no ambient proxy,

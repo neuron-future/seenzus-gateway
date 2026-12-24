@@ -24,6 +24,7 @@ source.add_argument("--engine-tar")
 source.add_argument("--engine-image")
 source.add_argument("--firstboot-preloaded-id")
 parser.add_argument("--firstboot-layers")
+parser.add_argument("--firstboot-release")
 parser.add_argument("--binary-path")
 parser.add_argument("--sha256")
 parser.add_argument("--engine-sha256")
@@ -162,10 +163,17 @@ def install_engine():
     run("docker", "info")
     run("docker", "compose", "version")
     if args.firstboot_preloaded_id:
-        loaded = inspect(target)
-        check(loaded["Id"] == args.firstboot_preloaded_id and
-              loaded["RootFS"]["Layers"] == args.firstboot_layers.split(","),
-              "preloaded engine changed")
+        pin = args.firstboot_release
+        for ref in ([target, pin] if pin else [target]):
+            loaded = inspect(ref)
+            check(loaded["Id"] == args.firstboot_preloaded_id and
+                  loaded["RootFS"]["Layers"] == args.firstboot_layers.split(","),
+                  "preloaded engine changed")
+            if pin:
+                check(isinstance(loaded.get("RepoDigests"), list) and
+                      pin in loaded["RepoDigests"], "preloaded digest changed")
+        if pin:
+            env["SEENZUS_GATEWAY_INSTALL_ENGINE"] = pin
         return
     if present(target):
         inspect(target)
@@ -496,11 +504,15 @@ signal.signal(signal.SIGHUP, interrupted)
 try:
     # Validate every component, including /, before creating any files.
     parent = "/tmp"
-    if args.firstboot_preloaded_id is not None or args.firstboot_layers is not None:
+    if any(v is not None for v in (args.firstboot_preloaded_id, args.firstboot_layers,
+                                   args.firstboot_release)):
         check(apply and not args.uninstall and not args.ble and args.sha256 and args.binary_path
               and re.fullmatch("sha256:[0-9a-f]{64}", args.firstboot_preloaded_id or "")
               and re.fullmatch("sha256:[0-9a-f]{64}(,sha256:[0-9a-f]{64})*", args.firstboot_layers or ""),
               "invalid firstboot request")
+        if args.firstboot_release is not None:
+            check(args.firstboot_release == "ghcr.io/neuron-future/seenzus-gateway-engine@" +
+                  args.firstboot_preloaded_id, "invalid firstboot release")
         parent = "/var/lib/seenzus-firstboot/stage"
         fd = directory(parent)
         st = os.fstat(fd)

@@ -71,9 +71,18 @@ class Engine:
     archive: str
     packages: str
     platform_manifest: str
+    release: str = ""
+
+    @property
+    def runtime_id(self):
+        # Docker's containerd store reports the target index, not the config blob.
+        return self.release.split("@")[1] if self.release else self.image_id
 
 
-def inspect_engine(archive, packages, platform_manifest, arch):
+def inspect_engine(archive, packages, platform_manifest, arch, release=""):
+    if release:
+        from .oci import inspect_release
+        return inspect_release(archive, packages, platform_manifest, arch, release)
     size = archive.seek(0, 2)
     checksum, _ = hashes(archive, 0, size)
     archive.seek(0)
@@ -152,7 +161,7 @@ class Verified:
 
 
 def verify(board, raw, seed, signature, image_key, release_check, *,
-           archive, packages, platform_manifest, approved=PRODUCTION):
+           archive, packages, platform_manifest, approved=PRODUCTION, fixture=False):
     """image_key and release_check are independent trusted policy inputs.
 
     release_check must authenticate base, distribution, OTA binary and the
@@ -161,9 +170,17 @@ def verify(board, raw, seed, signature, image_key, release_check, *,
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     lock(board, approved)
     require(digest(seed.ota_key) == OTA_PIN, "OTA pin")
+    if seed.engine.release:
+        # Same linker-string sanity check as the package builder. The signed
+        # release_check remains mandatory and authenticates the whole binary.
+        require(seed.engine.release.encode("ascii") + b"\0" in seed.binary and
+                seed.ota_key.hex().encode("ascii") + b"\0" in seed.binary, "binary pins")
+    else:
+        require(fixture is True and board not in PRODUCTION, "release OCI archive required")
     message = assemble(board, raw, seed)
     Ed25519PublicKey.from_public_bytes(image_key).verify(signature, message)
-    require(inspect_engine(archive, packages, platform_manifest, board.arch) == seed.engine,
+    require(inspect_engine(archive, packages, platform_manifest, board.arch,
+                           seed.engine.release) == seed.engine,
             "engine proof")
     require(release_check(board, seed) is True, "release proofs")
     data = json.loads(message[len(DOMAIN):])

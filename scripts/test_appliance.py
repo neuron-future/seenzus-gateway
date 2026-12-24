@@ -1,6 +1,10 @@
 """Ordinary files only. No Docker daemon, USB, network, gateway or signing files."""
+import ast
+import gzip
 import io
+import json
 import sqlite3
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -13,9 +17,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from appliance import firstboot as boot, flash, gpt, payload as p
 from appliance.journal import BootJournal
-from appliance.panther import PantherKit
+from appliance.panther import PantherKit, TARGET
+from appliance import oci
 
 BOARD = p.Board(("fixture,x2", "fixture,soc"), "pcb", "ddr", "emmc", "mmc",
                 "arm64", 512, p.digest(b"boot"))
@@ -67,6 +73,40 @@ def engine(layer=b"layer"):
     return dict(archive=archive, packages=packages, platform_manifest=manifest)
 
 
+def release_inputs():
+    blobs = {"oci-layout": b'{"imageLayoutVersion":"1.0.0"}'}
+
+    def add(content, media):
+        code = p.digest(content)
+        blobs["blobs/sha256/" + code] = content
+        return dict(mediaType=oci.OCI + media, size=len(content), digest="sha256:" + code)
+
+    manifests = []
+    inventory = b""
+    for arch in ("amd64", "arm64"):
+        layer = arch.encode()
+        config = p.canonical(dict(os="linux", architecture=arch,
+                                  rootfs=dict(type="layers", diff_ids=["sha256:"+p.digest(layer)])))
+        manifest = p.canonical(dict(schemaVersion=2, config=add(config, "config.v1+json"),
+                                    layers=[add(gzip.compress(layer, mtime=0), "layer.v1.tar+gzip")]))
+        desc = add(manifest, "manifest.v1+json")
+        desc["platform"] = dict(os="linux", architecture=arch)
+        manifests.append(desc)
+        inventory += p.engine_packages.section(arch, desc["digest"], b"a\t1\ta\t1\n")
+    index = p.canonical(dict(schemaVersion=2, mediaType=oci.OCI+"index.v1+json", manifests=manifests))
+    root = add(index, "index.v1+json")
+    pin = oci.REPO + "@" + root["digest"]
+    blobs["index.json"] = p.canonical(oci.wrapper(pin, len(index)))
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:") as tar:
+        for name, content in blobs.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return pin, dict(archive=archive, packages=f"# index\t{root['digest']}\n".encode()+inventory,
+                     platform_manifest=manifest)
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -87,7 +127,7 @@ class Fixture(unittest.TestCase):
     def verify(self, **changes):
         args = dict(board=BOARD, raw=self.raw, seed=self.seed, signature=self.sig,
                     image_key=self.pub, release_check=lambda *_: True, approved=(BOARD,),
-                    **self.inputs)
+                    fixture=True, **self.inputs)
         return p.verify(**dict(args, **changes))
 
     def setup_plan(self, count=300, entries=128):
@@ -123,6 +163,8 @@ class Fixture(unittest.TestCase):
 
 class ProofTests(Fixture):
     def test_board(self):
+        with self.assertRaisesRegex(ValueError, "release OCI"):
+            self.verify(fixture=False)
         with self.assertRaises(ValueError):
             self.verify(approved=())
         with self.assertRaises(ValueError):
@@ -258,6 +300,88 @@ class FlashTests(Fixture):
 
 
 class BootTests(Fixture):
+    def test_release_archive(self):
+        pin, inputs = release_inputs()
+        evidence = p.inspect_engine(**inputs, arch="arm64", release=pin)
+        self.assertNotEqual(evidence.runtime_id, evidence.image_id)
+        self.assertEqual(evidence.runtime_id, pin.split("@")[1])
+        seed = replace(self.seed, engine=evidence,
+                       binary=pin.encode() + b"\0" + OTA.hex().encode() + b"\0")
+        with self.assertRaisesRegex(ValueError, "binary pins"):
+            self.verify(**inputs, fixture=False, seed=replace(seed, binary=b"wrong"))
+        key = Ed25519PrivateKey.generate()
+        pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.image = self.verify(**inputs, fixture=False, seed=seed, image_key=pub,
+                                 signature=key.sign(p.assemble(BOARD, self.raw, seed)))
+        self.run_boot(self.host())
+        with self.assertRaises(ValueError):
+            p.inspect_engine(**inputs, arch="amd64", release=pin)
+        with self.assertRaises(ValueError):
+            p.inspect_engine(**inputs, arch="arm64", release=oci.REPO+"@sha256:"+"0"*64)
+        changed = inputs["archive"].getvalue().replace(b"offline-", b"invalid-")
+        with self.assertRaises(ValueError):
+            p.inspect_engine(**dict(inputs, archive=io.BytesIO(changed)), arch="arm64", release=pin)
+
+    def test_release_install_gate(self):
+        pin, inputs = release_inputs()
+        engine = p.inspect_engine(**inputs, arch="arm64", release=pin)
+        image = replace(self.image, engine=engine)
+        script = Path(__file__).resolve().parents[1] / "deploy/panther-x2/install-panther-x2.sh"
+        source = script.read_text(encoding="utf8").split("<<'PY'\n")[1].rsplit("\nPY", 1)[0]
+        # Exercise the exact embedded inspect and install functions without running main.
+        tree = ast.parse(source)
+        tree.body = [f for f in tree.body if isinstance(f, ast.FunctionDef) and
+                     f.name in ("inspect", "install_engine", "check")]
+        record = dict(Id=engine.runtime_id, Os="linux", Architecture="arm64",
+                      RepoDigests=[pin], RootFS=dict(Layers=list(engine.layers)))
+        images = {}
+        calls = []
+
+        def run(*argv):
+            calls.append(argv)
+            if argv[:2] == ("docker", "load"):
+                self.assertEqual(argv[-1], "/opt/seenzus/engine.oci.tar")
+                images[oci.stage_name(pin)] = images[pin] = record
+            elif argv[:3] == ("docker", "image", "tag"):
+                self.assertEqual(argv[3:], (pin, TARGET))
+                images[TARGET] = record
+            elif argv[:3] == ("docker", "image", "ls"):
+                return images.get(argv[-1], {}).get("Id", "")
+            elif argv[:3] == ("docker", "image", "inspect"):
+                if argv[-1] not in images:
+                    raise OSError("missing image")
+                return json.dumps([images[argv[-1]]])
+            elif argv[0] != "sh" and argv[1] not in ("info", "compose"):
+                self.fail(argv)
+
+        kit = PantherKit(run)
+        kit.load_local(engine, boot.STAGE)
+        kit.tag_local(engine)
+        kit.install_preloaded(image)
+        argv = calls[-1]
+        args = Mock(firstboot_preloaded_id=argv[argv.index("--firstboot-preloaded-id")+1],
+                    firstboot_release=argv[argv.index("--firstboot-release")+1],
+                    firstboot_layers=argv[argv.index("--firstboot-layers")+1])
+        scope = dict(args=args, target=TARGET, json=json, run=run, env={})
+        exec(compile(tree, str(script), "exec"), scope)
+        scope["install_engine"]()
+        self.assertEqual(scope["env"], {"SEENZUS_GATEWAY_INSTALL_ENGINE": pin})
+        for ref, bad in ((pin, dict(RepoDigests=[])), (pin, dict(Architecture="amd64")),
+                         (TARGET, dict(Id=engine.image_id)), (TARGET, dict(RepoDigests=["wrong"])),
+                         (TARGET, dict(RootFS=dict(Layers=[]))), (pin, None)):
+            with self.subTest(ref=ref, bad=bad):
+                if bad is None:
+                    images.pop(ref)
+                else:
+                    images[ref] = dict(record, **bad)
+                scope["env"].clear()
+                with self.assertRaises((SystemExit, OSError)):
+                    scope["install_engine"]()
+                self.assertFalse(scope["env"])
+                with self.assertRaises((ValueError, OSError)):
+                    kit.images(engine)
+                images[ref] = record
+
     def test_offline_adapter(self):
         run = Mock()
         kit = PantherKit(run)
@@ -300,7 +424,9 @@ class BootTests(Fixture):
         h.stage.return_value = (0, 0, 0o700, "disk")
         h.space.return_value = [boot.Space(role, "fs", boot.RESERVE+4000, 40, 1000, 10)
                                 for role in ("stage", "docker", "containerd", "runtime")]
-        expected = self.image.engine.image_id, self.image.engine.layers
+        h.space.side_effect = lambda phase: [row for row in h.space.return_value
+                                            if phase == "import" or row.role in ("stage", "runtime")]
+        expected = self.image.engine.runtime_id, self.image.engine.layers
 
         def gpt_write(patches):
             spec = layout(300).expand_root(ROOT)
@@ -374,6 +500,49 @@ class BootTests(Fixture):
                 self.run_boot(h)
                 action.assert_called_once()
                 self.assertEqual(h.journal.complete(), self.image.proof)
+
+    def test_resume_low_space(self):
+        for action in ("tag_local", "install_preloaded"):
+            for role in ("stage", "runtime"):
+                for low in (dict(available=0), dict(inodes=0)):
+                    with self.subTest(action=action, role=role, low=low):
+                        h = self.host()
+                        original = h.tag_local.side_effect
+
+                        def interrupt(*args):
+                            if action == "tag_local":
+                                original(*args)
+                            raise InterruptedError()
+
+                        getattr(h, action).side_effect = interrupt
+                        with self.assertRaises(InterruptedError):
+                            self.run_boot(h)
+                        h.journal = self.open_journal(h.folder)
+                        h.space.return_value = [replace(row, **low) if row.role == role else row
+                                                for row in h.space.return_value]
+                        h.install_preloaded.reset_mock()
+                        with self.assertRaisesRegex(ValueError, "insufficient storage"):
+                            self.run_boot(h)
+                        h.space.assert_called_with("install")
+                        h.install_preloaded.assert_not_called()
+                        h.load_local.assert_called_once()
+
+    def test_import_peak_exceeded(self):
+        h = self.host()
+        original = h.tag_local.side_effect
+
+        def consume(*args):
+            original(*args)
+            h.space.return_value[0] = replace(h.space.return_value[0], available=boot.RESERVE+1999)
+
+        h.tag_local.side_effect = consume
+        with self.assertRaisesRegex(ValueError, "insufficient storage"):
+            self.run_boot(h)
+        h.install_preloaded.assert_not_called()
+        h.space.return_value[0] = replace(h.space.return_value[0], available=boot.RESERVE+2000)
+        self.run_boot(h)
+        h.install_preloaded.assert_called_once()
+        h.load_local.assert_called_once()
 
     def test_capacity(self):
         for changes in (dict(available=boot.RESERVE+3999), dict(inodes=39)):

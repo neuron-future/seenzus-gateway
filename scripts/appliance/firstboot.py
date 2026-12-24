@@ -21,9 +21,10 @@ class Space:
     peak_inodes: int
 
 
-def capacity(report):
+def capacity(report, roles=("containerd", "docker", "runtime", "stage")):
     """Incremental peaks from the build profile; shared mounts counted once."""
-    require(sorted(s.role for s in report) == ["containerd", "docker", "runtime", "stage"],
+    report = tuple(report)
+    require(sorted(s.role for s in report) == list(roles),
             "missing storage role")
     used = {}
     for s in report:
@@ -106,14 +107,14 @@ def firstboot(host, image, geometry, journal):
             prior = validate_lock(info, prior)
             save(inode=prior)
 
-        expected = (image.engine.image_id, image.engine.layers)
+        expected = (image.engine.runtime_id, image.engine.layers)
         target, stage = host.images(image.engine)
         require(target in (None, expected) and stage in (None, expected), "image conflict")
         if target or stage:
             require(state.get("importing"), "unowned image")
-        if not state.get("imported"):
+        if not target and not stage:
             require(host.stage(STAGE) == (0, 0, 0o700, "disk"), "unsafe stage")
-            capacity(host.space())
+            capacity(host.space("import"))
         if not target:
             require(not state.get("imported"), "missing engine")
             save(importing=True)
@@ -127,6 +128,7 @@ def firstboot(host, image, geometry, journal):
         if installed is None:
             require(not state.get("installed"), "missing installation")
             require(host.stage(STAGE) == (0, 0, 0o700, "disk"), "unsafe stage")
+            capacity(host.space("install"), ("runtime", "stage"))
             save(installing=True)
             require(host.images(image.engine)[0] == expected and host.offline(), "lost image")
             host.install_preloaded(image)
