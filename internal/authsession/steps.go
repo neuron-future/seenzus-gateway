@@ -142,7 +142,7 @@ func (m *Manager) advance(ctx context.Context, s *session, in Input) error {
 				if s.remoteConfirmation() == nil {
 					return invalid()
 				}
-				ctx = flow.ExpectedConfirmation(ctx, s.schemaHash)
+				ctx = flow.ExpectedConfirmation(ctx, s.schemaHash, s.flowID)
 			}
 			data := in.Data
 			if data == nil {
@@ -426,7 +426,7 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 		if hasError || fault != nil && fault.Code == "invalid_flow_arguments" {
 			v.Error = s.inputError(reply)
 		} else if s.remote != nil && len(private.Fields) == 0 && (fault == nil || fault.Code == "flow_input_required") &&
-			(reply["errors"] == nil || mapAt(reply["errors"]) != nil && len(mapAt(reply["errors"])) == 0) {
+			!prompt.BlocksConfirmation && !flow.ConfirmationBlocked(reply["errors"]) {
 			// A filtered or unsupported nonempty schema must never qualify.
 			s.remote.emptyRoot = m.root
 		}

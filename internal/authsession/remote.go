@@ -468,10 +468,7 @@ func (s *session) remoteConfirmation() object {
 			continue
 		}
 		field := object{"name": "confirm", "type": "checkbox", "required": true, "secret": false, "label": s.local("Confirm setup", "确认完成接入")}
-		step := object{"kind": "form", "fields": []object{field}}
-		// A reflected heading is optional. Never copy it on filter failure.
-		s.remoteHeading(step, v)
-		return step
+		return object{"kind": "form", "fields": []object{field}}
 	}
 	return nil
 }
