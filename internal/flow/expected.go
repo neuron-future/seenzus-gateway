@@ -14,10 +14,11 @@ type promptKey struct{}
 // Prompt is filled for one in-process authorization call. It never enters the
 // command response, audit log, backup or a temporary credential file.
 type Prompt struct {
-	HasErrors      bool   `json:"-"`
-	IncompleteMenu bool   `json:"-"`
-	Fields         any    `json:"-"`
-	URL            string `json:"-"`
+	HasErrors          bool   `json:"-"`
+	BlocksConfirmation bool   `json:"-"`
+	IncompleteMenu     bool   `json:"-"`
+	Fields             any    `json:"-"`
+	URL                string `json:"-"`
 }
 
 func WithPrompt(ctx context.Context, p *Prompt) context.Context {
@@ -37,10 +38,15 @@ func ExpectedSchema(ctx context.Context, hash string) context.Context {
 	return context.WithValue(ctx, expectedKey{}, hash)
 }
 
-// ExpectedConfirmation also checks the live error state before posting
-// consent. A newly rejected form can still have the same empty schema.
-func ExpectedConfirmation(ctx context.Context, hash string) context.Context {
-	return context.WithValue(ExpectedSchema(ctx, hash), confirmationKey{}, true)
+// ExpectedConfirmation binds consent to the original flow as well as its schema.
+func ExpectedConfirmation(ctx context.Context, hash, flowID string) context.Context {
+	return context.WithValue(ExpectedSchema(ctx, hash), confirmationKey{}, flowID)
+}
+
+// ConfirmationBlocked checks shape before any errors are filtered for display.
+func ConfirmationBlocked(raw any) bool {
+	errs, valid := raw.(map[string]any)
+	return raw != nil && (!valid || len(errs) != 0)
 }
 
 func matchesExpected(ctx context.Context, m map[string]any) bool {
@@ -48,11 +54,10 @@ func matchesExpected(ctx context.Context, m map[string]any) bool {
 	if !ok {
 		return true
 	}
-	if ctx.Value(confirmationKey{}) == true {
+	if id, confirming := ctx.Value(confirmationKey{}).(string); confirming {
 		fields, array := m["data_schema"].([]any)
-		errs, valid := m["errors"].(map[string]any)
-		if str(m, "type") != "form" || m["data_schema"] != nil && (!array || len(fields) != 0) ||
-			m["errors"] != nil && (!valid || len(errs) != 0) {
+		if id == "" || m["flow_id"] != id || str(m, "type") != "form" ||
+			m["data_schema"] != nil && (!array || len(fields) != 0) || ConfirmationBlocked(m["errors"]) {
 			return false
 		}
 	}
