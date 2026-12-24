@@ -6,10 +6,19 @@ from pathlib import Path
 import tarfile
 
 import engine_packages as packages
+from appliance.engine_identity import check_config, checked_members
 
 INDEX = "application/vnd.oci.image.index.v1+json"
 ROOT = "usr/share/licenses/debian/"
 FILES = {"PACKAGES.tsv", "os-release", "sources.list.d/debian.sources"}
+
+
+def decode(raw):
+    def unique(pairs):
+        if len({key.casefold() for key, _ in pairs}) != len(pairs):
+            raise ValueError("Ambiguous OCI key")
+        return dict(pairs)
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def blob(layout, descriptor):
@@ -29,13 +38,11 @@ def metadata(layer, dest):
     # unpacked with umask 077. Compose runs this image as the installing user.
     parent = "usr/local/share/seenzus-gateway"
     modes = {parent: 0o755,
-             "usr/local/bin/seenzus-gateway-engine-entry": 0o755,
              "usr/local/share/seenzus-gateway/configuration.yaml": 0o644}
     checked = set()
     found = set()
     with tarfile.open(layer, "r|gz") as archive:
-        for member in archive:
-            path = member.name.removeprefix("./")
+        for path, member in checked_members(archive):
             if path in modes:
                 valid = member.isdir() if path == parent else member.isfile() and member.size > 0
                 if (path in checked or not valid or
@@ -60,14 +67,14 @@ def metadata(layer, dest):
 def prepare(layout, dest):
     path = layout / "index.json"
     raw = path.read_bytes()
-    index = json.loads(raw)
+    index = decode(raw)
     # BuildKit exports either a wrapper index or the multi-arch index itself.
     if len(index["manifests"]) == 1:
         desc, = index["manifests"]
         if desc["mediaType"] != INDEX:
             raise ValueError("Missing multi-platform index")
         raw = blob(layout, desc).read_bytes()
-        index = json.loads(raw)
+        index = decode(raw)
     elif index.get("mediaType") is None:
         index["mediaType"] = INDEX
         raw = json.dumps(index, separators=(",", ":")).encode()
@@ -80,10 +87,11 @@ def prepare(layout, dest):
     for arch in packages.ARCHES:
         entry, = [x for x in index["manifests"] if x["platform"]["os"] == "linux"
                   and x["platform"]["architecture"] == arch]
-        manifest = json.loads(blob(layout, entry).read_bytes())
-        config = json.loads(blob(layout, manifest["config"]).read_bytes())
+        manifest = decode(blob(layout, entry).read_bytes())
+        config = decode(blob(layout, manifest["config"]).read_bytes())
         if (config["os"], config["architecture"]) != ("linux", arch):
             raise ValueError("Platform config mismatch")
+        check_config(config)
         layer, = manifest["layers"]
         metadata(blob(layout, layer), dest / arch)
         inventory += packages.section(arch, entry["digest"], (dest / arch / "PACKAGES.tsv").read_bytes())
