@@ -354,12 +354,24 @@ func (m *Manager) describeForm(s *session, v *View, rows []object) {
 	private := s.privateHeading(v) || s.req.Agent && s.translations == nil
 	for i := range v.Fields {
 		f := &v.Fields[i]
-		if s.privateField(*f) || private {
+		// Remote forms classify headings and individual fields separately
+		// at projection time. Keep the browser and agent gates unchanged.
+		if s.privateField(*f) || private && s.remote == nil {
 			if f.Type == "text" {
 				f.Type = "password"
 				f.Default = nil
 			}
 		}
+	}
+	if s.remote != nil && s.schemaExact && s.privateHeadingText(*v, true) {
+		m.matchPublicEnums(s, v, rows)
+	}
+	// Classify against both locales before any specialized view can drop
+	// rows or publish choices from the original form.
+	if s.remote != nil && !s.rememberPresets(rows, *v) {
+		v.Fields = nil
+		s.schemaExact = false
+		return
 	}
 	if private {
 		return
