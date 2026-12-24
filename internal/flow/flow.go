@@ -224,6 +224,10 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		}
 	}
 	saved := state[key]
+	confirmationID, confirming := ctx.Value(confirmationKey{}).(string)
+	if confirming && (confirmationID == "" || confirmationID != flowID || saved.FlowID != confirmationID || saved.Completed) {
+		return nil, required("Confirmation requires the originating configuration flow")
+	}
 	if IsProgressCheck(ctx) && (requestKey == "" || flowID == "" || saved.FlowID != flowID || args["data"] != nil) {
 		return nil, required("Progress checks require the originating configuration request")
 	}
@@ -380,10 +384,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	if m == nil {
 		return nil, errors.New("invalid flow response")
 	}
+	// Reject a switched flow before adopting or persisting the response ID.
+	if (confirming || IsProgressCheck(ctx)) && m["flow_id"] != saved.FlowID {
+		return nil, config.NewError(3, "flow_expired", "The engine returned a different configuration flow")
+	}
 	if v := str(m, "flow_id"); v != "" {
-		if IsProgressCheck(ctx) && v != saved.FlowID {
-			return nil, config.NewError(3, "flow_expired", "The engine returned a different configuration flow")
-		}
 		flowID = v
 	}
 	if flowID == "" && str(m, "type") == "abort" {
@@ -558,6 +563,7 @@ func describe(ctx context.Context, c *engine.Client, m map[string]any, id string
 	prompt, _ := ctx.Value(promptKey{}).(*Prompt)
 	if prompt != nil {
 		prompt.Fields = m["data_schema"]
+		prompt.BlocksConfirmation = ConfirmationBlocked(m["errors"])
 	} else if fields := publicFields(m["data_schema"]); len(fields) > 0 {
 		v["fields"] = fields
 		// Selector choices and suggested values can identify accounts and

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type remoteSession struct {
 	snapshot     atomic.Pointer[object]
 	approved     bool
 	submitted    bool
+	emptyRoot    string
 	inputsMu     sync.Mutex
 	inputsClosed bool
 	inputs       map[string]struct{}
@@ -309,7 +311,8 @@ func (m *Manager) RemoteAuth(ctx, binding context.Context, action, owner string,
 		return m.remotePublish(s, s.remoteStep()), nil
 	}
 	if step["kind"] == "form" || step["kind"] == "credentials" {
-		if !s.remote.remember(step, in.Data, s.view.Fields) {
+		// A validated synthetic confirmation has no engine input to remember.
+		if len(s.view.Fields) != 0 && !s.remote.remember(step, in.Data, s.view.Fields) {
 			return nil, invalid()
 		}
 		s.remote.submitted = true
@@ -421,7 +424,10 @@ func (s *session) remoteStep() object {
 	case "menu":
 		return s.remoteMenu(v)
 	case "form":
-		if !s.schemaExact || len(v.Fields) == 0 || len(v.Fields) > 16 {
+		if len(v.Fields) == 0 {
+			return s.remoteConfirmation()
+		}
+		if !s.schemaExact || len(v.Fields) > 16 {
 			return nil
 		}
 		if s.xiaomiAuto != nil && len(v.Fields) == 1 && v.Fields[0].Name == "home_infos" {
@@ -444,6 +450,25 @@ func (s *session) remoteStep() object {
 		return remoteFailure(v.Reason)
 	case "expired":
 		return remoteFailure("expired")
+	}
+	return nil
+}
+
+// Keep the actual engine schema (and its hash) empty. Only the remote
+// protocol needs a field to carry explicit consent.
+func (s *session) remoteConfirmation() object {
+	v := s.view
+	if s.remote == nil || s.remote.emptyRoot == "" || v.Stage != "form" || len(v.Fields) != 0 || v.Error != "" ||
+		(v.State != "pending" && v.State != "waiting_user") {
+		return nil
+	}
+	for _, r := range publicEnums {
+		if r.emptyConfirmation == "" || s.step != r.emptyConfirmation || s.req.Domain != r.domain ||
+			!catalog.MatchesInstalledRelease(s.remote.emptyRoot, r.domain, r.repository, r.commit, r.archive) {
+			continue
+		}
+		field := object{"name": "confirm", "type": "checkbox", "required": true, "secret": false, "label": s.local("Confirm setup", "确认完成接入")}
+		return object{"kind": "form", "fields": []object{field}}
 	}
 	return nil
 }
@@ -484,6 +509,13 @@ func (s *session) remoteInput(step, data object) (Input, bool) {
 			}
 		}
 	case "form":
+		if len(s.view.Fields) == 0 {
+			values := mapAt(data["values"])
+			if len(data) != 1 || len(values) != 1 || values["confirm"] != true || !reflect.DeepEqual(step, s.remoteConfirmation()) {
+				return in, false
+			}
+			return Input{Action: "submit", Data: object{}}, true
+		}
 		return s.remoteFormInput(step, data)
 	case "license":
 		return Input{Action: "confirm"}, len(data) == 1 && data["accepted"] == true
