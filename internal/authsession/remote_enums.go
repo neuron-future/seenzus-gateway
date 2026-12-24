@@ -9,6 +9,7 @@ type publicEnumOption struct {
 
 type publicEnumRule struct {
 	domain, step, field         string
+	labelZH                     string
 	repository, commit, archive string
 	defaultValue                float64
 	options                     []publicEnumOption
@@ -18,8 +19,10 @@ type publicEnumRule struct {
 // every release and option change independently of runtime translations.
 // v0.4.24: custom_components/midea_auto_cloud/{const.py CONF_SERVERS,
 // config_flow.py async_step_user} at the pinned GitHub revision.
+// Fixed caption from translations/zh-Hans.json, options.step.change_credentials.data.server.
 var publicEnums = []publicEnumRule{{
 	domain: "midea_auto_cloud", step: "user", field: "server",
+	labelZH:      "服务器",
 	repository:   "https://github.com/sususweet/midea_auto_cloud",
 	commit:       "116515622725f5ec67893a6ec40f70697c20f864",
 	archive:      "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05",

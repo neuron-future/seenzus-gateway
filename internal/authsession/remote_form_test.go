@@ -1079,6 +1079,7 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 		public bool
 	}{
 		{"schema", true}, {"cross-domain", false}, {"other-step", false}, {"changed", false},
+		{"ordinary-form", false}, {"preset-echo", false},
 		{"alternate", false}, {"space", false}, {"extra", false}, {"missing", false}, {"wrong-id", false},
 		{"swap", false}, {"wrong-default", false}, {"absent", false}, {"commit", false}, {"archive", false},
 		{"repository", false}, {"pending", false}, {"different-key", false}, {"string-id", false}, {"no-default", false}, {"reflected", false},
@@ -1101,6 +1102,10 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 			rows := []object{row, {"name": "extra", "type": "string"}, {"name": "account", "type": "string"}, {"name": "password", "type": "string"}}
 			opts := row["options"].([]any)
 			switch tc.kind {
+			case "ordinary-form":
+				res = map[string]string{p + "data.server": "区域"}
+			case "preset-echo":
+				rows[3]["suggested_value"] = "服务器"
 			case "absent", "repository", "commit", "archive", "pending":
 				manager = &Manager{root: t.TempDir()}
 				if tc.kind != "absent" {
@@ -1144,12 +1149,24 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 			case "no-label":
 				first[1] = nil
 			}
-			s := &session{remote: &remoteSession{}, req: Request{Domain: d}, step: stepID, translations: res, otherLanguage: alt,
+			s := &session{remote: &remoteSession{}, req: Request{Domain: d, Language: "zh-Hans"}, step: stepID, translations: res, otherLanguage: alt,
 				view: View{Fields: remoteFields(rows)}}
 			manager.describeForm(s, &s.view, rows)
 			step := s.remoteForm()
+			if tc.kind == "preset-echo" {
+				if step != nil {
+					t.Fatal("reviewed caption echoed a private preset")
+				}
+				return
+			}
 			assertHidden(t, step, "兰花", "7298", "BlueOrchid", "ExtraChoice")
 			fs := step["fields"].([]object)
+			if tc.kind == "ordinary-form" {
+				if fs[0]["label"] != "区域" || s.view.Fields[0].publicEnum != nil {
+					t.Fatal("private caption applied to ordinary form")
+				}
+				return
+			}
 			if fs[1]["secret"] != true || fs[0]["secret"] != !tc.public {
 				t.Fatal("wrong visibility")
 			}
@@ -1159,11 +1176,11 @@ func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
 				if !ok || !allowedFields(s.view.Fields[:1], data) || data["server"] != float64(2) {
 					t.Fatal("lost typed value")
 				}
-				if fs[0]["label"] != "server" || fs[0]["default"] != "choice-1" {
+				if fs[0]["name"] != "server" || fs[0]["label"] != "服务器" || fs[0]["default"] != "choice-1" {
 					t.Fatal("lost schema enum")
 				}
 			} else {
-				assertHidden(t, step, "MSmartHome", "美的美居")
+				assertHidden(t, step, "服务器", "MSmartHome", "美的美居")
 			}
 		})
 	}
@@ -1204,7 +1221,11 @@ func TestRemoteLoginProjection(t *testing.T) {
 				t.Fatal("credential protection")
 			}
 			f := fs[2]
-			if f["label"] != "server" || f["secret"] != false || f["default"] != "choice-1" || !reflect.DeepEqual(f["options"], []object{{"id": "choice-0", "name": "MSmartHome"}, {"id": "choice-1", "name": "美的美居"}}) {
+			wantLabel := "server"
+			if lang == "zh-Hans" {
+				wantLabel = "服务器"
+			}
+			if f["name"] != "server" || f["label"] != wantLabel || f["secret"] != false || f["default"] != "choice-1" || !reflect.DeepEqual(f["options"], []object{{"id": "choice-0", "name": "MSmartHome"}, {"id": "choice-1", "name": "美的美居"}}) {
 				t.Fatal("lost public enum", f)
 			}
 		})
