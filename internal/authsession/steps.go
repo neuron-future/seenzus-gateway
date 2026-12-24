@@ -137,6 +137,13 @@ func (m *Manager) advance(ctx context.Context, s *session, in Input) error {
 		}
 	case "form":
 		if in.Action == "submit" && allowedFields(s.view.Fields, in.Data) {
+			// Recheck activation under the background gate after queueing.
+			if s.remote != nil && len(s.view.Fields) == 0 {
+				if s.remoteConfirmation() == nil {
+					return invalid()
+				}
+				ctx = flow.ExpectedConfirmation(ctx, s.schemaHash)
+			}
 			data := in.Data
 			if data == nil {
 				data = object{}
@@ -299,6 +306,9 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 	s.xiaomiAuto = nil
 	s.schemaHash = ""
 	s.schemaExact = false
+	if s.remote != nil {
+		s.remote.emptyRoot = ""
+	}
 	s.formRows = nil
 	a := object{"domain": s.req.Domain, "request_id": s.id}
 	if s.req.Kind == "reauth" {
@@ -393,7 +403,10 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 				return nil
 			}
 		} else {
-			_ = decode(reply["fields"], &private.Fields)
+			if !decode(reply["fields"], &private.Fields) && s.remote != nil {
+				s.fail("unsupported_step")
+				return nil
+			}
 		}
 		if s.req.Agent {
 			s.formRows = private.Fields
@@ -412,6 +425,10 @@ func (m *Manager) flow(ctx context.Context, s *session, data object) error {
 		}
 		if hasError || fault != nil && fault.Code == "invalid_flow_arguments" {
 			v.Error = s.inputError(reply)
+		} else if s.remote != nil && len(private.Fields) == 0 && (fault == nil || fault.Code == "flow_input_required") &&
+			(reply["errors"] == nil || mapAt(reply["errors"]) != nil && len(mapAt(reply["errors"])) == 0) {
+			// A filtered or unsupported nonempty schema must never qualify.
+			s.remote.emptyRoot = m.root
 		}
 	case "menu":
 		if (!decode(reply["menu_options"], &v.Options) || prompt.IncompleteMenu) && s.remote != nil {

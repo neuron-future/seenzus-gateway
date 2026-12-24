@@ -9,6 +9,7 @@ type publicEnumOption struct {
 
 type publicEnumRule struct {
 	domain, step, field         string
+	emptyConfirmation           string // separate opt-in for an audited zero-input step
 	labelZH                     string
 	repository, commit, archive string
 	defaultValue                float64
@@ -22,6 +23,8 @@ type publicEnumRule struct {
 // Fixed caption from translations/zh-Hans.json, options.step.change_credentials.data.server.
 var publicEnums = []publicEnumRule{{
 	domain: "midea_auto_cloud", step: "user", field: "server",
+	emptyConfirmation: "confirm", // async_step_confirm creates the entry on {}.
+
 	labelZH:      "服务器",
 	repository:   "https://github.com/sususweet/midea_auto_cloud",
 	commit:       "116515622725f5ec67893a6ec40f70697c20f864",
