@@ -347,7 +347,11 @@ export function AccessPanel({
             {connector.bound && (
               <small>
                 {connector.source_name && connector.source_name + " · "}
-                {tr("已同步", "Synced")} {connector.device_count ?? 0} {tr("台设备", connector.device_count === 1 ? "device" : "devices")}
+                {!connector.connected
+                  ? tr("离线，等待重新同步", "Offline, waiting to sync again")
+                  : connector.catalog_ready && typeof connector.device_count === "number"
+                    ? <>{tr("目录已发布", "Catalog published")} · {connector.device_count} {tr("台设备", connector.device_count === 1 ? "device" : "devices")}</>
+                    : tr("等待设备目录", "Waiting for device catalog")}
                 {connector.connected && typeof connector.heartbeat_seconds === "number" &&
                   tr(" · 心跳 ", " · heartbeat ") + connector.heartbeat_seconds + tr(" 秒前", connector.heartbeat_seconds === 1 ? " second ago" : " seconds ago")}
               </small>
