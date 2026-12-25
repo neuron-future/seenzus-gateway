@@ -23,7 +23,9 @@ class PantherKit:
     absence of external network before entering the firstboot state machine.
     """
 
-    def __init__(self, run):
+    def __init__(self, run, arch="arm64"):
+        require(arch in ("arm64", "amd64"), "unsupported platform")
+        self.arch = arch
         self.run = run
 
     def inspect(self, tag, engine):
@@ -34,7 +36,7 @@ class PantherKit:
             require(ids == [engine.runtime_id], "unexpected tag ID")
         image, = json.loads(self.run("docker", "image", "inspect", tag))
         require(image["Id"] == engine.runtime_id and (image["Os"], image["Architecture"]) ==
-                ("linux", "arm64"), "engine identity")
+                ("linux", self.arch), "engine identity")
         if engine.release:
             refs = image.get("RepoDigests")
             require(isinstance(refs, list) and engine.release in refs, "missing repository digest")
@@ -61,6 +63,7 @@ class PantherKit:
         if image.engine.release:
             selection = ("--firstboot-release", image.engine.release)
         self.run("sh", "/opt/seenzus/deploy/panther-x2/install-panther-x2.sh", "--yes",
+                 "--skip-host-tuning",
                  "--binary-path", "/opt/seenzus/seenzus-gateway", "--sha256", image.binary,
                  "--firstboot-preloaded-id", image.engine.runtime_id,
                  "--firstboot-layers", ",".join(image.engine.layers), *selection)

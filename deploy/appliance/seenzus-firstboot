@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -IB
+import sys
+
+sys.path.insert(0, "/usr/lib/seenzus-firstboot")
+from appliance.linux import start
+
+if sys.argv[1:] not in ([], ["--initrd"]):
+    sys.exit(2)
+start(early=bool(sys.argv[1:]))

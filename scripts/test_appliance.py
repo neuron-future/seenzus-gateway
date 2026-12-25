@@ -11,7 +11,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from struct import pack_into
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -22,7 +22,7 @@ from appliance import firstboot as boot, flash, gpt, payload as p
 import engine_fixture as fixture
 from appliance.journal import BootJournal
 from appliance.panther import PantherKit, TARGET
-from appliance import oci
+from appliance import linux, linux_storage, oci
 
 BOARD = p.Board(("fixture,x2", "fixture,soc"), "pcb", "ddr", "emmc", "mmc",
                 "arm64", 512, p.digest(b"boot"))
@@ -626,6 +626,347 @@ class BootTests(Fixture):
         with self.assertRaises(ValueError):
             self.run_boot(h)
         h.load_local.assert_called_once()
+
+
+class LinuxTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.execute = Mock()
+        self.host = linux.LinuxHost(Mock(), self.image, "a"*64, "b"*64, self.execute)
+
+    def test_verify_seed_checks_both_oci_platforms_before_import(self):
+        installer = self.root / "install.sh"
+        installer.write_bytes(b"installer")
+        (self.root / "seenzus-gateway").write_bytes(self.seed.binary)
+
+        def stale(arch, runtime, files):
+            if arch == "amd64":
+                runtime["Env"][0] = "PYTHONPATH=/config/deps/ha-2026.12.1-py314"
+
+        def verify(pin, inputs):
+            (self.root / "engine.oci.tar").write_bytes(inputs["archive"].getvalue())
+            (self.root / "platform.json").write_bytes(inputs["platform_manifest"])
+            (self.root / "engine-debian-packages.tsv").write_bytes(inputs["packages"])
+            image = replace(self.image, engine=replace(engine, release=pin))
+            host = linux.LinuxHost(Mock(), image, p.digest(b"installer"), "b"*64, self.execute)
+            return host.verify_seed(image)
+
+        pin, inputs = release_inputs()
+        engine = p.inspect_engine(**inputs, arch="arm64", release=pin)
+        with patch.object(linux, "KIT", self.root), patch.object(linux, "INSTALLER", installer), \
+                patch.object(linux, "protected"):
+            self.assertTrue(verify(pin, inputs))
+            with self.assertRaisesRegex(ValueError, "engine path: PYTHONPATH"):
+                verify(*release_inputs(stale))
+        self.execute.assert_not_called()
+
+    def test_command_environment(self):
+        with patch.object(linux.subprocess, "run") as proc:
+            linux.run("docker", "image", "inspect", TARGET)
+            args, kwargs = proc.call_args
+            self.assertEqual(args[0], ("docker", "image", "inspect", TARGET))
+            self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["env"]["DOCKER_HOST"], "unix:///run/docker.sock")
+            self.assertFalse({"HTTP_PROXY", "DOCKER_CONTEXT", "DOCKER_CONFIG", "LD_PRELOAD"}
+                             & kwargs["env"].keys())
+            self.assertFalse(kwargs.get("shell"))
+
+    def test_profile_handoff(self):
+        board = replace(BOARD, arch="amd64")
+        image = replace(self.image, board=board,
+                        engine=replace(self.image.engine, release=oci.REPO+"@sha256:"+"a"*64))
+        with self.assertRaisesRegex(ValueError, "board not approved"):
+            linux.encode_profile(image, "a"*64, "b"*64)
+        handoff, receipt = self.root/"verified", self.root/"receipt"
+        lock = p.lock
+        with patch.object(linux, "HANDOFF", handoff), patch.object(linux, "RECEIPT", receipt), \
+                patch.object(linux, "protected"), patch.object(linux.platform, "machine",
+                                                               return_value="x86_64"), \
+                patch.object(p, "lock", side_effect=lambda observed: lock(observed, (board,))):
+            data = linux.encode_profile(image, "a"*64, "b"*64)
+            handoff.write_bytes(data)
+            receipt.write_text(p.digest(data))
+            self.assertEqual(linux.profile(False)[0], image)
+            handoff.write_bytes(data+b" ")
+            with self.assertRaisesRegex(ValueError, "profile mismatch"):
+                linux.profile(False)
+
+    def test_failed_reentry_and_mark(self):
+        with patch.object(linux.os, "geteuid", return_value=0, create=True), \
+                patch.object(linux.os, "umask"), patch.object(linux, "protected",
+                    return_value=Mock(st_mode=0o700)), patch.object(linux, "LinuxDisk") as disk, \
+                patch.object(linux, "STATE", self.root/"state"), \
+                patch.object(linux, "DONE", self.root/"complete"), \
+                patch.object(linux, "profile", return_value=(self.image, "a"*64, "b"*64, "c"*64)), \
+                patch.object(linux, "run") as run, patch.object(linux, "persist") as save, \
+                patch.object(boot, "firstboot", side_effect=InterruptedError) as invoke:
+            disk.return_value.disk.parts = (self.image.board.controller,)
+            with self.assertRaises(InterruptedError):
+                linux.start()
+            save.assert_not_called()
+            def finish(host, image, geometry, journal):
+                with journal.exclusive():
+                    journal.persist(dict(installed=True, proof=image.proof, inode=7))
+                    journal.mark_complete(image.proof)
+            invoke.side_effect = finish
+            run.side_effect = InterruptedError
+            with self.assertRaises(InterruptedError):
+                linux.start()
+            self.assertNotIn(linux.DONE, [c.args[0] for c in save.call_args_list])
+            run.side_effect = None
+            linux.start()
+            self.assertEqual(invoke.call_count, 2)
+            self.assertEqual([c.args[0] for c in save.call_args_list],
+                             [Path("/run/seenzus-finalizing")]*2 + [linux.DONE])
+            save.assert_called_with(linux.DONE, self.image.proof)
+            self.assertEqual(run.call_count, 2)
+            run.assert_called_with("systemctl", "daemon-reload")
+
+    def test_root_fsck_serialized(self):
+        unit = (Path(__file__).resolve().parents[1]/"deploy/appliance/seenzus-grow.service").read_text()
+        before = {dep for line in unit.splitlines() if line.startswith("Before=")
+                  for dep in line[7:].split()}
+        self.assertTrue({"systemd-fsck-root.service", "sysroot.mount"} <= before)
+        self.assertIn("RequiredBy=systemd-fsck-root.service", unit)
+
+    def test_fsck_codes(self):
+        disk = object.__new__(linux.LinuxDisk)
+        disk.early, disk.final, disk.root = True, object(), "fixture"
+        disk.geometry = lambda: (disk.final, False)
+        for code in (1, 2, 3, 4, 8, 16, 32, 128, -1):
+            with self.subTest(code=code):
+                disk.run = Mock(side_effect=[linux.subprocess.CalledProcessError(code, "e2fsck"), ""])
+                if code == 1:
+                    disk.check_and_resize_ext4(77)
+                    disk.run.assert_called_with("resize2fs", "fixture", "77")
+                else:
+                    with self.assertRaises((ValueError, linux.subprocess.CalledProcessError)):
+                        disk.check_and_resize_ext4(77)
+                    disk.run.assert_called_once_with("e2fsck", "-fp", "fixture")
+
+    def test_runtime_storage_required(self):
+        self.host.on_disk = lambda path: True
+        self.execute.return_value = '{"Containerd":{"Address":"/unexpected.sock"}}'
+        with patch.object(linux, "protected", return_value=Mock(st_dev=1)), \
+                patch.object(linux.os, "statvfs", create=True, return_value=Mock(
+                    f_bavail=10**8, f_frsize=4096, f_favail=10**7)):
+            for phase in ("import", "install"):
+                with self.subTest(phase=phase), self.assertRaises(ValueError):
+                    boot.capacity(self.host.space(phase))
+
+    def test_running_containerd_flags(self):
+        proc = self.root/"proc"
+        proc.mkdir()
+        with patch.object(Path, "samefile", return_value=True):
+            for arg in (b"--config=/custom", b"--root=/custom", b"-c\0/other"):
+                (proc/"cmdline").write_bytes(b"containerd\0"+arg+b"\0")
+                with self.assertRaisesRegex(ValueError, "custom containerd arguments"):
+                    linux_storage.check_process(proc, Mock())
+
+    def test_same_path_different_mount(self):
+        s = linux_storage
+        info = "/var/lib/docker overlayfs /run/containerd/containerd.sock"
+        detail = ("Type: io.containerd.snapshotter.v1\nID: overlayfs\nExports:\n"
+                  "   root /var/lib/containerd/io.containerd.snapshotter.v1.overlayfs\n"
+                  "Type: io.containerd.content.v1\nID: content\nExports:\n"
+                  "   root /var/lib/containerd/io.containerd.content.v1.content\n")
+        self.execute.side_effect = lambda *args: info if args[0] == "docker" else detail
+        with patch.object(s.socket, "SO_PEERCRED", 17, create=True), \
+                patch.object(s.socket, "AF_UNIX", 1, create=True), \
+                patch.object(s.socket, "socket") as sock, patch.object(s, "check_process"), \
+                patch.object(s, "docker_process", return_value=Path("/proc/456")), \
+                patch.object(Path, "exists", return_value=True), \
+                patch.object(Path, "samefile", autospec=True) as same:
+            sock.return_value.__enter__.return_value.getsockopt.return_value = (
+                s.struct.pack("3i", 123, 0, 0))
+            same.return_value = True
+            protected = Mock(return_value=Mock(st_dev=1))
+            self.assertEqual(s.storage_root(self.execute, protected), s.ROOT)
+            for path in (s.ADDRESS, "/var/lib/docker", "/run/docker.sock"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "dockerd view"):
+                    same.side_effect = lambda a, b: a.as_posix() != "/proc/456/root" + path
+                    s.storage_root(self.execute, protected)
+
+    def test_docker_socket_responder(self):
+        s = linux_storage
+        self.execute.return_value = "456\n"
+        with patch.multiple(s.socket, create=True, AF_UNIX=1, SO_PASSCRED=16,
+                            SCM_CREDENTIALS=2, MSG_CTRUNC=8, CMSG_SPACE=lambda _: 32), \
+                patch.object(s.socket, "socket") as sock, patch.object(Path, "samefile", return_value=True), \
+                patch.object(Path, "lstat", return_value=Mock(st_mode=s.stat.S_IFSOCK | 0o660, st_uid=0)):
+            receive = sock.return_value.__enter__.return_value.recvmsg
+            for pid, uid in ((456, 0), (789, 0), (456, 1000)):
+                receive.return_value = (b"H", [(s.socket.SOL_SOCKET, 2, s.struct.pack("3i", pid, uid, 0))],
+                                        0, None)
+                if (pid, uid) == (456, 0):
+                    self.assertEqual(s.docker_process(self.execute, Mock()), Path("/proc/456"))
+                else:
+                    with self.assertRaisesRegex(ValueError, "responder mismatch"):
+                        s.docker_process(self.execute, Mock())
+
+    def test_snapshotter_export(self):
+        detail = ("Type: io.containerd.snapshotter.v1\nID: overlayfs\nExports:\n"
+                  "   root  /alt/snapshots\nType: io.containerd.content.v1\nID: content\n"
+                  "Exports:\n   root  /var/lib/containerd/io.containerd.content.v1.content\n")
+        self.execute.side_effect = ["/var/lib/docker overlayfs /run/containerd/containerd.sock", detail]
+        with patch.object(linux_storage.socket, "SO_PEERCRED", 17, create=True), \
+                patch.object(linux_storage.socket, "AF_UNIX", 1, create=True), \
+                patch.object(linux_storage.socket, "socket") as sock, \
+                patch.object(linux_storage, "docker_process", return_value=Path("/proc/456")), \
+                patch.object(Path, "samefile", return_value=True), \
+                patch.object(linux_storage, "check_process") as check:
+            sock.return_value.__enter__.return_value.getsockopt.return_value = (
+                linux_storage.struct.pack("3i", 123, 0, 0))
+            with self.assertRaisesRegex(ValueError, "plugin roots"):
+                linux_storage.storage_root(self.execute, linux.protected)
+            check.assert_called_once_with(Path("/proc/123"), linux.protected)
+
+    def test_ssh_interrupted_pair(self):
+        # Synthetic file names and public output only. No private material.
+        directory = self.root/"ssh"
+        directory.mkdir()
+        key = directory/"ssh_host_ed25519_key"
+        key.write_bytes(b"fixture")
+        public = key.with_suffix(".pub")
+        self.host.ssh_disabled = Mock(return_value=True)
+        def execute(*args):
+            self.assertEqual(args[:2], ("ssh-keygen", "-y"))
+            name = Path(args[-1]).name
+            return {"ssh_host_ed25519_key":"ssh-ed25519", "ssh_host_ecdsa_key":"ecdsa-sha2-nistp256",
+                    "ssh_host_rsa_key":"ssh-rsa"}[name] + " Zml4dHVyZQ==\n"
+        self.execute.side_effect = execute
+        for kind in ("ecdsa", "rsa"):
+            (directory/("ssh_host_"+kind+"_key")).touch()
+        with patch.object(linux, "Path", side_effect=lambda name: directory/Path(name).name), \
+                patch.object(linux, "protected", side_effect=lambda path,*_: (
+                    Mock(st_mode=0o600) if path.exists() else path.stat())), \
+                patch.object(linux, "persist", side_effect=lambda path, data:
+                             path.write_bytes(data if isinstance(data, bytes) else data.encode())):
+            (directory/"hostname").write_text("fixture")
+            with patch.object(linux.socket, "gethostname", return_value="fixture"):
+                for partial in (None, "ssh-ed25519 invalid", "truncated"):
+                    if partial:
+                        public.write_text(partial)
+                    self.host.ensure_identity("fixture")
+                    self.assertTrue(self.host.host_keys_ready())
+                    self.assertEqual(public.read_text().split(), ["ssh-ed25519", "Zml4dHVyZQ=="])
+                    self.assertEqual(key.read_bytes(), b"fixture")
+                self.execute.side_effect = linux.subprocess.CalledProcessError(1, "ssh-keygen")
+                with self.assertRaises(linux.subprocess.CalledProcessError):
+                    self.host.ensure_identity("fixture")
+                self.assertTrue(self.host.ssh_disabled.called)
+
+
+    def test_reentry_docker_bridge(self):
+        links = [dict(ifname="br-000011112222", flags=["UP"], linkinfo=dict(info_kind="bridge")),
+                 dict(ifname="veth1", flags=["UP"], master="br-000011112222",
+                      linkinfo=dict(info_kind="veth"))]
+        self.execute.return_value = json.dumps(links)
+        self.assertTrue(self.host.offline())
+        links.append(dict(ifname="eth0", flags=["UP"], master="br-000011112222"))
+        self.execute.return_value = json.dumps(links)
+        self.assertFalse(self.host.offline())
+
+    def test_unit_order(self):
+        deploy = Path(__file__).resolve().parents[1]/"deploy/appliance"
+        unit = (deploy/"seenzus-firstboot.service").read_text()
+        self.assertIn("ConditionPathExists=!/etc/seenzus-firstboot/complete", unit)
+        self.assertIn("Type=oneshot", unit)
+        for dep in ("ConditionFirstBoot", "network-online.target", "docker.service",
+                    "seenzus-gateway.service", "Before=", "PrivateNetwork=yes"):
+            self.assertNotIn(dep, unit)
+        early = (deploy/"seenzus-grow.service").read_text()
+        for line in ("After=initrd-root-device.target", "Before=sysroot.mount",
+                     "RequiredBy=sysroot.mount", "DefaultDependencies=no"):
+            self.assertIn(line, early)
+        generator = (deploy/"seenzus-pending").read_text()
+        for name in ("containerd.service", "docker.service", "docker.socket", "/run/seenzus-finalizing",
+                     "seenzus-gateway.service", "/run/seenzus-docker-ready"):
+            self.assertIn(name, generator)
+
+    def test_completed_skip(self):
+        marker = self.root/"complete"
+        marker.write_text(self.image.proof)
+        with patch.object(linux, "DONE", marker), patch.object(linux, "protected"), \
+                patch.object(linux.os, "geteuid", return_value=0, create=True), \
+                patch.object(linux, "profile") as profile, patch.object(linux, "run") as run:
+            linux.start()
+            profile.assert_not_called()
+            run.assert_not_called()
+
+    def test_network_gate(self):
+        self.execute.return_value = '[{"ifname":"eth0","flags":["UP"]}]'
+        with self.assertRaisesRegex(ValueError, "external link"):
+            self.host.images(self.image.engine)
+        self.execute.assert_called_once_with("ip", "-j", "-d", "link")
+
+    def test_daemon_and_missing(self):
+        self.execute.side_effect = ['[{"ifname":"lo","flags":["UP"]}]', "", "",
+                                    "v2", "", ""]
+        with patch.object(linux, "persist"), patch.object(linux, "storage_root"):
+            self.assertEqual(self.host.images(self.image.engine), (None, None))
+        self.execute.side_effect = ["", ""]
+        with self.assertRaisesRegex(ValueError, "tag conflict"):
+            self.host.tag_local(self.image.engine)
+        calls = [c.args for c in self.execute.call_args_list]
+        self.assertEqual(calls[1:3], [("systemctl", "daemon-reload"),
+                                      ("systemctl", "start", "docker.service")])
+        self.assertFalse(any("pull" in args for args in calls))
+
+    def test_space_per_device(self):
+        self.host.on_disk = lambda path: True
+        def usage(path):
+            return Mock(f_bavail=1 if path == Path("/var/lib/containerd") else 10**8,
+                        f_frsize=4096, f_favail=10**7)
+        for phase in ("import", "install"):
+            with patch.object(linux, "storage_root", return_value=Path("/var/lib/containerd")), \
+                    patch.object(linux, "protected", side_effect=lambda path, _: Mock(st_dev=str(path))), \
+                    patch.object(linux.os, "statvfs", side_effect=usage, create=True):
+                with self.assertRaisesRegex(ValueError, "insufficient storage"):
+                    boot.capacity(self.host.space(phase))
+
+    def test_doctor(self):
+        ok = dict(engine_api="ready", control_api="ready")
+        self.host.offline = Mock(return_value=True)
+        with patch.object(linux, "Path") as path:
+            path.return_value.exists.side_effect = [True, False]*3
+            path.return_value.read_text.return_value = "hdr\n0: 0100007F:2640 remote 0A\n"
+            self.execute.return_value = json.dumps(dict(ok=True, data=dict(checks=ok)))
+            self.assertTrue(self.host.doctor())
+            self.execute.return_value = json.dumps(dict(ok=True, data=dict(checks=dict(ok, safe_mode=True))))
+            self.assertFalse(self.host.doctor())
+            path.return_value.read_text.return_value = "hdr\n0: 00000000:2640 remote 0A\n"
+            with self.assertRaisesRegex(ValueError, "listener"):
+                self.host.doctor()
+
+    def test_wait_for_engine_api(self):
+        self.host.offline = Mock(return_value=True)
+        self.host.doctor = Mock(side_effect=[False, True])
+        self.execute.return_value = '{"ok":true,"data":{"engine":{"managed":true}}}'
+        with patch.object(linux.time, "sleep") as sleep:
+            self.assertTrue(self.host.ready())
+            sleep.assert_called_once_with(3)
+        self.assertEqual(self.host.doctor.call_count, 2)
+
+    def test_x86_release_identity(self):
+        kit = PantherKit(self.execute, "amd64")
+        e = replace(self.image.engine, release=oci.REPO+"@sha256:"+"a"*64)
+        record = dict(Id=e.runtime_id, Architecture="amd64", Os="linux", RepoDigests=[e.release],
+                      RootFS=dict(Layers=e.layers))
+        self.execute.return_value = json.dumps([record])
+        self.assertEqual(kit.inspect(e.release, e), (e.runtime_id, e.layers))
+        for change in (dict(Architecture="arm64"), dict(RepoDigests=[]), dict(Id="wrong"),
+                       dict(RootFS=dict(Layers=[]))):
+            self.execute.return_value = json.dumps([dict(record, **change)])
+            with self.assertRaises(ValueError):
+                kit.inspect(e.release, e)
+
+    def test_no_late_writes(self):
+        disk = object.__new__(linux.LinuxDisk)
+        disk.early = False
+        for call in (lambda: disk.write_gpt([]), lambda: disk.check_and_resize_ext4(42)):
+            with self.assertRaises(ValueError):
+                call()
 
 
 if __name__ == "__main__":

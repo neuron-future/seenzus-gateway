@@ -1,7 +1,8 @@
 # Offline appliance core
 
-This library has no block-device opener, USB transport, signer, or production
-board entries. Run `python -B scripts/test_appliance.py` with Python 3.11+ and
+The planning library has no USB transport, signer or production board entries.
+Only the Linux initrd adapter opens a root disk for growth.
+Run `python -B scripts/test_appliance.py` with Python 3.11+ and
 cryptography. The tests create ordinary files and ephemeral signing fixtures.
 
 ## Host contracts
@@ -93,5 +94,69 @@ no network and an immutable /opt/seenzus. The host must reject partial or
 unowned installations and report a binary digest only for a verified installed
 service. The root-only disk stage is /var/lib/seenzus-firstboot/stage.
 Pairing remains an attended local operation after readiness. No LAN listener
-or invitation is created by this library. OS assembly, platform host, actual
-signing, tool qualification and hardware recovery are separate steps.
+or invitation is created by this library. OS assembly, actual signing, tool
+qualification and hardware recovery are separate steps.
+
+## Linux image integration
+
+These files are for an isolated appliance OS only. Never install the generator
+on the build host. The production allowlist is empty. The Step 3 fixture lacks
+the boot chain, initrd and trusted provisioning profile and cannot boot this path.
+
+1. After external release verification, use `linux.encode_profile(verified,
+   installer_sha256, unit_sha256)` with the Verified result, the exact kit
+   installer hash and the expected system-scope gateway unit hash. Provision
+   the resulting bytes and their lowercase SHA-256 separately from the raw
+   disk in an authenticated initrd as /etc/seenzus-firstboot/verified.json
+   and profile.sha256. The digest checks transport integrity. Trust depends
+   on authenticating the initrd and the pre-flash verification, including
+   board, boot chain, binary pins, partition layout and OCI inventory.
+   Keep /run across switch-root. Boot with a single root=PARTUUID= argument
+   using the lowercase canonical UUID. The flashing tool must have already
+   relocated both GPT copies and verified readback before first power-on.
+2. Both roots need Python 3.11+, scripts/appliance and engine_packages.py
+   under /usr/lib/seenzus-firstboot and deploy/appliance/seenzus-firstboot
+   as /usr/sbin/seenzus-firstboot (0755). Include blkid, blockdev,
+   udevadm, dumpe2fs, e2fsck and resize2fs in initrd. Install and enable
+   seenzus-grow.service **only in initrd** as required by sysroot.mount.
+   Enable both RequiredBy links. The generated systemd-fsck-root.service
+   waits for growth, including its pre-resize e2fsck. Status 1 permits
+   resizing, reboot-required or other error bits stop the job. Exclude
+   other growroot hooks and x-systemd.growfs from the initrd and root
+   configuration. Verify the generated dependency graph before qualification.
+   Check both GPTs and filesystem size every boot. Only the approved
+   final partition can grow. A damaged GPT, busy device or failed readback
+   requires supervised recovery. Never resume a raw flash automatically.
+3. In the installed root enable seenzus-firstboot.service and install
+   seenzus-pending (0755) in /usr/lib/systemd/system-generators. On a pending
+   boot its transient masks keep the daemon, socket and gateway from racing
+   identity creation. The adapter releases them with daemon-reload before
+   starting Docker. During finalization /run/seenzus-finalizing releases
+   the remaining network-online.target mask on daemon-reload. A failed
+   reload leaves the durable completion file absent and can be retried.
+   The system must keep physical links down and network managers disabled
+   throughout initialization. The service IP filter only covers its own
+   processes. Do not rely on it to isolate a separate Docker daemon.
+4. Use the standard Docker socket, external containerd with default config
+   and overlayfs snapshotter, no proxy, extra daemon arguments, remote
+   contexts or custom snapshotter paths. Put Docker, containerd, runtime
+   and staging on persistent filesystems with their mount units available.
+   The v1 storage budget assumes the qualified 2026.12.2 archive. Requalify
+   the incremental space estimates before changing engines. Include procps
+   for the vendor Docker unit's /bin/kill reload command. Include ctr.
+   Before both capacity checks, Docker must report the standard external
+   endpoint. Verify its root peer, executable, argv, open metadata database,
+   plugin exports and volume identities. Only the stock layout is supported,
+   with no containerd config overrides except disabled_plugins = ["cri"].
+   Configure log
+   limits and daemon defaults in the image. The firstboot installation skips
+   Panther host tuning. On amd64 it calls the verified native installer
+   directly with the pinned engine.
+5. Ship an empty machine-id, no host keys, ssh.service, ssh.socket and
+   sshd.service masked, ssh-keygen and hostname installed. Keep the kit at
+   /opt/seenzus with engine.oci.tar, platform.json, engine-debian-packages.tsv,
+   seenzus-gateway and deploy/panther-x2/install-panther-x2.sh. Ship no
+   gateway state, Docker images, ledger or completion file. The ledger lives
+   in /var/lib/seenzus-firstboot. A committed completion can reconstruct
+   /etc/seenzus-firstboot/complete after interruption. Subsequent activations
+   skip installation. Use the separate gateway doctor for live status.

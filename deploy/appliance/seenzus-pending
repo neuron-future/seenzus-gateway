@@ -1,0 +1,11 @@
+#!/bin/sh
+# Install in the appliance root's system-generators directory, never in initrd.
+set -eu
+[ ! -e /etc/seenzus-firstboot/complete ] || exit 0
+[ ! -e /run/seenzus-finalizing ] || exit 0
+# Avoid waiting for connectivity on a deliberately disconnected appliance.
+ln -s /dev/null "$2/network-online.target"
+[ ! -e /run/seenzus-docker-ready ] || exit 0
+for unit in containerd.service docker.service docker.socket seenzus-gateway.service; do
+    ln -s /dev/null "$2/$unit"
+done
