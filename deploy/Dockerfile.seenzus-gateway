@@ -6,7 +6,7 @@ RUN go mod download
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=0.3.3
+ARG VERSION=0.3.4
 ARG OTA_PUBLIC_KEY_HEX=""
 RUN set -eu; pin=""; \
   if [ -n "${OTA_PUBLIC_KEY_HEX:-}" ]; then \
