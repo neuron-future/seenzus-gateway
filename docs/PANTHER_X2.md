@@ -1,10 +1,12 @@
 # 黑豹 X2 部署与巡检
 
+首位内部试用交付前，请管理员确认实际包版本和引擎身份，另从同批源码领取用户配对卡 `docs/X2_PAIRING.md` 和内部验收表 `docs/X2_TRIAL.md`。两份材料均不在离线套件内。
+
 适用于 Rockchip RK3566（四核 Cortex-A55）、4 GB LPDDR4、32 GB eMMC 5.1 的 Panther X2。建议先用千兆有线网络安装 Armbian Debian Bookworm 或 Trixie Minimal。确认板型、引导介质和备份，再按板卡维护者指引刷机。本套件不写分区或引导器。容器验证只能说明 ARM64 用户态能运行，实机仍须检查温度、闪存、无线和断电恢复。
 
 ## 准备板卡
 
-以管理员登录板卡。下文用 root 的专用目录隔离安装输入。若只能用普通账号 SSH，先传到个人收件目录，再用 sudo 将**归档文件和清单**复制到该目录，进入 root shell 重新校验。不要以 root 执行普通用户可替换的脚本。
+以管理员登录板卡。下文用 root 的专用目录隔离安装输入。若只能用普通账号 SSH，先传到个人收件目录，再用 sudo 将**同批次的全部文件（含裸程序和两份清单）**复制到该目录，进入 root shell 重新校验。不要以 root 执行普通用户可替换的脚本。
 
 ```sh
 uname -sm
@@ -22,13 +24,15 @@ install -d -m 0700 /root/panther-030
 
 ## 在 Windows 制包和传输
 
-在仓库根目录，用已缓存模块的 Go 工具链、Python 3.11+ 和本地 ARM64 镜像运行下列 PowerShell 命令。将 SSH 地址替换为实际板卡地址。仅从可信构建机传输。保留终端中的三个 SHA-256，在板卡独立比对，清单本身不能证明发布者身份。
+在仓库根目录，用已缓存模块的 Go 工具链、Python 3.11+ 和本地 ARM64 镜像运行下列 PowerShell 命令。将 SSH 地址替换为实际板卡地址。仅从可信构建机传输。保留终端中的四个 SHA-256，在板卡独立比对，清单本身不能证明发布者身份。
 
 ```powershell
 python -B scripts/build_panther_x2.py
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 $board = 'root@panther-x2.local'
 $d = 'output/m4/panther-x2'
-& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
+& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/engine-debian-packages.tsv" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
+if ($LASTEXITCODE -ne 0) { throw 'Transfer failed' }
 ```
 
 构建器锁定不可变镜像 ID，核对配置摘要。若 Docker 返回 OCI 索引，逐级核对索引、ARM64 清单与配置摘要。离线包采用单镜像 Docker 归档，内部暂存标签由镜像配置摘要决定。安装时校验归档及镜像架构、层列表，导入后才设置正式标签。安装器收到 SIGTERM 或 SIGHUP 后会退出并清理临时副本。断电或强制终止后，先核实进程已退出，再检查 /tmp 下的 seenzus-gateway-panther.* 残留。中断留下同名暂存标签时先确认归属再清理。不要直接把其他来源的多镜像归档交给安装器。
@@ -38,8 +42,12 @@ $d = 'output/m4/panther-x2'
 先在板卡 root shell 中校验外层清单并解压。将清单和可信构建记录逐行比对后再执行。内层清单保留在 kit 下，与外层分开。可用下列命令从头完成离线安装。
 
 ```sh
+set -e
 cd /root/panther-030
-sha256sum -c SHA256SUMS.txt && mkdir -m 700 kit && tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit && mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
+sha256sum -c SHA256SUMS.txt
+mkdir -m 700 kit
+tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit
+mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
 cd kit
 sh deploy/panther-x2/install-panther-x2.sh --dry-run
 sh deploy/panther-x2/install-panther-x2.sh --yes
