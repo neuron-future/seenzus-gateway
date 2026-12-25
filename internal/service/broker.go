@@ -72,16 +72,20 @@ func prepareBroker(ctx context.Context, c *engine.Client) (brokerAuth, error) {
 	if err = os.MkdirAll(filepath.Join(c.Root, "mosquitto"), 0700); err != nil {
 		return a, err
 	}
+	return a, writeBrokerAccount(ctx, c, a)
+}
+
+func writeBrokerAccount(ctx context.Context, c *engine.Client, a brokerAuth) error {
 	record, err := passwordRecord(a)
 	if err != nil {
-		return a, err
+		return err
 	}
 	owner := engine.DataOwner()
 	if owner == "" {
 		owner = "0"
 	}
 	_, err = c.ComposeInput(ctx, strings.NewReader(record), []string{"mosquitto"}, "run", "--rm", "--no-deps", "-T", "--user", owner, "--entrypoint", "sh", "mosquitto", "-ec", updatePasswords)
-	return a, err
+	return err
 }
 func passwordRecord(a brokerAuth) (string, error) {
 	// Native mosquitto SHA512-PBKDF2 record. Only the salted verifier crosses

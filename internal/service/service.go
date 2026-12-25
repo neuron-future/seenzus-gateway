@@ -108,6 +108,9 @@ func Run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			c.Companions.Changed(nil)
 		}
 	}()
+	if err = recoverBroker(ctx, c, inspectBroker); err != nil {
+		return nil, err
+	}
 	if err = recoverLocked(ctx, c, states); err != nil {
 		return nil, err
 	}
@@ -224,7 +227,7 @@ func enable(ctx context.Context, c *engine.Client, s string, states engine.Servi
 		return err
 	}
 	if s == "mosquitto" {
-		if err = waitPort(ctx, c.BrokerPort); err != nil {
+		if err = WaitBroker(ctx, c); err != nil {
 			return err
 		}
 	}
@@ -297,12 +300,12 @@ func setEntry(ctx context.Context, c *engine.Client, id string, disabled any) er
 	}
 	return nil
 }
-func waitPort(ctx context.Context, port int) error {
+func waitPort(ctx context.Context, host string, port int) error {
 	ctx, done := context.WithTimeout(ctx, 25*time.Second)
 	defer done()
 	d := net.Dialer{Timeout: time.Second}
 	for {
-		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if err == nil {
 			conn.Close()
 			return nil
@@ -314,7 +317,9 @@ func waitPort(ctx context.Context, port int) error {
 		}
 	}
 }
-func WaitBroker(ctx context.Context, c *engine.Client) error { return waitPort(ctx, c.BrokerPort) }
+func WaitBroker(ctx context.Context, c *engine.Client) error {
+	return waitPort(ctx, c.BrokerHost(), c.BrokerPort)
+}
 
 // Companion logs may contain credentials, serial numbers or full payloads.
 // Return timestamps and lifecycle events without forwarding arbitrary text.

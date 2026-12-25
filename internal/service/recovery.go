@@ -13,8 +13,16 @@ import (
 // Recover finishes recorded deactivations. Call on writable daemon startup,
 // after restoring the engine and before starting gateway workers.
 func Recover(ctx context.Context, c *engine.Client) error {
+	return recoverServices(ctx, c, inspectBroker)
+}
+
+func recoverServices(ctx context.Context, c *engine.Client, inspect brokerInspection) error {
 	c.ServiceMu.Lock()
 	defer c.ServiceMu.Unlock()
+	// An unrelated unreadable service plan must not delay withdrawal.
+	if err := recoverBroker(ctx, c, inspect); err != nil {
+		return err
+	}
 	states, err := c.Services()
 	if err != nil {
 		return err

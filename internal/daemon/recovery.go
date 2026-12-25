@@ -142,6 +142,9 @@ func desiredRuntime(c *config.Settings, names []string) {
 // The journal stays authoritative until the exact observed set is back online
 // and the next normal startup's desired state has been saved.
 func (s *Server) resumeExact(ctx context.Context, names []string) (err error) {
+	if e := service.RecoverBroker(ctx, s.client); e != nil {
+		return e
+	}
 	states, err := s.client.Services()
 	if err != nil {
 		return err

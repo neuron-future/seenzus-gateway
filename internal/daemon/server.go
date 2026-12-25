@@ -148,6 +148,9 @@ func recoverEngine(parent context.Context, c *engine.Client) error {
 }
 
 func (s *Server) start(ctx context.Context) error {
+	if e := service.RecoverBroker(ctx, s.client); e != nil {
+		return e
+	}
 	if !config.ExternalEngine(s.root) {
 		if err := s.client.Up(ctx); err != nil {
 			return err

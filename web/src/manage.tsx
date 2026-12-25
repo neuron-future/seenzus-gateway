@@ -26,6 +26,7 @@ import {
   type Service,
   type Token,
 } from "./api";
+import { BrokerPanel } from "./broker";
 import { PairPanel } from "./pair";
 import { CopyButton, Dot, Empty, Modal, Notice, Switch } from "./ui";
 
@@ -141,11 +142,13 @@ export function AgentGuide({
 }
 export function ServicePanel({
   svc,
+  visible,
   admin,
   toggle,
   revision,
 }: {
   svc: Service;
+  visible?: number;
   admin: boolean;
   toggle: () => void;
   revision: number;
@@ -214,6 +217,7 @@ export function ServicePanel({
           />
         </div>
       </section>
+      {svc.name === "mosquitto" && <BrokerPanel visible={visible} admin={admin} enabled={svc.enabled && !svc.disable_pending} />}
       <section class="panel">
         <div class="panel-head">
           <h2>

@@ -186,7 +186,7 @@ The supplied engine template selects the API, onboarding and recorder integratio
 
 | Service | Deployment |
 |---|---|
-| Mosquitto | Local MQTT devices and Zigbee2MQTT use `mosquitto:1883` inside Compose. The broker requires a local account. Host access defaults to loopback. Set `SEENZUS_GATEWAY_MQTT_BIND` to the gateway's LAN address to serve local devices. The seenzus connector has a separate cloud connection. |
+| Mosquitto | Local MQTT devices and Zigbee2MQTT use `mosquitto:1883` inside Compose. The broker requires a local account. Host access defaults to loopback. Use the personal gateway’s local administrator page to review and confirm one LAN address. Manual Compose deployments manage their own bind settings. The seenzus connector has a separate cloud connection. |
 | Zigbee2MQTT | On Linux set `SEENZUS_GATEWAY_ZIGBEE_DEVICE` to the stable `/dev/serial/by-id/…` path. Open its local setup at port 8080, select the adapter and enter broker credentials. The full-file Zigbee profile also starts Mosquitto. |
 | Matter Server | The template targets native Linux with working IPv6 and multicast. Host networking serves discovery, while the WebSocket API binds to the Docker host-gateway address (`SEENZUS_GATEWAY_MATTER_BIND`, default `172.17.0.1`). Set this to the actual host-gateway IP and connect the engine to `ws://host.docker.internal:5580/ws`. Fabric data persists under `matter/`. Local Bluetooth commissioning requires a host-specific BlueZ setup. |
 
@@ -208,3 +208,18 @@ For adapter setup and host networking requirements, see [Zigbee2MQTT Docker inst
 - 切换前会记录原运行容器的本地镜像 ID。启动、认证、设备同步、版本或运行镜像核验失败时，系统用原 ID 重建并重新验证。回滚成功后配置中的 `engine_image` 保留该 `sha256:…` ID，即使原配置为空或标签已变化也不会跟随标签。请保留本地镜像，勿清理未标记镜像。升级卡片刷新后仍显示最近一次结果，试运行失败的摘要禁止重试，请等待新的签名镜像。
 - 切换或回滚中断后，启动可写守护进程会先重试恢复。原镜像缺失时，先从可信的原镜像归档恢复相同 ID 再重启。恢复仍失败时保留事务记录，不要手动清除或重写它。
 - 自动恢复失败或升级完成后需要人工恢复时，先停止该实例并保留故障现场。用同一安装身份恢复升级前的本机配置及匹配的引擎数据备份，保留原绑定和鉴权文件，确保原镜像在本地，再按原安装方式启动。复查版本、设备状态与连接。镜像回滚不能撤销已完成的数据库迁移；不要让旧引擎直接使用不兼容的新数据。`update rollback` 仅处理网关程序。
+
+
+## 个人版 Mosquitto 局域网接入
+
+升级提示：托管个人版重建 Mosquitto 时不再沿用旧的 `SEENZUS_GATEWAY_MQTT_BIND`。仅靠该变量接入的设备会断开。先安排维护窗口，在本机重新选择并确认。旧容器在重建前可能仍在监听，请先核对实际端口。
+
+已有 Broker 时沿用原服务。只连接 seenzus 云端无需本地 Broker。以下步骤仅适用于个人版托管的本机 Docker，先确认 Docker 指向本机。不要在共享网络、不受信网络或需要 TLS、逐设备主题隔离的环境中开放此端口。
+
+1. 在网关主机直接打开本机管理页，进入本地伴随服务的 Mosquitto。新建时先启用服务，初始仅监听 127.0.0.1。已配置过的主机会沿用保存的选择。MCP 开关不能指定地址或账号。
+2. 点击“在本机检查接入选项”。核实家庭网卡、私有 IPv4 和宿主机端口（默认 1883）。不要选择虚拟、隧道或公司网卡。端口映射只限制目标地址，其他网络能否访问仍取决于路由与防火墙。本操作不修改防火墙。
+3. 仅在该页面设置设备账号的独立强密码，妥善保管，勿发至聊天或日志。设备共用该账号，明文 MQTT 可读写共享主题。输入完整地址与端口确认后会重建本地 Broker，短暂中断连接。引擎使用自己的账号。
+4. 用另一台家庭设备核对端口可达，输入设备账号验证认证。启用 MQTT 发现或手工映射主题，再检查设备数量、目标设备和实时状态。仅有本地运行提示或其他设备可见不能证明本次认证成功。
+5. 换网、换密码或恢复备份前先撤销局域网监听。撤销会轮换专用设备账号并恢复回环，其他账号和云端绑定保持不变。设备需重新配置。若发生端口冲突或撤销未确认，先检查实际容器状态和端口映射，确认撤销完成前不能假定端口已关闭。停用服务本身不撤销已保存的选择。
+
+启动时会先处理未完成的应用或撤销。若提示撤销未确认，请检查本机 Docker、存储权限和实际端口映射，恢复可用后重试撤销或重启网关。不要手改选择文件。只要目标主机仍有开放选择或未完成撤销，恢复备份就会在替换文件前停止。请先完成撤销，再恢复，核对备份中的其他账号，确有需要时由本人重新确认并设置新的设备密码。

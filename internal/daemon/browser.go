@@ -207,7 +207,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
-	if r.URL.Path == "/api/web/command" {
+	if r.URL.Path == "/api/web/command" || r.URL.Path == "/api/web/broker" {
 		return decodeCommand(w, d, dst)
 	}
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {

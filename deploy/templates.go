@@ -183,6 +183,19 @@ func VerifyPins(dir string, machine bool) error {
 	return verifyFiles(dir, "compose.pinned.yml")
 }
 
+// VerifyBroker requires the stock authentication policy before publishing
+// a personal broker beyond loopback, including after a restore.
+func VerifyBroker(dir string) error {
+	if err := CheckReleaseTemplates(dir, false); err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(dir, "mosquitto"))
+	if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("unsafe broker configuration directory")
+	}
+	return verifyFiles(dir, "compose.mosquitto.yml", "mosquitto/mosquitto.conf")
+}
+
 func VerifyUpdate(dir string) error { return verifyFiles(dir, "compose.update.yml") }
 func verifyFiles(dir string, names ...string) error {
 	for _, name := range names {
