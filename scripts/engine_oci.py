@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tarfile
+import tempfile
 
 import engine_packages as packages
 
@@ -104,7 +105,16 @@ def prepare(layout, dest):
     wrapper = json.dumps({"schemaVersion": 2, "manifests": [
         {"mediaType": INDEX, "digest": ref, "size": len(raw)}]}).encode()
     if path.read_bytes() != wrapper:
-        path.write_bytes(wrapper)
+        # A direct index may be a hard link to the verified digest blob.
+        # Replace only the directory entry, never the shared file contents.
+        tmp = tempfile.NamedTemporaryFile(dir=layout, delete=False)
+        replacement = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(wrapper)
+            replacement.replace(path)
+        finally:
+            replacement.unlink(missing_ok=True)
     return ref
 
 

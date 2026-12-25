@@ -254,6 +254,36 @@ class DistributionChecks(unittest.TestCase):
                          (before.st_mode, before.st_ino, before.st_mtime_ns))
         self.assertEqual(index.read_bytes(), original)
 
+    def test_hardlinked_index(self):
+        import engine_oci as oci
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        index = layout / "blobs/sha256" / digest[7:]
+        original = index.read_bytes()
+        wrapper.unlink()
+        wrapper.hardlink_to(index)
+        self.assertTrue(wrapper.samefile(index))
+        self.assertEqual(oci.prepare(layout, self.meta), digest)
+        self.assertEqual("sha256:" + policy.sha(index.read_bytes()), digest)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(wrapper.samefile(index))
+        self.assertEqual(oci.prepare(layout, self.meta), digest)
+
+    def test_failed_index_replace(self):
+        import engine_oci as oci
+        from unittest.mock import patch
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        original = (layout / "blobs/sha256" / digest[7:]).read_bytes()
+        wrapper.write_bytes(original)
+        before = set(layout.iterdir())
+        with patch.object(Path, "replace", side_effect=OSError), self.assertRaises(OSError):
+            oci.prepare(layout, self.meta)
+        self.assertEqual(set(layout.iterdir()), before)
+        self.assertEqual(wrapper.read_bytes(), original)
+
     def test_conflicting_index(self):
         import engine_oci as oci
         layout = self.make_oci()
