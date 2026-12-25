@@ -294,6 +294,24 @@ func TestAbortPendingRetry(t *testing.T) {
 	}
 }
 
+// Expire the parent budget on demand. A short wall-clock deadline can
+// expire during persistence, while a longer one allows a second DELETE.
+type orphanBudget struct {
+	context.Context
+	expired chan struct{}
+}
+
+func (b orphanBudget) Done() <-chan struct{} { return b.expired }
+
+func (b orphanBudget) Err() error {
+	select {
+	case <-b.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func TestOrphanBudgetExhausted(t *testing.T) {
 	for _, retry := range []string{"startup", "connect"} {
 		t.Run(retry, func(t *testing.T) {
@@ -337,6 +355,7 @@ func TestOrphanBudgetExhausted(t *testing.T) {
 				}
 			}
 			var attempts, a, b atomic.Int32
+			ctx := orphanBudget{context.WithoutCancel(t.Context()), make(chan struct{})}
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "DELETE" {
 					if attempts.Add(1) == 1 {
@@ -344,7 +363,12 @@ func TestOrphanBudgetExhausted(t *testing.T) {
 						if r.URL.Path != path+"/flowA" {
 							t.Error("expected flowA first")
 						}
-						<-r.Context().Done()
+						close(ctx.expired)
+						select {
+						case <-r.Context().Done():
+						case <-time.After(5 * time.Second):
+							t.Error("DELETE outlived the cleanup budget")
+						}
 						return
 					}
 					switch r.URL.Path {
@@ -374,10 +398,6 @@ func TestOrphanBudgetExhausted(t *testing.T) {
 			defer api.Close()
 			port := api.Listener.Addr().(*net.TCPAddr).Port
 			c := engine.New(root, "", port, 0)
-			// Fit only one minimum slice so this still exercises exhaustion
-			// of the parent deadline, not just the first DELETE's deadline.
-			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-			defer cancel()
 			if err := CleanupOrphans(ctx, c); !errors.Is(err, context.DeadlineExceeded) || attempts.Load() != 1 {
 				t.Fatalf("expected only the first DELETE to exhaust the budget, got %d attempts, %v", attempts.Load(), err)
 			}
