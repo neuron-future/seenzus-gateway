@@ -25,7 +25,7 @@ func (f *Fault) Error() string                      { return f.Message }
 func NewError(exit int, code, message string) error { return &Fault{exit, code, message} }
 
 // BuildVersion is shared by the CLI, pairing requests and MQTT presence.
-var BuildVersion = "0.3.3"
+var BuildVersion = "0.3.4"
 
 type Settings struct {
 	InstallID   string         `json:"install_id"`

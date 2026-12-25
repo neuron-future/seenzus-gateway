@@ -31,7 +31,7 @@ python -B scripts/build_panther_x2.py
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 $board = 'root@panther-x2.local'
 $d = 'output/m4/panther-x2'
-& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/engine-debian-packages.tsv" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
+& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/engine-debian-packages.tsv" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.4-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
 if ($LASTEXITCODE -ne 0) { throw 'Transfer failed' }
 ```
 
@@ -46,7 +46,7 @@ set -e
 cd /root/panther-030
 sha256sum -c SHA256SUMS.txt
 mkdir -m 700 kit
-tar -xzf seenzus-gateway-panther-x2-0.3.3-linux-arm64.tar.gz -C kit
+tar -xzf seenzus-gateway-panther-x2-0.3.4-linux-arm64.tar.gz -C kit
 mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
 cd kit
 sh deploy/panther-x2/install-panther-x2.sh --dry-run
