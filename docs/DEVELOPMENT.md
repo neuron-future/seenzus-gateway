@@ -170,8 +170,10 @@ the upstream engine version is unchanged.
 Run `go test -p=1 -count=1 ./...` and `go test -p=1 -race -count=1 ./...`
 separately on an idle local disk when comparing deadline behavior. Keep the
 original failing parallel run. The tests use real durable writes before
-issuing a DELETE and after each attempt. A delayed flush can exhaust the
-300 ms parent or the per-item share of the four-second batch. Run
+issuing a DELETE and after each attempt. `TestAbortPendingRetry` gives the
+client two seconds to reach the handler and time out. The separate registry
+delay test holds the lock through a 300 ms deadline and requires zero requests.
+A delayed flush can also exhaust the per-item share of the four-second batch. Run
 `go test -race -count=3 -run 'Test(AbortPendingRetry|LargeOrphanBatchPrioritizesUntriedAfterRestart)' ./internal/flow`
 to check the original scenarios and the delayed registry transition.
 Account for untried records on restart. Never raise the cleanup deadlines
