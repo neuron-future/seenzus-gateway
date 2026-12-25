@@ -154,6 +154,10 @@ func TestAbortPendingRetryAfterRegistryDelay(t *testing.T) {
 }
 
 func TestAbortPendingRetry(t *testing.T) {
+	// Abort persists the pending owner before sending DELETE. Allow for slow
+	// Windows race builds here; TestAbortPendingRetryAfterRegistryDelay covers
+	// expiry before the request reaches the server.
+	const abortTimeout = 2 * time.Second
 	for _, tc := range []struct {
 		name    string
 		timeout bool
@@ -180,7 +184,7 @@ func TestAbortPendingRetry(t *testing.T) {
 						if tc.timeout {
 							select {
 							case <-r.Context().Done():
-							case <-time.After(2 * time.Second):
+							case <-time.After(2 * abortTimeout):
 								t.Error("DELETE did not time out")
 							}
 							return
@@ -219,11 +223,11 @@ func TestAbortPendingRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), abortTimeout)
 			defer cancel()
 			err := Abort(ctx, c, target)
 			if err == nil || attempts.Load() != 1 || tc.timeout && !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("expected failed DELETE, got %v", err)
+				t.Fatalf("expected one failed DELETE, got %d attempts, err=%v", attempts.Load(), err)
 			}
 			check := func(pending bool) {
 				t.Helper()
