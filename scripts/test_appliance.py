@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from appliance import firstboot as boot, flash, gpt, payload as p
+import engine_fixture as fixture
 from appliance.journal import BootJournal
 from appliance.panther import PantherKit, TARGET
 from appliance import oci
@@ -73,7 +74,7 @@ def engine(layer=b"layer"):
     return dict(archive=archive, packages=packages, platform_manifest=manifest)
 
 
-def release_inputs():
+def release_inputs(change=None):
     blobs = {"oci-layout": b'{"imageLayoutVersion":"1.0.0"}'}
 
     def add(content, media):
@@ -84,8 +85,14 @@ def release_inputs():
     manifests = []
     inventory = b""
     for arch in ("amd64", "arm64"):
-        layer = arch.encode()
-        config = p.canonical(dict(os="linux", architecture=arch,
+        runtime, files = fixture.runtime(), fixture.files()
+        if change:
+            change(arch, runtime, files)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:") as archive:
+            fixture.add_files(archive, files + [("platform", arch.encode())])
+        layer = buf.getvalue()
+        config = p.canonical(dict(os="linux", architecture=arch, config=runtime,
                                   rootfs=dict(type="layers", diff_ids=["sha256:"+p.digest(layer)])))
         manifest = p.canonical(dict(schemaVersion=2, config=add(config, "config.v1+json"),
                                     layers=[add(gzip.compress(layer, mtime=0), "layer.v1.tar+gzip")]))
@@ -105,6 +112,26 @@ def release_inputs():
             tar.addfile(info, io.BytesIO(content))
     return pin, dict(archive=archive, packages=f"# index\t{root['digest']}\n".encode()+inventory,
                      platform_manifest=manifest)
+
+
+class ReleaseIdentity(unittest.TestCase):
+    def test_other_platform_identity(self):
+        for name, mutate in fixture.invalid_identities():
+            def change(arch, runtime, files):
+                if arch == "amd64":
+                    mutate(runtime, files)
+            with self.subTest(name=name):
+                pin, inputs = release_inputs(change)
+                with self.assertRaises(ValueError):
+                    p.inspect_engine(**inputs, arch="arm64", release=pin)
+
+    def test_self_consistent_wrong_path(self):
+        def wrong(arch, runtime, files):
+            if arch == "arm64":
+                runtime["Env"][0] = "PYTHONPATH=/config/deps/ha-2026.12.1-py314"
+        pin, inputs = release_inputs(wrong)
+        with self.assertRaises(ValueError):
+            p.inspect_engine(**inputs, arch="arm64", release=pin)
 
 
 class Fixture(unittest.TestCase):

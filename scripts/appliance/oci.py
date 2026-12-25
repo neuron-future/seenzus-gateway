@@ -4,11 +4,24 @@ import hashlib
 import json
 import tarfile
 
+from .engine_identity import check_config, checked_members
 from .gpt import require
 from .payload import Engine, digest, engine_packages, hashes, unique
 
 REPO = "ghcr.io/neuron-future/seenzus-gateway-engine"
 OCI = "application/vnd.oci.image."
+
+
+class LayerReader:
+    """Hash uncompressed bytes during the tar scan, including trailing padding."""
+    def __init__(self, data):
+        self.data = data
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        block = self.data.read(size)
+        self.digest.update(block)
+        return block
 
 
 def stage_name(pin):
@@ -77,13 +90,18 @@ def inspect_release(archive, packages, platform_manifest, arch, pin):
             config = decode(metadata(blob(manifest["config"], "config.v1+json")))
             require((config["os"], config["architecture"]) == ("linux", platform)
                     and config["rootfs"]["type"] == "layers", "platform config")
+            check_config(config)
             layers = tuple(config["rootfs"]["diff_ids"])
-            require(layers and len(layers) == len(manifest["layers"]), "layer count")
-            for layer, diff in zip(manifest["layers"], layers):
-                path = blob(layer, "layer.v1.tar+gzip")
-                with tar.extractfile(path) as f, gzip.GzipFile(fileobj=f) as data:
-                    require("sha256:" + hashlib.file_digest(data, "sha256").hexdigest() == diff,
-                            "DiffID")
+            require(len(layers) == len(manifest["layers"]) == 1, "layer count")
+            path = blob(manifest["layers"][0], "layer.v1.tar+gzip")
+            with tar.extractfile(path) as f, gzip.GzipFile(fileobj=f) as data:
+                reader = LayerReader(data)
+                with tarfile.open(fileobj=reader, mode="r|", bufsize=256 * 1024) as archive_layer:
+                    for _ in checked_members(archive_layer):
+                        pass
+                while reader.read(256 * 1024):
+                    pass
+                require("sha256:" + reader.digest.hexdigest() == layers[0], "DiffID")
             if platform == arch:
                 require(raw == platform_manifest, "selected manifest")
                 selected = Engine(manifest["config"]["digest"], layers, checksum,

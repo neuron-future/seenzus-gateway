@@ -14,10 +14,19 @@ import check_compliance as policy
 import ota_pages as pages
 import ota_release as ota
 import engine_packages
+import engine_fixture as fixture
 import engine_sources as sources
 
 
 class EngineVersionContract(unittest.TestCase):
+    def test_identity_contract(self):
+        import engine_oci
+        from appliance import engine_identity, panther
+        self.assertEqual(engine_identity.VERSION, policy.ENGINE)
+        self.assertEqual(panther.TARGET, "seenzus-gateway-engine:" + policy.ENGINE)
+        with self.assertRaises(ValueError):
+            engine_oci.decode(b'{"config":{"Env":[],"env":[]}}')
+
     def test_release_cli_opt_in(self):
         import release
         from unittest.mock import patch
@@ -192,7 +201,16 @@ class DistributionChecks(unittest.TestCase):
             with self.subTest(item=item), self.assertRaisesRegex(ValueError, "engine file"):
                 self.make_oci(item)
 
-    def make_oci(self, restricted=None):
+    def test_old_entry_with_correct_permissions(self):
+        with self.assertRaises(ValueError):
+            self.make_oci("old")
+
+    def test_export_identity(self):
+        for name, mutate in fixture.invalid_identities():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.make_oci(name, mutate)
+
+    def make_oci(self, restricted=None, mutate=None):
         import engine_oci as oci
         import tarfile
         layout = self.root / (restricted or "oci")
@@ -207,6 +225,11 @@ class DistributionChecks(unittest.TestCase):
         manifests = []
         for arch in engine_packages.ARCHES:
             platform = {"os": "linux", "architecture": arch}
+            runtime, files = fixture.runtime(), fixture.files()
+            if arch == "amd64" and mutate:
+                mutate(runtime, files)
+            if arch == "arm64" and restricted == "old":
+                files[0] = (fixture.ENTRY, fixture.OLD_ENTRY)
             layer = io.BytesIO()
             rows = f"demo:{arch}\t1.0+b1\tdemo\t1.0\nlibdemo\t1.0\tdemo\t1.0\n".encode()
             with tarfile.open(fileobj=layer, mode="w:gz") as archive:
@@ -214,20 +237,18 @@ class DistributionChecks(unittest.TestCase):
                 parent.type = tarfile.DIRTYPE
                 parent.mode = 0o644 if restricted == "parent" else 0o755
                 archive.addfile(parent)
-                for item, path, mode in [
-                    ("entry", "usr/local/bin/seenzus-gateway-engine-entry", 0o755),
-                    ("template", "usr/local/share/seenzus-gateway/configuration.yaml", 0o644),
-                ]:
-                    entry = tarfile.TarInfo(path)
-                    entry.mode = 0o600 if restricted == item and arch == "arm64" else mode
-                    entry.size = 1
-                    archive.addfile(entry, io.BytesIO(b"x"))
+                fixture.add_files(archive, files, restricted == "entry" and arch == "arm64")
+                entry = tarfile.TarInfo("usr/local/share/seenzus-gateway/configuration.yaml")
+                entry.mode = 0o600 if restricted == "template" and arch == "arm64" else 0o644
+                entry.size = 1
+                archive.addfile(entry, io.BytesIO(b"x"))
                 for name, data in [("PACKAGES.tsv", rows), ("os-release", b"VERSION_CODENAME=trixie\n"),
                                    ("sources.list.d/debian.sources", b"Types: deb\n")]:
                     entry = tarfile.TarInfo(oci.ROOT + name)
                     entry.size = len(data)
                     archive.addfile(entry, io.BytesIO(data))
-            manifest = {"config": blob(json.dumps(platform).encode()), "layers": [blob(layer.getvalue())]}
+            config = dict(platform, config=runtime)
+            manifest = {"config": blob(json.dumps(config).encode()), "layers": [blob(layer.getvalue())]}
             manifests.append(dict(blob(json.dumps(manifest).encode()), platform=platform))
         raw = json.dumps({"mediaType": oci.INDEX, "schemaVersion": 2, "manifests": manifests}).encode()
         (layout / "index.json").write_bytes(raw)

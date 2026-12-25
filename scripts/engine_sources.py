@@ -185,7 +185,8 @@ def build(metadata, spool, dest, tag, limit=LIMIT):
             "engine/extract_base_reqs.py", "engine/prepare_image.py", "engine/trim_arm64.py",
             "engine/constraints-2026.12.2.txt",
             ".dockerignore", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt",
-            "scripts/engine_sources.py", "scripts/engine_packages.py", "scripts/engine_oci.py"]:
+            "scripts/engine_sources.py", "scripts/engine_packages.py", "scripts/engine_oci.py",
+            "scripts/appliance/engine_identity.py"]:
         check(name in tracked and (ROOT / name).resolve() == ROOT / name, "Untracked or redirected build input")
         entries[name] = ROOT / name
     entries[packages.NAME] = metadata / packages.NAME
