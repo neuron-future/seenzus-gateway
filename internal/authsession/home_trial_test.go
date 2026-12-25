@@ -109,9 +109,26 @@ func TestHomeTrialOffline(t *testing.T) {
 		s := &session{id: stop, ctx: life, cancel: cancel, req: Request{Kind: "integration", Domain: domain, Language: "zh-Hans"}, view: View{State: "pending", Stage: "start", Revision: 1}}
 		step := func(action string, data object) View {
 			t.Helper()
+			s.mu.Lock()
+			defer m.release(s)
 			v, err := m.submitLocked(ctx, s, Input{Action: action, Data: data})
 			if err != nil {
 				t.Fatal(err)
+			}
+			// Inspect the real cleanup handoff before release clears it. This
+			// manager has no engine; DELETE is covered separately by lifecycle_test.
+			if action == "cancel" {
+				target := s.pendingAbort
+				if stop == "oauth" {
+					if target == nil || target.Action != "connect" || target.RequestID != s.id || target.Domain != domain || target.FlowID != "test" {
+						t.Fatal("missing owned abort target")
+					}
+				} else if target != nil {
+					t.Fatal("abort before flow")
+				}
+				if s.startedFlow || s.flowID != "" || s.oauth {
+					t.Fatal("active cancelled flow")
+				}
 			}
 			return v
 		}
@@ -126,14 +143,18 @@ func TestHomeTrialOffline(t *testing.T) {
 			}
 		}
 		if stop != "finish" {
-			if step("cancel", nil).Error != "cancelled" || step("refresh", nil).State != "failed" || loaded {
-				t.Fatal("late completion after cancellation")
+			before := flows
+			if step("cancel", nil).Error != "cancelled" || step("refresh", nil).Error != "cancelled" || loaded || flows != before {
+				t.Fatal("cancelled session advanced on refresh")
 			}
 			continue
 		}
 		v = step("refresh", nil)
 		if !loaded || v.State != "completed" || v.Summary == nil || v.Summary.DeviceCount == nil || *v.Summary.DeviceCount != 0 {
 			t.Fatal("expected loaded without discovery", v.State)
+		}
+		if s.id != "finish" || v.Summary.EntryID != "entry" {
+			t.Fatal("unexpected discovery owner")
 		}
 		discovered = true
 		v = m.currentView(ctx, s)

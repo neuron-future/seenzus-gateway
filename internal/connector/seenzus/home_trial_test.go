@@ -39,15 +39,15 @@ func (p *homeTrialLamp) PrepareControl(domain, service string, body object, pers
 	}, nil
 }
 
-// A test oracle only. Binding generation belongs to the receiver's context,
-// not the wire catalog. A clear invalidates freshness, never proves zero.
+// Inspect gateway publications only. Receiver-side binding and freshness
+// checks require the application. This session never retries a write.
 func TestHomeTrialLamp(t *testing.T) {
 	root := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		p := &homeTrialLamp{syncFixturePool: &syncFixturePool{changed: make(chan struct{})}}
 		c := &Connector{pool: p, root: root}
 		b := Binding{Broker: "mqtt://localhost", BridgeID: "bridge", SourceID: "source", BindingID: "A", TopicRoot: "fixture"}
-		var old, clear publication
+
 		for round := 0; round < 2; round++ {
 			func() {
 				ctx, stop := context.WithCancel(t.Context())
@@ -101,7 +101,7 @@ func TestHomeTrialLamp(t *testing.T) {
 				}
 				const catalogPath = "/api/seenzus/device-catalog"
 				const read = "/api/states/light.trial"
-				refresh := func(id string, n int) publication {
+				refresh := func(id string, n int) {
 					t.Helper()
 					ev := request(id, catalogPath, 200, "")
 					if len(ev) != 2 {
@@ -112,7 +112,7 @@ func TestHomeTrialLamp(t *testing.T) {
 					if j["bridgeId"] != b.BridgeID || j["deviceCount"] != float64(n) || j["entityCount"] != float64(n) || j["eventId"] == nil || j["eventId"] != obj(ev[0].data["data"])["eventId"] {
 						t.Fatal("catalog mismatch")
 					}
-					return ev[1]
+
 				}
 				if round == 0 {
 					for _, ev := range startup {
@@ -120,21 +120,29 @@ func TestHomeTrialLamp(t *testing.T) {
 							t.Fatal("premature snapshot")
 						}
 					}
-					request("pending", catalogPath, 503, "")
+					if ev := request("pending", catalogPath, 503, ""); len(ev) != 1 || p.calls != 0 {
+						t.Fatal("unready refresh published data or wrote device")
+					}
 					p.replace(fixtureSnapshot(0))
 					m.take()
-					old = refresh("empty", 0)
+					refresh("empty", 0)
 					p.replace(pool.Snapshot{})
 					tomb := m.take()
-					if len(tomb) != 1 || tomb[0].topic != "catalog" || tomb[0].data != nil || !tomb[0].retained {
+					if len(tomb) != 1 || tomb[0].topic != "catalog" || tomb[0].data != nil || !tomb[0].retained || tomb[0].qos != 1 || c.synced.Load() != 0 {
 						t.Fatal("missing clear")
 					}
-					clear = tomb[0]
+
 					p.replace(lampSnapshot("off"))
 					m.take()
 					refresh("before", 1)
 					request("initial", read, 200, "off")
+					if p.calls != 0 {
+						t.Fatal("write before command")
+					}
 					request("on", "turn_on", 200, "")
+					if p.calls != 1 {
+						t.Fatal("expected one switch-on call")
+					}
 					request("confirmed", read, 200, "on")
 					if p.calls != 1 {
 						t.Fatal("first write count")
@@ -150,17 +158,15 @@ func TestHomeTrialLamp(t *testing.T) {
 						t.Fatal("reconnect snapshot", len(startup))
 					}
 					checkCatalog(t, startup[1], "startup_snapshot", "")
-					current := refresh("after", 1)
-					// A stale binding could reuse the same bridge and message ID. Test
-					// generation independently of the payload, never infer it from a count.
-					matches := func(epoch string, e publication) bool {
-						return epoch == b.BindingID && e.topic == "catalog" && e.data["bridgeId"] == b.BridgeID && e.data["isComplete"] == true && e.data["correlationMsgId"] == "after"
+					if _, ok := startup[1].data["correlationMsgId"]; ok {
+						t.Fatal("startup borrowed a refresh ID")
 					}
-					if !matches("A", current) || matches("prior", current) || matches("A", old) || matches("A", clear) || matches("A", startup[1]) {
-						t.Fatal("receiver expectation")
+					refresh("after", 1)
+					if p.calls != 2 {
+						t.Fatal("unexpected write on reconnect")
 					}
 					request("observeagain", read, 200, "off")
-					t.Log("A reconnect: after complete 1; startup uncorrelated, old epoch, old refresh and delayed clear excluded by test oracle; read off")
+					t.Log("A reconnect: after complete 1; startup uncorrelated; read off")
 				}
 				time.Sleep(2 * time.Second)
 				if commands != []int{8, 2}[round] || p.calls != 2 || commands != results || commands != acks || len(m.take()) != 0 {
@@ -177,4 +183,22 @@ func TestHomeTrialLamp(t *testing.T) {
 			}()
 		}
 	})
+}
+
+// Deliberately inject a duplicate into the gateway, separately from the
+// read-only reconnect trace. This does not test client retry policy.
+func TestHomeTrialUnknownReplay(t *testing.T) {
+	root := t.TempDir()
+	p := &homeTrialLamp{syncFixturePool: &syncFixturePool{view: lampSnapshot("on"), changed: make(chan struct{})}}
+	b := Binding{Broker: "mqtt://localhost", BridgeID: "bridge", SourceID: "source", BindingID: "A", TopicRoot: "fixture"}
+	for _, id := range []string{"first", "duplicate"} {
+		c := &Connector{pool: p, root: root}
+		req := command{Method: "POST", Path: "/api/services/light/turn_off", MsgID: id, OperationKey: "lost", Body: object{"entity_id": "light.trial"}}
+		reply := c.dispatch(t.Context(), b, req)
+		wire := result(b, id, reply.outcome)
+		if wire["success"] != false || reply.Status != 503 || wire["error"] != nil || obj(wire["data"])["message"] != "Service execution could not be confirmed" || p.calls != 1 {
+			t.Fatal("unknown result not preserved", id, reply.Status, p.calls)
+		}
+		t.Logf("%s status=%d cumulative calls=%d", id, reply.Status, p.calls)
+	}
 }
