@@ -10,11 +10,15 @@ from homeassistant.bootstrap import (
 )
 
 base = pathlib.Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "homeassistant" / "components"
+# Onboarding starts these integrations dynamically, outside its manifest
+# dependency graph. Install their own requirements before going offline.
+offline = {"google_translate": "gtts", "radio_browser": "radios", "met": "pymetno"}
 seed = (
     DEFAULT_INTEGRATIONS
     | CORE_INTEGRATIONS
     | LOGGING_AND_HTTP_DEPS_INTEGRATIONS
     | {"http", "api", "websocket_api", "config", "onboarding", "recorder", "mqtt", "webhook"}
+    | set(offline)
 )
 
 seen: set[str] = set()
@@ -32,9 +36,13 @@ while queue:
         continue
     seen.add(domain)
     manifest_file = base / domain / "manifest.json"
-    if not manifest_file.exists():
+    if domain not in offline and not manifest_file.exists():
         continue
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    if domain in offline and offline[domain] not in {
+        canonicalize_name(Requirement(r).name) for r in manifest.get("requirements", [])
+    }:
+        raise ValueError(f"Missing offline requirement for {domain}")
     reqs.update(r for r in manifest.get("requirements", [])
                 if canonicalize_name(Requirement(r).name) != "home-assistant-frontend")
     queue.extend(manifest.get("dependencies", []))

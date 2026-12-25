@@ -257,6 +257,71 @@ class DistributionChecks(unittest.TestCase):
         self.assertEqual(sources.requirements(self.meta), [("demo", "1.0")])
         return layout
 
+    def test_readonly_index(self):
+        import engine_oci as oci
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        index = layout / "blobs/sha256" / digest[7:]
+        original = index.read_bytes()
+        self.assertEqual("sha256:" + policy.sha(original), digest)
+        index.chmod(0o444)
+        wrapper.chmod(0o444)
+        before = index.stat()
+        for _ in range(2):
+            self.assertEqual(oci.prepare(layout, self.meta), digest)
+        after = index.stat()
+        self.assertEqual((after.st_mode, after.st_ino, after.st_mtime_ns),
+                         (before.st_mode, before.st_ino, before.st_mtime_ns))
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_hardlinked_index(self):
+        import engine_oci as oci
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        index = layout / "blobs/sha256" / digest[7:]
+        original = index.read_bytes()
+        wrapper.unlink()
+        wrapper.hardlink_to(index)
+        self.assertTrue(wrapper.samefile(index))
+        self.assertEqual(oci.prepare(layout, self.meta), digest)
+        self.assertEqual("sha256:" + policy.sha(index.read_bytes()), digest)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(wrapper.samefile(index))
+        self.assertEqual(oci.prepare(layout, self.meta), digest)
+
+    def test_failed_index_replace(self):
+        import engine_oci as oci
+        from unittest.mock import patch
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        original = (layout / "blobs/sha256" / digest[7:]).read_bytes()
+        wrapper.write_bytes(original)
+        before = set(layout.iterdir())
+        with patch.object(Path, "replace", side_effect=OSError), self.assertRaises(OSError):
+            oci.prepare(layout, self.meta)
+        self.assertEqual(set(layout.iterdir()), before)
+        self.assertEqual(wrapper.read_bytes(), original)
+
+    def test_conflicting_index(self):
+        import engine_oci as oci
+        layout = self.make_oci()
+        wrapper = layout / "index.json"
+        digest = json.loads(wrapper.read_bytes())["manifests"][0]["digest"]
+        index = layout / "blobs/sha256" / digest[7:]
+        original = index.read_bytes()
+        wrapper.write_bytes(original)
+        index.write_bytes(b"!" + original[1:])
+        with self.assertRaises(ValueError):
+            oci.prepare(layout, self.meta)
+        self.assertEqual(index.read_bytes(), b"!" + original[1:])
+        self.assertEqual(wrapper.read_bytes(), original)
+        index.unlink()
+        self.assertEqual(oci.prepare(layout, self.meta), digest)
+        self.assertEqual(index.read_bytes(), original)
+
     def make_source(self):
         folder = self.spool / "demo" / "1.0"
         folder.mkdir(parents=True)

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tarfile
+import tempfile
 
 import engine_packages as packages
 from appliance.engine_identity import check_config, checked_members
@@ -24,6 +25,8 @@ def decode(raw):
 def blob(layout, descriptor):
     value = packages.digest(descriptor["digest"])
     path = layout / "blobs/sha256" / value[7:]
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular OCI blob")
     with path.open("rb") as f:
         if (path.stat().st_size != descriptor["size"] or
                 hashlib.file_digest(f, "sha256").hexdigest() != value[7:]):
@@ -66,6 +69,8 @@ def metadata(layer, dest):
 
 def prepare(layout, dest):
     path = layout / "index.json"
+    if any(p.is_symlink() for p in (path, layout / "blobs", layout / "blobs/sha256")):
+        raise ValueError("Redirected OCI layout")
     raw = path.read_bytes()
     index = decode(raw)
     # BuildKit exports either a wrapper index or the multi-arch index itself.
@@ -81,7 +86,14 @@ def prepare(layout, dest):
     if index["mediaType"] != INDEX or len(index["manifests"]) != 2:
         raise ValueError("Expected exactly two OCI platforms")
     code = hashlib.sha256(raw).hexdigest()
-    (layout / "blobs/sha256" / code).write_bytes(raw)
+    # BuildKit exports existing content-addressed blobs as 0444. Never
+    # truncate a digest path, including when normalizing a direct index.
+    target = layout / "blobs/sha256" / code
+    try:
+        with target.open("xb") as out:
+            out.write(raw)
+    except FileExistsError:
+        blob(layout, {"digest": "sha256:" + code, "size": len(raw)})
     ref = "sha256:" + code
     inventory = f"# index\t{ref}\n".encode()
     for arch in packages.ARCHES:
@@ -98,8 +110,19 @@ def prepare(layout, dest):
     (dest / packages.NAME).write_bytes(packages.validate(inventory, ref))
     # One unambiguous root descriptor for skopeo. Its digest is the one
     # recorded in the inventory, signed manifest and registry verification.
-    path.write_text(json.dumps({"schemaVersion": 2, "manifests": [
-        {"mediaType": INDEX, "digest": ref, "size": len(raw)}]}), encoding="utf-8")
+    wrapper = json.dumps({"schemaVersion": 2, "manifests": [
+        {"mediaType": INDEX, "digest": ref, "size": len(raw)}]}).encode()
+    if path.read_bytes() != wrapper:
+        # A direct index may be a hard link to the verified digest blob.
+        # Replace only the directory entry, never the shared file contents.
+        tmp = tempfile.NamedTemporaryFile(dir=layout, delete=False)
+        replacement = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(wrapper)
+            replacement.replace(path)
+        finally:
+            replacement.unlink(missing_ok=True)
     return ref
 
 
