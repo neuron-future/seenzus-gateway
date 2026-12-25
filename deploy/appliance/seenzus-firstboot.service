@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify and install the offline Seenzus appliance
+After=local-fs.target systemd-machine-id-commit.service
+RequiresMountsFor=/opt/seenzus /var/lib/seenzus-firstboot /var/lib/docker /var/lib/containerd /var/lib/seenzus-gateway
+ConditionPathExists=!/etc/seenzus-firstboot/complete
+
+[Service]
+Type=oneshot
+UMask=0077
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadOnlyPaths=/opt/seenzus
+ExecStart=/usr/sbin/seenzus-firstboot
+TimeoutStartSec=60min
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

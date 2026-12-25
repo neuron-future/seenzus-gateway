@@ -1,0 +1,19 @@
+[Unit]
+Description=Validate and expand Seenzus root before mounting
+DefaultDependencies=no
+Requires=initrd-root-device.target
+After=initrd-root-device.target
+Before=sysroot.mount
+Before=systemd-fsck-root.service
+AssertPathExists=/etc/initrd-release
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/sbin/seenzus-firstboot --initrd
+TimeoutStartSec=30min
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=sysroot.mount
+RequiredBy=systemd-fsck-root.service
