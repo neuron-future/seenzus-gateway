@@ -135,6 +135,7 @@ retry:
 	}
 	topic := p.topics.path("catalog")
 	if !snap.Ready {
+		p.connector.synced.reset()
 		if force || !p.catalogCleared {
 			j := p.job(ctx, "catalog_clear", topic, true, []byte{})
 			if p.send(ctx, j) != admitted || !j.wait(ctx) {
@@ -142,13 +143,15 @@ retry:
 			}
 			p.lastCatalogDigest = ""
 			p.catalogCleared = true
-			p.connector.synced.Store(0)
 		}
 		return snap, true
 	}
 	digest := catalogStructureDigest(snap.Snapshot)
 	if !force && snap.Generation == p.lastGeneration && digest != "" && digest == p.lastCatalogDigest {
 		return snap, true
+	}
+	if snap.Generation != p.lastGeneration || digest != p.lastCatalogDigest {
+		p.connector.synced.reset()
 	}
 	if payload == nil {
 		payload = catalog(p.binding, snap.Snapshot, source, msgID)

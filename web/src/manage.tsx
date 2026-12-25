@@ -248,7 +248,7 @@ export function AccessPanel({
   confirm,
   refresh,
 }: {
-  connector: Connector;
+  connector?: Connector;
   openRequest: number;
   admin: boolean;
   confirm: (c: Confirmation) => void;
@@ -266,7 +266,7 @@ export function AccessPanel({
     [formError, setFormError] = useState(""),
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
-  const bridgeID = connector.bridge_id, bindingID = connector.binding_id;
+  const bridgeID = connector?.bridge_id, bindingID = connector?.binding_id;
   async function unbind(bridge_id: string, binding_id: string, force = false) {
     await command("connector", "unbind", {
       kind: "seenzus",
@@ -324,8 +324,9 @@ export function AccessPanel({
             {tr("seenzus 连接器", "seenzus connector")}
           </h2>
           <span class="pill">
-            <Dot tone={connector.connected ? "good" : "muted"} />
-            {connector.pending_commit ? tr("等待确认", "Awaiting confirmation") : connector.pending_cleanup
+            <Dot tone={connector?.connected ? "good" : "muted"} />
+            {!connector ? tr("状态无法确认", "Status unavailable")
+              : connector.pending_commit ? tr("等待确认", "Awaiting confirmation") : connector.pending_cleanup
               ? tr("等待解绑", "Unpairing")
               : connector.connected
                 ? tr("已连接", "Connected")
@@ -334,7 +335,7 @@ export function AccessPanel({
                   : tr("未绑定", "Not paired")}
           </span>
         </div>
-        <div class="pad line">
+        {connector && <div class="pad line">
           <div class="stack">
             <strong>
               {connector.bound
@@ -347,7 +348,11 @@ export function AccessPanel({
             {connector.bound && (
               <small>
                 {connector.source_name && connector.source_name + " · "}
-                {tr("已同步", "Synced")} {connector.device_count ?? 0} {tr("台设备", connector.device_count === 1 ? "device" : "devices")}
+                {!connector.connected
+                  ? tr("离线，等待重新同步", "Offline, waiting to sync again")
+                  : connector.catalog_ready && typeof connector.device_count === "number"
+                    ? <>{tr("目录已发布", "Catalog published")} · {connector.device_count} {tr("台设备", connector.device_count === 1 ? "device" : "devices")}</>
+                    : tr("等待设备目录", "Waiting for device catalog")}
                 {connector.connected && typeof connector.heartbeat_seconds === "number" &&
                   tr(" · 心跳 ", " · heartbeat ") + connector.heartbeat_seconds + tr(" 秒前", connector.heartbeat_seconds === 1 ? " second ago" : " seconds ago")}
               </small>
@@ -380,8 +385,8 @@ export function AccessPanel({
                 <ChevronRight size={14} />
               </button>
             ))}
-        </div>
-        {pairing && !connector.bound && admin && (
+        </div>}
+        {connector && pairing && !connector.bound && admin && (
           <PairPanel
             machineName={connector.machine_name}
             close={() => setPairing(false)}

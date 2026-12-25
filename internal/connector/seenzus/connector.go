@@ -66,7 +66,7 @@ type Connector struct {
 	provisioning           bool
 	browserCommitID        string
 	browserWindow          context.Context
-	synced                 atomic.Int64
+	synced                 catalogProgress
 	pairing                *directPair
 	lanAddress             func() (net.IP, error)
 }
@@ -224,9 +224,26 @@ func (c *Connector) Run(ctx context.Context) {
 	c.notify()
 	c.life.Unlock()
 }
+
+// A retained clear and a confirmed empty catalog both have count zero.
+// Publish the count and its validity together for concurrent status readers.
+type catalogProgress struct{ count atomic.Pointer[int64] }
+
+func (p *catalogProgress) reset()        { p.count.Store(nil) }
+func (p *catalogProgress) Store(n int64) { p.count.Store(&n) }
+func (p *catalogProgress) Load() int64   { n, _ := p.snapshot(); return n }
+func (p *catalogProgress) snapshot() (int64, bool) {
+	if n := p.count.Load(); n != nil {
+		return *n, true
+	}
+	return 0, false
+}
+
 func (c *Connector) status(b Binding) object {
+	connected := c.connected.Load()
+	count, ready := c.synced.snapshot()
 	cfg, _ := config.Load(c.root)
-	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": c.synced.Load(), "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": c.connected.Load(), "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
+	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": count, "catalog_ready": connected && ready, "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": connected, "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
 	if ts := c.lastHeartbeat.Load(); b.Broker != "" && ts > 0 {
 		result["heartbeat_seconds"] = int64(time.Since(time.Unix(ts, 0)).Seconds())
 	}
@@ -412,6 +429,7 @@ func (c *Connector) runBinding(ctx context.Context, b Binding) {
 		began := time.Now()
 		abandoned := c.session(ctx, b)
 		c.connected.Store(false)
+		c.synced.reset()
 		if ctx.Err() != nil {
 			return
 		}
@@ -458,7 +476,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		return unavailable()
 	}
 	c.pending.Store(false)
-	c.synced.Store(0)
+	c.synced.reset()
 	c.lastHeartbeat.Store(0)
 	c.lastOwner, c.lastFailure = "", ""
 	c.notify()
