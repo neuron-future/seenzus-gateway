@@ -180,4 +180,42 @@ The pairing `<scheme>` is the fixed v2 ASCII identifier (hex 6d 6f 74 65) define
 
 ### Custom gateway management
 
-Pairing a relay does not grant V2 management rights. The generic `custom` label is always isolated. To trust a specific operator-controlled service, set `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab` in the local daemon process environment and restart it. Each comma-separated label must match `^[a-z0-9-]{1,32}$`. Empty lists, malformed entries and the catch-all label disable custom trust. Only approve labels whose relay and broker you control. Trust applies to every binding with that label. MCP, browser and remote callers cannot change this list. Unlisted labels omit `integration_pairing` and receive HTTP 403 for management and LAN grants. All TLS, binding and session checks still apply.
+#### Linux system installations
+
+For a gateway rooted at `/var/lib/seenzus-gateway`, a system administrator can name an exact HTTPS origin for **new relay pairings**. The feature is off by default. Create `/etc/seenzus-gateway-origins.conf` as a root-owned regular file with mode `0600` and one hard link. For example, in a root shell, on first installation only:
+
+```sh
+(umask 077 && set -C && printf '%s\n' 'https://relay.example.test my-lab' > /etc/seenzus-gateway-origins.conf)
+```
+
+Use one whitespace-separated origin and label per line. Blank lines are allowed. The origin covers **every path** on that service, so use a dedicated hostname you control. Use an ASCII DNS name, IPv4 or bracketed IPv6, with an optional decimal port (1–65535, no leading zeros). Host case and the default HTTPS port 443 are normalized. Omit paths, trailing slashes, user information, queries, fragments and wildcards. Production origins and the labels `cn`, `global` and `custom` are reserved. Labels must match `^[a-z0-9-]{1,32}$`. A malformed line, duplicate origin, file over 16 KiB, symlink, unsafe ownership or permissions disables the entire map. The daemon also requires a root-owned `/etc` without group or other write access.
+
+The daemon trusts its process root and mount namespace. In that namespace, `/`, `/etc` and the file must share one mount. Separate mounts and bind mounts, including read-only mounts of the same filesystem, disable mapping. Both lookups require Linux `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`. If the kernel or sandbox denies that operation, mapping stays off. Check the service's mount layout before deployment.
+
+To enable management, the administrator must separately approve the label. On a managed Linux installation, create `/etc/seenzus-gateway-trusted-environments.conf` with the same ownership, permissions, link, size and mount constraints as the origin file. The daemon reads it directly. **Do not edit the managed unit or add a systemd drop-in.** The installer rejects unit overrides. For first creation only, in a root shell:
+
+```sh
+(umask 077 && set -C && printf '%s\n' 'my-lab' > /etc/seenzus-gateway-trusted-environments.conf)
+```
+
+Use one comma-separated line of distinct custom labels, with no spaces, comments or variable assignment. A single final LF is optional. Empty files disable custom trust. An invalid entry, duplicate, reserved label, unsafe file or failed path check disables all custom trust, even if the process environment would allow a label. When the file and `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS` are both configured, a label must pass both lists. A verified absent file preserves the environment-only policy. Personal installations and Windows ignore the file.
+
+Restart `seenzus-gateway.service` after policy changes. For an existing installation the unit and receipt format are unchanged. To replace a different binary with the installer, back up the data, uninstall the previous version without `--purge-data`, then install the new version. If a prior override exists, have the administrator review and migrate it first, remove that override and reload systemd. Installation and removal leave administrator policy files in place. Check them before reinstalling.
+
+In a private administrator terminal, omit any caller override:
+
+```sh
+env -u SEENZUS_GATEWAY_CUSTOM_ENVIRONMENT SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway \
+  seenzus-gateway connector bind seenzus --target local --mode relay --operation start \
+  --environment custom --api-base https://relay.example.test/api/seenzus
+```
+
+Check that the invitation reports `my-lab` before authorizing it. An unmatched origin stays generic. The daemon rejects caller-supplied labels and refuses HTTP redirects during pairing. Both Device Flow and legacy callback invitations must match the mapped origin using the same HTTPS normalization, including equivalent IPv6 addresses and explicit or omitted port 443. Manual MQTT and LAN claims cannot use this map.
+
+For labels present in the active map, only a committed `web_pair` with a trusted label and a live MQTT over TLS or WSS session advertises `integration_pairing`. Offline presence and MQTT wills omit all three integration pairing flags for these labels. Unmapped labels retain the previous offline behavior, including existing trusted bindings on Windows and installations with no usable policy.
+
+The local label survives restarts. Changing the map does not rename or revoke existing bindings. To withdraw management trust, remove the label from all configured trust lists and restart the service. Keep an empty trust file to deny all custom labels if a process variable might still grant trust. To change an existing binding's label, use normal unbind and pair again after verifying the new policy.
+
+#### Trust list
+
+Pairing a relay does not grant V2 management rights. The generic `custom` label is always isolated. For managed Linux installations use the file above. For other installations set `SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS=my-lab` in the local daemon process environment and restart it. Each comma-separated label must match `^[a-z0-9-]{1,32}$`. Empty lists, malformed entries and the catch-all label disable custom trust. Only approve labels whose relay and broker you control. Trust applies to every binding with that label. MCP, browser and remote callers cannot change this list. Unlisted labels omit `integration_pairing` and receive HTTP 403 for management and LAN grants. All TLS, binding and session checks still apply.

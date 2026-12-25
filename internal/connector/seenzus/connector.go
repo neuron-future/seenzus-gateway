@@ -37,6 +37,8 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	origins                map[string]string // Immutable administrator policy for new relay invitations.
+	trust                  map[string]bool   // nil keeps the original environment-only policy.
 	history                mqttHistory
 	gateway                Gateway
 	bindingCtx             context.Context
@@ -81,7 +83,7 @@ func NewWithAgents(root string, p *pool.Pool, agents *access.Store) *Connector {
 }
 
 func NewWithAgentsAndUpdates(root string, p *pool.Pool, agents *access.Store, updates UpdateSource) *Connector {
-	return &Connector{root: root, pool: p, agents: agents, updates: updates}
+	return &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root), trust: machineTrust(root)}
 }
 
 func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector {
@@ -91,8 +93,9 @@ func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector 
 func (c *Connector) presence(b Binding, status string) object {
 	out := presence(b, status, c.requests.Load(), c.errors.Load())
 	out["bridgeVersion"] = config.BuildVersion
-	// Use the same host policy as management requests and LAN grants.
-	if c.gateway != nil && trustedGateway(b) && !c.pending.Load() {
+	// Only labels covered by the active machine policy are online-only.
+	// Unmapped bindings keep their original offline and will capabilities.
+	if (status == "online" || !c.mapsLabel(b.Environment)) && c.gateway != nil && c.trustedGateway(b) && !c.pending.Load() {
 		capabilities := obj(out["capabilities"])
 		capabilities["integration_pairing"] = true
 		capabilities["integration_pairing_language"] = true
@@ -399,7 +402,7 @@ func (c *Connector) storeBinding(b, next Binding) (any, error) {
 	return c.status(next), nil
 }
 func (c *Connector) runBinding(ctx context.Context, b Binding) {
-	if c.localInfo != nil && localBinding(b) {
+	if c.localInfo != nil && c.trustedGateway(b) {
 		s := newLocalServer(ctx, c, b)
 		c.local.Store(s)
 		defer c.local.Store(nil)
@@ -450,7 +453,7 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 		if !b.Retiring || ctx.Err() != nil {
 			return cleanupPending()
 		}
-		if !b.RetireLocalOnly && !c.retireWithOptions(ctx, b, clientOptions(b), mqtt.NewClient) {
+		if !b.RetireLocalOnly && !c.retireWithOptions(ctx, b, c.clientOptions(b), mqtt.NewClient) {
 			return cleanupPending()
 		}
 	}
@@ -621,14 +624,14 @@ func (c *Connector) handleCommand(ctx context.Context, b Binding, item incoming)
 	return req.MsgID, c.dispatch(run, b, req)
 }
 
-func clientOptions(b Binding) *mqtt.ClientOptions {
+func (c *Connector) clientOptions(b Binding) *mqtt.ClientOptions {
 	// Paho checks the Remaining Length before allocating its payload buffer. The
 	// longest accepted command topic is below 600 bytes, plus the QoS packet ID.
 	timeout := 4 * time.Second
 	if u := endpoint(b.Broker); u.Scheme == "ws" || u.Scheme == "wss" {
 		timeout = 10 * time.Second
 	}
-	return mqtt.NewClientOptions().SetLogger(slog.New(slog.DiscardHandler)).AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(timeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(packetLimit(b) + 1024)
+	return mqtt.NewClientOptions().SetLogger(slog.New(slog.DiscardHandler)).AddBroker(mqttURL(b)).SetClientID(v2Namespace + "-" + digest([]string{b.TopicRoot, b.BridgeID})[:20]).SetUsername(b.Username).SetPassword(b.Password).SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}).SetAutoReconnect(false).SetConnectTimeout(4 * time.Second).SetWriteTimeout(timeout).SetKeepAlive(30 * time.Second).SetMaxIncomingPacketSize(c.packetLimit(b) + 1024)
 }
 
 func (c *Connector) session(parent context.Context, b Binding) bool {
@@ -636,7 +639,7 @@ func (c *Connector) session(parent context.Context, b Binding) bool {
 }
 
 func (c *Connector) sessionWithClient(parent context.Context, b Binding, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
-	return c.sessionWithOptions(parent, b, clientOptions(b), newClient)
+	return c.sessionWithOptions(parent, b, c.clientOptions(b), newClient)
 }
 
 func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) (abandoned bool) {
@@ -725,7 +728,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			msg.Ack()
 			return
 		}
-		if len(msg.Payload()) > int(packetLimit(b)) || (len(msg.Payload()) > maxCommandBytes && !grantEnvelope(msg.Payload())) {
+		if len(msg.Payload()) > int(c.packetLimit(b)) || (len(msg.Payload()) > maxCommandBytes && !grantEnvelope(msg.Payload())) {
 			refuse(refusal{id, msg.Ack, 413, "payload_too_large"})
 			return
 		}
@@ -808,7 +811,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 			}
 		}()
 	}
-	if c.gateway != nil && trustedGateway(b) {
+	if c.gateway != nil && c.trustedGateway(b) {
 		changes := c.gateway.Changes()
 		workers.Add(1)
 		go func() {

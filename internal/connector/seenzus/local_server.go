@@ -24,8 +24,6 @@ type localServer struct {
 	wake       chan struct{}
 }
 
-func localBinding(b Binding) bool { return trustedGateway(b) }
-
 func newLocalServer(ctx context.Context, c *Connector, b Binding) *localServer {
 	return &localServer{ctx: ctx, connector: c, binding: b,
 		grants: make(map[string]*localLease), operations: make(map[string]time.Time),
