@@ -3,6 +3,7 @@
 package catalog
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ func TestHomeTrialScoped(t *testing.T) {
 		t.Fatal("wrong trial scope")
 	}
 	c := New(root)
+	c.CheckEntries = func(context.Context) error { return nil }
 	c.client.Transport = transport(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected network"); return nil, nil })
 	for _, q := range []string{"xiaomi_home", "米家", "小米"} {
 		out, err := c.Do(t.Context(), "search", map[string]any{"query": q})
@@ -50,6 +52,20 @@ func TestHomeTrialScoped(t *testing.T) {
 			t.Fatal(args)
 		}
 	}
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", mirrorBase)
+	var requests []string
+	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.URL.String())
+		return response(200, []byte("wrong digest")), nil
+	})
+	if _, err := c.Do(t.Context(), "install", map[string]any{"domain": "xiaomi_home", "dry_run": true}); err == nil || len(requests) != 1 || requests[0] != "https://codeload.github.com/XiaoMi/ha_xiaomi_home/zip/"+trialCommit {
+		t.Errorf("unexpected trial requests %v, %v", requests, err)
+	}
+	c.CheckEntries = nil
+	requests = nil
+	if _, err := c.Do(t.Context(), "install", map[string]any{"domain": "xiaomi_home", "dry_run": true}); err == nil || len(requests) != 0 {
+		t.Error("unchecked trial download")
+	}
 	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"xiaomi_home","version":"HEAD","repository":"https://github.com/example/fixture"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -65,11 +81,12 @@ func TestHomeTrialScoped(t *testing.T) {
 }
 
 func TestHomeTrialEvidence(t *testing.T) {
-	p := Plan{Integration: trialEntry(), Commit: trialCommit, LicenseSHA256: trialLicense, Notice: TrialNotice, Integrity: "catalog", ConfigFlow: true}
+	p := Plan{Integration: trialEntry(), Commit: trialCommit, LicenseSHA256: trialLicense, Notice: TrialNotice, Integrity: "catalog", ConfigFlow: true, DownloadSource: "github"}
 	if err := checkTrialPlan(p); err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*Plan){
+		func(p *Plan) { p.DownloadSource = "mirror-1-123456789abc" },
 		func(p *Plan) { p.Repository = fixtureRepo },
 		func(p *Plan) { p.Commit = fixtureSHA },
 		func(p *Plan) { p.ArchiveSHA256 = "" },
@@ -111,6 +128,7 @@ func TestHomeTrialPinnedZIP(t *testing.T) {
 	t.Setenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL", "noncommercial:"+s.InstallID)
 	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "github")
 	c := New(root)
+	c.CheckEntries = func(context.Context) error { return nil }
 	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.String() != "https://codeload.github.com/XiaoMi/ha_xiaomi_home/zip/"+trialCommit {
 			t.Fatal("wrong source")

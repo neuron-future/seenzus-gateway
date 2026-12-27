@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
-	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -62,6 +62,18 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 	}
 	refused("agent search by name", mcp("seenzus_gateway_search_integrations", map[string]any{"query": "米家"}))
 
+	if err := config.WritePrivate(s.root, "flows.json", map[string]any{"connect/xiaomi_home/": map[string]string{"flow_id": "old", "domain": "xiaomi_home"}}); err != nil {
+		t.Fatal(err)
+	}
+	refused("saved preview", cli("/v1/integration/connect", map[string]any{"flow_id": "old", "dry_run": true}))
+	for _, action := range []string{"install", "connect"} {
+		for _, dry := range []bool{true, false} {
+			body := cli("/v1/integration/"+action, map[string]any{"domain": "mqtt", "id": "xiaomi_home", "dry_run": dry})
+			if !strings.Contains(body, "conflicting integration targets") {
+				t.Errorf("%s dry=%t: %s", action, dry, body)
+			}
+		}
+	}
 	// Local-only integrations of the vendor remain, with a note on what is missing.
 	for name, body := range map[string]string{
 		"cli":   cli("/v1/integration/search", map[string]any{"query": "xiaomi"}),
@@ -98,18 +110,80 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 	if status("xiaomi_home") != 404 || status("xiaomi_ble") != 404 || status("mqtt") != 200 {
 		t.Error("vendor logo served", status("xiaomi_home"), status("xiaomi_ble"), status("mqtt"))
 	}
-	availabilitytest.Enable(t, s.root)
-	if status("xiaomi_home") != 200 {
-		t.Error("logo missing after the operator enabled the integration")
+	if err := config.Update(s.root, func(c *config.Settings) { c.OfferDeferred = true }); err != nil {
+		t.Fatal(err)
 	}
-	if body := cli("/v1/integration/search", map[string]any{"query": "xiaomi"}); !strings.Contains(body, "xiaomi_home") || strings.Contains(body, refusal) {
-		t.Error("the switch did not restore the catalog", body)
+	if status("xiaomi_home") != 404 {
+		t.Error("legacy switch restored logo")
+	}
+	if body := cli("/v1/integration/search", map[string]any{"query": "xiaomi"}); strings.Contains(body, "xiaomi_home") || !strings.Contains(body, refusal) {
+		t.Error("legacy switch restored the catalog", body)
+	}
+}
+
+func TestDeferredGateMatrix(t *testing.T) {
+	s, a := entryFixture(t)
+	if err := s.reset(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.sessions.Close()
+	settings, err := config.Load(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL"
+	valid := "noncommercial:" + settings.InstallID
+	g := remoteGateway{s, s.sessions}
+	binding, stop := access.WithBindingLifetime(t.Context())
+	defer stop()
+	for _, legacy := range []bool{false, true} {
+		if err := config.Update(s.root, func(c *config.Settings) { c.OfferDeferred = legacy }); err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"<unset>", "", "bad", "noncommercial:other", valid} {
+			t.Setenv(key, v)
+			if v == "<unset>" {
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+				allowed := availability.TrialRequested() && !legacy && v == valid && domain == "xiaomi_home"
+				result, err := g.Search(t.Context(), domain)
+				if err != nil || (len(result["integrations"].([]map[string]string)) == 1) != allowed {
+					t.Fatalf("remote search legacy=%v scope=%q %s: %v %v", legacy, v, domain, result, err)
+				}
+				if allowed {
+					continue
+				}
+				started, err := g.Auth(t.Context(), binding, "start", "owner", map[string]any{"owner": "owner", "domain": domain})
+				step, _ := started["step"].(map[string]any)
+				if err != nil || step["kind"] != "failed" || step["code"] != "unsupported_step" {
+					t.Fatalf("remote auth legacy=%v scope=%q %s: %v", legacy, v, domain, err)
+				}
+				for _, path := range []string{"integration/search", "integration/connect", "integration/install", "auth/start"} {
+					args := map[string]any{"domain": domain}
+					switch path {
+					case "integration/search":
+						args = map[string]any{"query": domain}
+					case "auth/start":
+						args["kind"] = "integration"
+						args["operation"] = "connect"
+					}
+					r := entryReq(localOrigin, "/v1/"+path, args, false)
+					r.Header.Set("Authorization", "Bearer "+a.Admin)
+					if body := entryResponse(s, r).Body.String(); !strings.Contains(body, availability.Code) {
+						t.Errorf("legacy=%v scope=%q %s %s: %s", legacy, v, domain, path, body)
+					}
+				}
+			}
+		}
 	}
 }
 
 func TestDeferredIntegrationRemote(t *testing.T) {
 	s, _ := entryFixture(t)
-	if err := config.Update(s.root, func(c *config.Settings) { c.Language = "zh-Hans" }); err != nil {
+	if err := config.Update(s.root, func(c *config.Settings) { c.Language = "zh-Hans"; c.OfferDeferred = true }); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.reset(); err != nil {

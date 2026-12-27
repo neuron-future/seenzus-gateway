@@ -39,6 +39,13 @@ func validLicenseText(data []byte) bool {
 	})
 }
 
+func (c *Catalog) checkEntries(ctx context.Context) error {
+	if c.CheckEntries != nil {
+		return c.CheckEntries(ctx)
+	}
+	return nil
+}
+
 func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first bool, a approval) (any, error) {
 	if c.Activate == nil {
 		return nil, config.NewError(4, "activation_unavailable", "Start the managed engine before resuming installation.")
@@ -78,7 +85,16 @@ func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first b
 			return nil, err
 		}
 	}
-	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
+	if err := c.checkEntries(ctx); err != nil {
+		return nil, err
+	}
+	beforeEffect := func(ctx context.Context) error {
+		if err := verify(ctx); err != nil {
+			return err
+		}
+		return c.checkEntries(ctx)
+	}
+	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: beforeEffect}); err != nil {
 		return nil, err
 	}
 	// Discovery or restart and pool resync may have taken minutes. Bind the
@@ -216,6 +232,9 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	}
 	err = errors.Join(err, dest.Close(), ctx.Err())
 	if err != nil {
+		return nil, err
+	}
+	if err = c.checkEntries(ctx); err != nil {
 		return nil, err
 	}
 	if err = plugins.Rename(staging, plan.Domain); err != nil {

@@ -267,13 +267,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 		}
 	}
-	if cmd.Group == "integration" && cmd.Action == "connect" {
-		// A preview must not promise a connection this release withholds.
-		if err := availability.Check(s.root, control.Str(args, "domain")); err != nil {
-			return nil, err
-		}
-	}
-	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && cmd.Action == "install") && cmd.Group != "backup" && cmd.Group != "update" {
+	if control.Bool(args, "dry_run") && cmd.Writes && !(cmd.Group == "device" && cmd.Action == "call") && !(cmd.Group == "integration" && (cmd.Action == "install" || cmd.Action == "connect")) && cmd.Group != "backup" && cmd.Group != "update" {
 		if cmd.Group == "connector" && cmd.Action == "unbind" {
 			return map[string]any{"dry_run": true, "group": cmd.Group, "action": cmd.Action, "local_only": control.Bool(args, "force")}, nil
 		}
@@ -336,12 +330,13 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "integration":
 		if cmd.Action == "search" || cmd.Action == "install" {
 			c := catalog.New(s.root)
-			if cmd.Action == "install" && availability.TrialRequested() && (control.Str(args, "domain") == availability.TrialDomain || control.Str(args, "id") == availability.TrialDomain) {
-				if err := availability.Check(s.root, availability.TrialDomain); err != nil {
+			if cmd.Action == "install" {
+				domain, err := availability.Target(args)
+				if err != nil {
 					return nil, err
 				}
-				if err := flow.CheckTrialEntries(ctx, s.client); err != nil {
-					return nil, err
+				if domain == availability.TrialDomain && availability.TrialRequested() {
+					c.CheckEntries = func(ctx context.Context) error { return flow.CheckTrialEntries(ctx, s.client) }
 				}
 			}
 			if cmd.Action == "install" && s.workers != nil && !config.ExternalEngine(s.root) {

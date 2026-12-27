@@ -204,7 +204,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	if (action == "remove" || action == "reauth") && !identifier.MatchString(id) {
 		return nil, required("Supply a valid configuration entry ID")
 	}
-	if args["dry_run"] == true {
+	if args["dry_run"] == true && action != "connect" {
 		return map[string]any{"action": action, "dry_run": true}, nil
 	}
 	if action == "remove" {
@@ -225,8 +225,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		return nil, err
 	}
 	domain := str(args, "domain")
-	if domain == "" && action == "connect" {
-		domain = id
+	if action == "connect" {
+		domain, err = availability.Target(args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	requestKey := str(args, "request_id")
 	if requestKey != "" && !identifier.MatchString(requestKey) {
@@ -279,6 +282,17 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 				return nil, err
 			}
 		}
+	}
+	if action == "connect" && args["dry_run"] == true {
+		if !domainID.MatchString(domain) {
+			return nil, required("Supply a valid integration domain")
+		}
+		if availability.TrialRequested() && domain == availability.TrialDomain && !saved.Completed {
+			if err := CheckTrialEntries(ctx, c); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"group": "integration", "action": action, "dry_run": true}, nil
 	}
 	if saved.Completed && (flowID != "" || requestKey != "") {
 		if !managed && reserved(key) {

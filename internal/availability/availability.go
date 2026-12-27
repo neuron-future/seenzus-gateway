@@ -4,8 +4,10 @@ package availability
 
 import (
 	"os"
+	"regexp"
 	"strings"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability/internal/fixture"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -20,9 +22,11 @@ func TrialRequested() bool {
 	return trialBuild && os.Getenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL") != ""
 }
 
+var installID = regexp.MustCompile(`^seenzus-gateway-[A-Z2-7]{26}$`)
+
 func trialAllowed(root string) bool {
 	s, err := config.Load(root)
-	return err == nil && !s.OfferDeferred && s.InstallID != "" &&
+	return err == nil && !s.OfferDeferred && installID.MatchString(s.InstallID) &&
 		os.Getenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL") == "noncommercial:"+s.InstallID
 }
 
@@ -50,19 +54,30 @@ func settings(root string) config.Settings {
 	return s
 }
 
-// HiddenDomains lists the integrations to leave out of the catalog. Only the
-// operator of the data directory can change this, by editing config.json.
+// HiddenDomains never treats legacy settings as permission to add accounts.
 func HiddenDomains(root string) map[string]bool {
 	if TrialRequested() {
-		if trialAllowed(root) {
-			return map[string]bool{"xiaomi_miio": true}
+		if !trialAllowed(root) {
+			return deferred
 		}
+	} else if fixture.SyntheticRoot == nil || !fixture.SyntheticRoot(root) {
 		return deferred
 	}
-	if settings(root).OfferDeferred {
-		return nil
+	return map[string]bool{"xiaomi_miio": true}
+}
+
+// Target resolves aliases for new installations and connections only.
+// For existing entries id is an entry identifier, not a domain.
+func Target(args map[string]any) (string, error) {
+	domain, _ := args["domain"].(string)
+	id, _ := args["id"].(string)
+	if domain != "" && id != "" && domain != id {
+		return "", config.NewError(2, "invalid_argument", "conflicting integration targets")
 	}
-	return deferred
+	if domain == "" {
+		domain = id
+	}
+	return domain, nil
 }
 
 // Check returns the refusal for a new connection or installation.
@@ -79,16 +94,10 @@ func Search(root, query string) error {
 	text := compact.Replace(strings.ToLower(query))
 	for _, name := range names {
 		if strings.Contains(text, name) {
-			if TrialRequested() {
-				if trialAllowed(root) && !strings.Contains(text, "miio") {
-					return nil
-				}
-				return refusal(root)
+			if strings.Contains(text, "miio") {
+				return Check(root, "xiaomi_miio")
 			}
-			if settings(root).OfferDeferred {
-				return nil
-			}
-			return refusal(root)
+			return Check(root, TrialDomain)
 		}
 	}
 	return nil
@@ -96,8 +105,8 @@ func Search(root, query string) error {
 
 // LogoHidden keeps the vendor's artwork out of the web pages, including for
 // its local-only integrations. The page falls back to a letter.
-func LogoHidden(root, domain string) bool {
-	return (domain == brand || strings.HasPrefix(domain, brand+"_")) && !settings(root).OfferDeferred
+func LogoHidden(_ string, domain string) bool {
+	return domain == brand || strings.HasPrefix(domain, brand+"_")
 }
 
 func refusal(root string) error {

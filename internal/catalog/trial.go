@@ -17,7 +17,7 @@ func trialEntry() Integration {
 }
 
 func checkTrialPlan(p Plan) error {
-	if p.Domain != availability.TrialDomain || p.Repository != trialEntry().Repository || p.Version != trialCommit || p.Commit != trialCommit || p.ArchiveSHA256 != trialArchive || p.Integrity != "catalog" || p.LicenseSHA256 != trialLicense || !p.Noncommercial || p.Notice != TrialNotice || !p.ConfigFlow {
+	if p.DownloadSource != "github" || p.Domain != availability.TrialDomain || p.Repository != trialEntry().Repository || p.Version != trialCommit || p.Commit != trialCommit || p.ArchiveSHA256 != trialArchive || p.Integrity != "catalog" || p.LicenseSHA256 != trialLicense || !p.Noncommercial || p.Notice != TrialNotice || !p.ConfigFlow {
 		return changedTree
 	}
 	return nil

@@ -344,10 +344,12 @@ func TestDeferredIntegrations(t *testing.T) {
 			t.Errorf("install %v: %v", args, err)
 		}
 	}
-	availabilitytest.Enable(t, root)
+	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"listen":"127.0.0.1:9792","engine_port":8123,"broker_port":1883,"offer_deferred_integrations":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
-		if rows, err := search(domain); err != nil || len(rows) != 1 || rows[0] != domain {
-			t.Errorf("enabled %s: %v, %v", domain, rows, err)
+		if rows, err := search(domain); !unavailable(err) || len(rows) != 0 {
+			t.Errorf("legacy override %s: %v, %v", domain, rows, err)
 		}
 	}
 }

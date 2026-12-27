@@ -64,6 +64,8 @@ var builtins = sync.OnceValue(func() map[string]Integration {
 })
 
 type Catalog struct {
+	// CheckEntries guards publication and activation against live HA changes.
+	CheckEntries func(context.Context) error
 	// BeginActivation holds the managed engine lock and supplies its lifetime
 	// through final verification and removal of the pending marker.
 	BeginActivation func() (context.Context, func())
@@ -267,7 +269,10 @@ type Activation struct {
 }
 
 func (c *Catalog) install(ctx context.Context, community map[string]Integration, args map[string]any) (any, error) {
-	domain := arg(args, "domain", "id")
+	domain, err := availability.Target(args)
+	if err != nil {
+		return nil, err
+	}
 	if !domainPattern.MatchString(domain) {
 		return nil, invalid("choose an installable integration domain")
 	}
@@ -296,6 +301,12 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	}
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
+	}
+	if trial && c.CheckEntries == nil {
+		return nil, invalid("missing internal trial entry check")
+	}
+	if err := c.checkEntries(ctx); err != nil {
+		return nil, err
 	}
 	dir, pendingPlan, err := localInstall(c.root, domain)
 	if err != nil {
@@ -350,9 +361,12 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	if !dry && (args["yes"] != true || arg(args, "approved_commit") == "" || arg(args, "approved_license_sha256") == "" || !digestPattern.MatchString(approved)) {
 		return nil, config.NewError(3, "confirmation_required", "Preview and confirm the commit, license and archive digests.")
 	}
-	sources, err := archiveSources(entry.ArchiveSHA256 != "")
-	if err != nil {
-		return nil, err
+	sources := []archiveSource{githubSource()}
+	if !trial {
+		sources, err = archiveSources(entry.ArchiveSHA256 != "")
+		if err != nil {
+			return nil, err
+		}
 	}
 	commit, err := c.resolve(ctx, repo, entry.Version)
 	if err != nil {
