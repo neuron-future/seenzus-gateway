@@ -122,6 +122,7 @@ The gateway stops. To keep it running, install it on something that stays on, su
 
 | To do this | Read |
 |---|---|
+| Pair a Panther X2 and check a trial installation | See `docs/X2_GUIDE.md` and `docs/X2_TRIAL.md` in the matching source revision. Both guides are in Chinese and are distributed separately from the installer. |
 | Install, replace an unsigned installation of the same version, update, uninstall | [Installation and updates](docs/INSTALL.md) (mostly Chinese) |
 | Connect accounts, reauthorize, run companion services | [Integrations and companion services](docs/INTEGRATIONS.md) (Chinese) |
 | Instructions for AI agents | [SKILL.md](SKILL.md) |

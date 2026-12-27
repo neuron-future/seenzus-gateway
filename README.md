@@ -92,6 +92,7 @@ Gateway 免费使用。你用的 AI 助手可能有自己的费用。
 
 | 想做什么 | 看这里 |
 |---|---|
+| 黑豹 X2 首次配对与试用验收 | 在对应版本的源码仓查看 `docs/X2_GUIDE.md` 和 `docs/X2_TRIAL.md`。这两份文档不随安装包分发。 |
 | 安装、同版本换包、更新、卸载 | [安装与更新](docs/INSTALL.md) |
 | 接入账号、重新授权、伴随服务 | [配置集成与伴随服务](docs/INTEGRATIONS.md) |
 | 给 AI 助手的操作说明 | [SKILL.md](SKILL.md) |
