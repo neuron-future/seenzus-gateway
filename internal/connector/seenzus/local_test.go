@@ -373,7 +373,7 @@ func TestLocalRejectUntrusted(t *testing.T) {
 	} {
 		b := c.binding
 		modify(&b)
-		if localBinding(b) {
+		if c.connector.trustedGateway(b) {
 			t.Fatal("untrusted binding")
 		}
 	}

@@ -71,8 +71,8 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 const maxCommandBytes = 64 << 10
 const maxGrantBytes = 2 << 20
 
-func packetLimit(b Binding) uint32 {
-	if trustedGateway(b) {
+func (c *Connector) packetLimit(b Binding) uint32 {
+	if c.trustedGateway(b) {
 		return maxGrantBytes
 	}
 	return maxCommandBytes
@@ -124,7 +124,7 @@ func directMark(fields object, allowed ...string) bool {
 // A host can opt a custom environment into gateway management. That does
 // not make it an official issuer of user gestures.
 func officialIssuer(b Binding) bool {
-	return environments[b.Environment] != "" && trustedGateway(b)
+	return environments[b.Environment] != "" && secureWebPair(b)
 }
 
 func manualRefusal(err error) bool {

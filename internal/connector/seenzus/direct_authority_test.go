@@ -139,7 +139,7 @@ func TestSlowRelayLeavesCancelAndStatusResponsive(t *testing.T) {
 
 func TestRelayCommitRechecksIssuerAndQRCapacity(t *testing.T) {
 	base := "https://example.invalid"
-	if !validCloudLink(base, base+"/"+strings.Repeat("x", 2953-len(base)-1)) || validCloudLink(base, base+"/"+strings.Repeat("x", 2953-len(base))) {
+	if !validCloudLink(base, base+"/"+strings.Repeat("x", 2953-len(base)-1), "") || validCloudLink(base, base+"/"+strings.Repeat("x", 2953-len(base)), "") {
 		t.Fatal("relay URL exceeds QR byte-mode capacity")
 	}
 	c := testPairConnector(t)

@@ -89,7 +89,7 @@ func (s *localServer) record(r localReceipt) {
 // until the server has durably recorded this operation or 24 hours elapse.
 func (c *Connector) localAck(ctx context.Context, b Binding, body object) response {
 	s := c.local.Load()
-	if s == nil || !localBinding(b) || s.binding != b || !s.active() || ctx.Err() != nil {
+	if s == nil || !c.trustedGateway(b) || s.binding != b || !s.active() || ctx.Err() != nil {
 		return denied(403, "LAN unavailable")
 	}
 	id := str(body["operationId"])

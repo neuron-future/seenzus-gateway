@@ -82,17 +82,6 @@ func (p plan) systemctl(ctx context.Context, args ...string) error {
 	return nil
 }
 
-func (p plan) checkUnit(ctx context.Context) (bool, error) {
-	args := []string{"show", "--property=FragmentPath,DropInPaths,LoadState", "seenzus-gateway.service"}
-	if p.Scope == "user" {
-		args = append([]string{"--user"}, args...)
-	}
-	data, err := exec.CommandContext(ctx, "/usr/bin/systemctl", args...).Output()
-	if err != nil {
-		return false, fmt.Errorf("checking the active systemd unit: %w", err)
-	}
-	return p.verifyUnit(string(data))
-}
 func launchctl(ctx context.Context, action string, service bool, unit string) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	args := []string{action, domain, unit}

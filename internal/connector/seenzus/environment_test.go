@@ -253,7 +253,7 @@ func TestRelayEnvironmentFallback(t *testing.T) {
 				t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", tc.list)
 				b.Environment = tc.environment
 				advertised := obj(gateway.presence(b, "online")["capabilities"])["integration_pairing"] == true
-				if trustedGateway(b) != (tc.status == 200) || advertised != (tc.status == 200) || gateway.dispatch(t.Context(), b, read).Status != tc.status {
+				if gateway.trustedGateway(b) != (tc.status == 200) || advertised != (tc.status == 200) || gateway.dispatch(t.Context(), b, read).Status != tc.status {
 					t.Fatal("incorrect management policy", tc)
 				}
 			}

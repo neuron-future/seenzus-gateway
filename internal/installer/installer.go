@@ -572,7 +572,26 @@ func (p plan) uninstall(ctx context.Context, r receipt, installed bool, report m
 	return nil
 }
 
+func (p plan) checkUnit(ctx context.Context) (bool, error) {
+	args := []string{"show", "--property=FragmentPath,DropInPaths,LoadState", "seenzus-gateway.service"}
+	if p.Scope == "user" {
+		args = append([]string{"--user"}, args...)
+	}
+	data, err := exec.CommandContext(ctx, "/usr/bin/systemctl", args...).Output()
+	if err != nil {
+		return false, fmt.Errorf("checking the active systemd unit: %w", err)
+	}
+	return p.verifyUnit(string(data))
+}
+
 func (p plan) down(ctx context.Context) error {
+	// Refuse a foreign unit before stopping the gateway or its engine.
+	// deactivate rechecks the identity immediately before disabling it.
+	if p.Mode == "systemd" && p.Scope == "system" {
+		if _, err := p.checkUnit(ctx); err != nil {
+			return err
+		}
+	}
 	if _, e := os.Stat(filepath.Join(p.data, "config.json")); errors.Is(e, os.ErrNotExist) {
 		return nil
 	}

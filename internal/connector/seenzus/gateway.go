@@ -33,15 +33,25 @@ var ownerID = regexp.MustCompile("^[a-f0-9]{64}$")
 
 // Only the daemon host can extend trust. One malformed entry invalidates
 // the entire list. Never authorize the catch-all custom environment.
-func trustedEnvironment(label string) bool {
+func (c *Connector) trustedEnvironment(label string) bool {
 	if environments[label] != "" {
 		return true
 	}
 	if label == "custom" || !environmentLabel.MatchString(label) {
 		return false
 	}
+	list, configured := os.LookupEnv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS")
+	if c.trust != nil {
+		if !c.trust[label] {
+			return false
+		}
+		// If both sources exist, require approval from both.
+		if !configured {
+			return true
+		}
+	}
 	found := false
-	for _, entry := range strings.Split(os.Getenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS"), ",") {
+	for _, entry := range strings.Split(list, ",") {
 		if entry == "custom" || !environmentLabel.MatchString(entry) {
 			return false
 		}
@@ -50,8 +60,12 @@ func trustedEnvironment(label string) bool {
 	return found
 }
 
-func trustedGateway(b Binding) bool {
-	if b.Source != "web_pair" || b.WorldID == "" || b.SourceID == "" || b.BridgeID == "" || !trustedEnvironment(b.Environment) || b.Retiring || b.Pending != nil || b.Broker == "" || b.Username == "" || b.Password == "" {
+func (c *Connector) trustedGateway(b Binding) bool {
+	return c.trustedEnvironment(b.Environment) && secureWebPair(b)
+}
+
+func secureWebPair(b Binding) bool {
+	if b.Source != "web_pair" || b.WorldID == "" || b.SourceID == "" || b.BridgeID == "" || b.Retiring || b.Pending != nil || b.Broker == "" || b.Username == "" || b.Password == "" {
 		return false
 	}
 	u := endpoint(b.Broker)
@@ -85,7 +99,7 @@ func (f *gatewayFence) accept(id string) bool {
 }
 
 func (c *Connector) manage(ctx context.Context, b Binding, r command) response {
-	if !trustedGateway(b) || c.pending.Load() || c.gateway == nil || c.bindingCtx == nil || c.bindingCtx.Err() != nil || ctx.Err() != nil {
+	if !c.trustedGateway(b) || c.pending.Load() || c.gateway == nil || c.bindingCtx == nil || c.bindingCtx.Err() != nil || ctx.Err() != nil {
 		return denied(403, "Gateway unavailable")
 	}
 	action := strings.TrimPrefix(r.Path, gatewayPrefix)
