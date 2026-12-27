@@ -268,6 +268,7 @@ const handleRequest = async (req, res) => {
             source_name: paired ? "书房主机" : undefined,
             bridge_id: paired ? bridgeID : undefined,
             binding_id: paired ? (replaceBeforeUnbind ? "c".repeat(64) : bindingID) : undefined,
+            catalog_ready: paired && !cleanupPending,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -1090,7 +1091,7 @@ try {
       checks.push("background Device Flow enters pending_commit without resubmission controls, inspect observes binding and refreshes");
       await page.getByText("自定义 · 演示世界", { exact: true }).waitFor();
       await page.getByText("桥接 ID · bridge-fixture", { exact: true }).waitFor();
-      await page.getByText(/书房主机 · 已同步 12 台设备 · 心跳 8 秒前/).waitFor();
+      await page.getByText(/书房主机 · 目录已发布 · 12 台设备 · 心跳 8 秒前/).waitFor();
       assert.ok(cancelled >= 1);
       assert.ok(paired);
       checks.push(
@@ -1645,14 +1646,14 @@ try {
       await latest.waitFor();
       assert.equal(checkCalls, 1);
       await toast.locator(".update-mark.success .lucide-circle-check").waitFor();
-      assert.equal(await toast.locator(".update-body p").innerText(), "seenzus-gateway v0.3.0 · 检查于 " + await checkedTime("zh-CN"));
+      assert.equal(await toast.locator(".update-body p").filter({ hasText: /^seenzus-gateway v/ }).innerText(), "seenzus-gateway v0.3.0 · 检查于 " + await checkedTime("zh-CN"));
       assert.equal(await toast.getByRole("button", { name: "检查更新" }).count(), 0);
       await shot("update-current");
       await toEnglish();
       const englishUpdate = page.getByRole("region", { name: "Software updates" });
       await englishUpdate.getByText("You're up to date", { exact: true }).waitFor();
       await englishUpdate.locator(".update-mark.success .lucide-circle-check").waitFor();
-      assert.equal(await englishUpdate.locator(".update-body p").innerText(), "seenzus-gateway v0.3.0 · Checked at " + await checkedTime("en-US"));
+      assert.equal(await englishUpdate.locator(".update-body p").filter({ hasText: /^seenzus-gateway v/ }).innerText(), "seenzus-gateway v0.3.0 · Checked at " + await checkedTime("en-US"));
       assert.equal(await englishUpdate.getByRole("button", { name: "Check for updates" }).count(), 0);
       assert.doesNotMatch(await englishUpdate.innerText(), /当前版本|检查更新|软件更新|已是最新版本/);
       await shot("update-en");
