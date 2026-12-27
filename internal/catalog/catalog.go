@@ -90,6 +90,9 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 	case "search":
 		result := []Integration{}
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
+		if availability.TrialRequested() && (query == "米家" || query == "小米" || query == "mijia" || query == "mihome") {
+			query = availability.TrialDomain
+		}
 		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
@@ -178,6 +181,9 @@ func (c *Catalog) community() (map[string]Integration, error) {
 		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: "https://github.com/sususweet/midea_auto_cloud", Version: "HEAD", License: "Apache-2.0", Noncommercial: false},
 		"xiaomi_home":      {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
 	}
+	if availability.TrialRequested() {
+		items[availability.TrialDomain] = trialEntry()
+	}
 	f, err := os.Open(filepath.Join(c.root, "catalog.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return items, nil
@@ -222,6 +228,13 @@ func (c *Catalog) community() (map[string]Integration, error) {
 			item.Name = item.Domain
 		}
 		if item.Domain == "xiaomi_home" {
+			if availability.TrialRequested() {
+				pin := trialEntry()
+				if item.Repository != pin.Repository || item.Version != pin.Version || item.ArchiveSHA256 != pin.ArchiveSHA256 {
+					return nil, invalid("conflicting internal trial catalog entry")
+				}
+				continue
+			}
 			item.Noncommercial = true
 		}
 		items[item.Domain] = item
@@ -265,6 +278,22 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 		return nil, invalid("choose an installable integration domain")
 	}
 	entry, found := community[domain]
+	trial := availability.TrialRequested() && domain == availability.TrialDomain
+	if trial {
+		if args["dry_run"] != true && c.Activate == nil {
+			return nil, invalid("internal trial requires managed activation")
+		}
+		for _, key := range []string{"ref", "version", "commit"} {
+			if raw := arg(args, key); raw != "" && raw != trialCommit {
+				return nil, invalid("trial commit mismatch")
+			}
+		}
+		for _, key := range []string{"repository", "repo"} {
+			if raw := arg(args, key); raw != "" && raw != trialEntry().Repository {
+				return nil, invalid("trial repository mismatch")
+			}
+		}
+	}
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
 	}
@@ -274,10 +303,18 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	}
 	if pendingPlan != nil {
 		defer dir.Close()
+		if trial && checkTrialPlan(*pendingPlan) != nil {
+			return nil, changedTree
+		}
 		return c.resume(ctx, dir, *pendingPlan, entry, args)
 	}
 	if dir != nil {
 		dir.Close()
+		if trial {
+			if err := VerifyTrial(ctx, c.root); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if raw := arg(args, "repository", "repo"); raw != "" {
 		repo, err := repository(raw)

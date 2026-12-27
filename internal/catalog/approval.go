@@ -14,6 +14,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -157,6 +158,14 @@ func (tree fileTree) scan(ctx context.Context, dir *os.Root, prefix string, left
 }
 
 func (a approval) verify(ctx context.Context, dir *os.Root, recordSHA string) error {
+	return a.verifyTree(ctx, dir, recordSHA, false)
+}
+
+func (a approval) verifyActive(ctx context.Context, dir *os.Root, recordSHA string) error {
+	return a.verifyTree(ctx, dir, recordSHA, true)
+}
+
+func (a approval) verifyTree(ctx context.Context, dir *os.Root, recordSHA string, active bool) error {
 	id, err := directoryIdentity(dir)
 	if err != nil || id != a.Directory {
 		return changedTree
@@ -165,6 +174,13 @@ func (a approval) verify(ctx context.Context, dir *os.Root, recordSHA string) er
 	tree := fileTree{}
 	if err := tree.scan(ctx, dir, "", &left); err != nil {
 		return err
+	}
+	if active {
+		// Successful activation consumes exactly this empty marker.
+		if _, exists := tree[pending]; exists {
+			return changedTree
+		}
+		tree[pending] = hashBytes(nil)
 	}
 	if tree[provenance] != recordSHA || tree.digest() != a.Tree {
 		return changedTree
@@ -246,6 +262,10 @@ func (c *Catalog) pendingApproval(ctx context.Context, dir *os.Root, p *Plan, en
 	defer private.Close()
 	if a, err := readReceipt(private, p.Domain); !errors.Is(err, os.ErrNotExist) {
 		return a, err
+	}
+	if availability.TrialRequested() && p.Domain == availability.TrialDomain {
+		// A legacy ZIP cannot attest to the trial license confirmation.
+		return approval{}, changedTree
 	}
 	if entry.Repository != p.Repository || entry.Version != p.Commit || entry.ArchiveSHA256 == "" {
 		return approval{}, needsPackage

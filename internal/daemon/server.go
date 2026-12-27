@@ -336,6 +336,14 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "integration":
 		if cmd.Action == "search" || cmd.Action == "install" {
 			c := catalog.New(s.root)
+			if cmd.Action == "install" && availability.TrialRequested() && (control.Str(args, "domain") == availability.TrialDomain || control.Str(args, "id") == availability.TrialDomain) {
+				if err := availability.Check(s.root, availability.TrialDomain); err != nil {
+					return nil, err
+				}
+				if err := flow.CheckTrialEntries(ctx, s.client); err != nil {
+					return nil, err
+				}
+			}
 			if cmd.Action == "install" && s.workers != nil && !config.ExternalEngine(s.root) {
 				c.BeginActivation = s.beginIntegrationActivation
 				c.Activate = func(a catalog.Activation) error {
@@ -344,7 +352,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 			return c.Do(ctx, cmd.Action, args)
 		}
-		return flow.Run(ctx, s.client, cmd.Action, args)
+		return flow.RunWithTrialCheck(ctx, s.client, cmd.Action, args, catalog.VerifyTrial)
 	case "device":
 		return s.pool.Do(ctx, cmd.Action, args)
 	case "service":

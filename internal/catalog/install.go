@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -132,6 +133,12 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	plan.Notice = LicenseNotice
 	if plan.Noncommercial {
 		plan.Notice = NoncommercialNotice
+	}
+	if availability.TrialRequested() && plan.Domain == availability.TrialDomain {
+		plan.Notice = TrialNotice
+		if err := checkTrialPlan(plan); err != nil {
+			return nil, err
+		}
 	}
 	if plan.DryRun {
 		return plan, nil

@@ -3,6 +3,7 @@
 package availability
 
 import (
+	"os"
 	"strings"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -10,6 +11,20 @@ import (
 
 // Code identifies the refusal in every client envelope.
 const Code = "integration_unavailable"
+
+const TrialDomain = "xiaomi_home"
+
+// A trial binary is scoped to one operator-selected installation. Never
+// combine this mode with the legacy all-domains override.
+func TrialRequested() bool {
+	return trialBuild && os.Getenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL") != ""
+}
+
+func trialAllowed(root string) bool {
+	s, err := config.Load(root)
+	return err == nil && !s.OfferDeferred && s.InstallID != "" &&
+		os.Getenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL") == "noncommercial:"+s.InstallID
+}
 
 // deferred lists integrations whose upstream license terms are not yet
 // confirmed, or that sign in to the same vendor account. Local-only
@@ -38,6 +53,12 @@ func settings(root string) config.Settings {
 // HiddenDomains lists the integrations to leave out of the catalog. Only the
 // operator of the data directory can change this, by editing config.json.
 func HiddenDomains(root string) map[string]bool {
+	if TrialRequested() {
+		if trialAllowed(root) {
+			return map[string]bool{"xiaomi_miio": true}
+		}
+		return deferred
+	}
 	if settings(root).OfferDeferred {
 		return nil
 	}
@@ -58,6 +79,12 @@ func Search(root, query string) error {
 	text := compact.Replace(strings.ToLower(query))
 	for _, name := range names {
 		if strings.Contains(text, name) {
+			if TrialRequested() {
+				if trialAllowed(root) && !strings.Contains(text, "miio") {
+					return nil
+				}
+				return refusal(root)
+			}
 			if settings(root).OfferDeferred {
 				return nil
 			}
