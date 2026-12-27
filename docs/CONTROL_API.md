@@ -166,7 +166,7 @@ Connecting seenzus is optional. If the pool was empty before setup, the first se
 
 ### Deferred integrations
 
-A release can hold back integrations. Search leaves them out. A query that names one returns the error code `integration_unavailable`, or `warnings` (MCP `note`) next to the remaining matches. Connecting or installing one returns the same code with HTTP 400 and CLI exit code 2. Existing entries still list, control, reauthorize and remove as before. To offer them on one gateway, its operator stops it, sets `"offer_deferred_integrations": true` in `config.json` and starts it again. No API, browser, MCP or remote call can change this setting, and restoring a backup keeps the current value. See `internal/availability` for the list.
+A release can hold back integrations. Search leaves them out. A query that names one returns the error code `integration_unavailable`, or `warnings` (MCP `note`) next to the remaining matches. Connecting or installing one returns the same code with HTTP 400 and CLI exit code 2. Existing entries still list, control, reauthorize and remove as before. The legacy `offer_deferred_integrations` setting cannot enable new connections. Setting it to true also disables the scoped Xiaomi Home trial. No API, browser, MCP or remote call can change this setting, and restoring a backup keeps the current value. See `internal/availability` for the list.
 
 ### Login with a callback
 

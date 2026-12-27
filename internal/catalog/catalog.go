@@ -64,6 +64,8 @@ var builtins = sync.OnceValue(func() map[string]Integration {
 })
 
 type Catalog struct {
+	// CheckEntries guards publication and activation against live HA changes.
+	CheckEntries func(context.Context) error
 	// BeginActivation holds the managed engine lock and supplies its lifetime
 	// through final verification and removal of the pending marker.
 	BeginActivation func() (context.Context, func())
@@ -90,6 +92,9 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 	case "search":
 		result := []Integration{}
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
+		if availability.TrialRequested() && (query == "米家" || query == "小米" || query == "mijia" || query == "mihome") {
+			query = availability.TrialDomain
+		}
 		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
@@ -178,6 +183,9 @@ func (c *Catalog) community() (map[string]Integration, error) {
 		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: "https://github.com/sususweet/midea_auto_cloud", Version: "HEAD", License: "Apache-2.0", Noncommercial: false},
 		"xiaomi_home":      {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
 	}
+	if availability.TrialRequested() {
+		items[availability.TrialDomain] = trialEntry()
+	}
 	f, err := os.Open(filepath.Join(c.root, "catalog.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return items, nil
@@ -222,6 +230,13 @@ func (c *Catalog) community() (map[string]Integration, error) {
 			item.Name = item.Domain
 		}
 		if item.Domain == "xiaomi_home" {
+			if availability.TrialRequested() {
+				pin := trialEntry()
+				if item.Repository != pin.Repository || item.Version != pin.Version || item.ArchiveSHA256 != pin.ArchiveSHA256 {
+					return nil, invalid("conflicting internal trial catalog entry")
+				}
+				continue
+			}
 			item.Noncommercial = true
 		}
 		items[item.Domain] = item
@@ -254,7 +269,10 @@ type Activation struct {
 }
 
 func (c *Catalog) install(ctx context.Context, community map[string]Integration, args map[string]any) (any, error) {
-	domain := arg(args, "domain", "id")
+	domain, err := availability.Target(args)
+	if err != nil {
+		return nil, err
+	}
 	if !domainPattern.MatchString(domain) {
 		return nil, invalid("choose an installable integration domain")
 	}
@@ -265,8 +283,30 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 		return nil, invalid("choose an installable integration domain")
 	}
 	entry, found := community[domain]
+	trial := availability.TrialRequested() && domain == availability.TrialDomain
+	if trial {
+		if args["dry_run"] != true && c.Activate == nil {
+			return nil, invalid("internal trial requires managed activation")
+		}
+		for _, key := range []string{"ref", "version", "commit"} {
+			if raw := arg(args, key); raw != "" && raw != trialCommit {
+				return nil, invalid("trial commit mismatch")
+			}
+		}
+		for _, key := range []string{"repository", "repo"} {
+			if raw := arg(args, key); raw != "" && raw != trialEntry().Repository {
+				return nil, invalid("trial repository mismatch")
+			}
+		}
+	}
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
+	}
+	if trial && c.CheckEntries == nil {
+		return nil, invalid("missing internal trial entry check")
+	}
+	if err := c.checkEntries(ctx); err != nil {
+		return nil, err
 	}
 	dir, pendingPlan, err := localInstall(c.root, domain)
 	if err != nil {
@@ -274,10 +314,18 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	}
 	if pendingPlan != nil {
 		defer dir.Close()
+		if trial && checkTrialPlan(*pendingPlan) != nil {
+			return nil, changedTree
+		}
 		return c.resume(ctx, dir, *pendingPlan, entry, args)
 	}
 	if dir != nil {
 		dir.Close()
+		if trial {
+			if err := VerifyTrial(ctx, c.root); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if raw := arg(args, "repository", "repo"); raw != "" {
 		repo, err := repository(raw)
@@ -313,9 +361,12 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	if !dry && (args["yes"] != true || arg(args, "approved_commit") == "" || arg(args, "approved_license_sha256") == "" || !digestPattern.MatchString(approved)) {
 		return nil, config.NewError(3, "confirmation_required", "Preview and confirm the commit, license and archive digests.")
 	}
-	sources, err := archiveSources(entry.ArchiveSHA256 != "")
-	if err != nil {
-		return nil, err
+	sources := []archiveSource{githubSource()}
+	if !trial {
+		sources, err = archiveSources(entry.ArchiveSHA256 != "")
+		if err != nil {
+			return nil, err
+		}
 	}
 	commit, err := c.resolve(ctx, repo, entry.Version)
 	if err != nil {

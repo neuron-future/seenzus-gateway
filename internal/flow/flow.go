@@ -161,14 +161,34 @@ func WaitLoaded(ctx context.Context, c *engine.Client, id string) (any, error) {
 }
 
 func Run(ctx context.Context, c *engine.Client, action string, args map[string]any) (any, error) {
-	return run(ctx, c, action, args, false)
+	return run(ctx, c, action, args, false, nil)
+}
+
+// RunWithTrialCheck keeps the catalog dependency outside flow (catalog
+// itself uses the companion service package, which depends on flow).
+func RunWithTrialCheck(ctx context.Context, c *engine.Client, action string, args map[string]any, verify func(context.Context, string) error) (any, error) {
+	return run(ctx, c, action, args, false, verify)
+}
+
+func CheckTrialEntries(ctx context.Context, c *engine.Client) error {
+	rows, err := List(ctx, c)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		switch str(r, "domain") {
+		case "", availability.TrialDomain, "xiaomi_miio":
+			return config.NewError(2, availability.Code, "Internal trial requires a clean gateway with no Xiaomi accounts.")
+		}
+	}
+	return nil
 }
 
 // ManagedConnect keeps its retry key separate from user-initiated sessions.
 func ManagedConnect(ctx context.Context, c *engine.Client, service, domain, step string, data map[string]any) (any, error) {
-	return run(ctx, c, "connect", map[string]any{"domain": domain, "step": step, "data": data, "request_id": "service-" + service}, true)
+	return run(ctx, c, "connect", map[string]any{"domain": domain, "step": step, "data": data, "request_id": "service-" + service}, true, nil)
 }
-func run(ctx context.Context, c *engine.Client, action string, args map[string]any, managed bool) (any, error) {
+func run(ctx context.Context, c *engine.Client, action string, args map[string]any, managed bool, verify func(context.Context, string) error) (any, error) {
 	if action == "list" {
 		return List(ctx, c)
 	}
@@ -184,7 +204,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	if (action == "remove" || action == "reauth") && !identifier.MatchString(id) {
 		return nil, required("Supply a valid configuration entry ID")
 	}
-	if args["dry_run"] == true {
+	if args["dry_run"] == true && action != "connect" {
 		return map[string]any{"action": action, "dry_run": true}, nil
 	}
 	if action == "remove" {
@@ -205,8 +225,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		return nil, err
 	}
 	domain := str(args, "domain")
-	if domain == "" && action == "connect" {
-		domain = id
+	if action == "connect" {
+		domain, err = availability.Target(args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	requestKey := str(args, "request_id")
 	if requestKey != "" && !identifier.MatchString(requestKey) {
@@ -251,6 +274,25 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		if err := availability.Check(c.Root, domain); err != nil {
 			return nil, err
 		}
+		if availability.TrialRequested() && domain == availability.TrialDomain {
+			if verify == nil {
+				return nil, required("Missing internal trial package verification")
+			}
+			if err := verify(ctx, c.Root); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if action == "connect" && args["dry_run"] == true {
+		if !domainID.MatchString(domain) {
+			return nil, required("Supply a valid integration domain")
+		}
+		if availability.TrialRequested() && domain == availability.TrialDomain && !saved.Completed {
+			if err := CheckTrialEntries(ctx, c); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"group": "integration", "action": action, "dry_run": true}, nil
 	}
 	if saved.Completed && (flowID != "" || requestKey != "") {
 		if !managed && reserved(key) {
@@ -267,6 +309,13 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			return WaitLoaded(ctx, c, saved.EntryID)
 		}
 		saved = session{}
+	}
+	// Also guard a saved flow resumed by ID after another account appeared.
+	// Read-only completion polls may see their own new entry.
+	if action == "connect" && availability.TrialRequested() && domain == availability.TrialDomain && !IsProgressCheck(ctx) {
+		if err := CheckTrialEntries(ctx, c); err != nil {
+			return nil, err
+		}
 	}
 	if action == "connect" && !domainID.MatchString(domain) {
 		return nil, required("Supply a valid integration domain")

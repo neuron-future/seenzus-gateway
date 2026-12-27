@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gorilla/websocket"
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
@@ -57,6 +59,9 @@ func TestDeferredEntryStaysManageable(t *testing.T) {
 			}))
 			defer srv.Close()
 			root := t.TempDir()
+			if err := config.Init(root, config.Settings{Listen: "127.0.0.1:9792", EnginePort: 18123, BrokerPort: 1883}); err != nil {
+				t.Fatal(err)
+			}
 			if err := config.WritePrivate(root, "engine.json", map[string]string{"token": "test-token"}); err != nil {
 				t.Fatal(err)
 			}
@@ -73,6 +78,9 @@ func TestDeferredEntryStaysManageable(t *testing.T) {
 			if err != nil || len(rows) != 1 || rows[0]["domain"] != domain {
 				t.Fatal("existing entry not listed", rows, err)
 			}
+			if code(CheckTrialEntries(t.Context(), c)) != "integration_unavailable" {
+				t.Fatal("trial allowed an existing Xiaomi account")
+			}
 			if _, err = Run(t.Context(), c, "reauth", map[string]any{"id": "existing"}); code(err) != "flow_input_required" || !reauthorized {
 				t.Fatal("reauthorization refused", err)
 			}
@@ -85,6 +93,16 @@ func TestDeferredEntryStaysManageable(t *testing.T) {
 			}
 			if _, err = Run(t.Context(), c, "connect", map[string]any{"flow_id": "old"}); code(err) != "integration_unavailable" || created {
 				t.Fatal("pending connection resumed", err)
+			}
+			settings, err := config.Load(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL", "noncommercial:"+settings.InstallID)
+			verified := false
+			verify := func(context.Context, string) error { verified = true; return nil }
+			if _, err = RunWithTrialCheck(t.Context(), c, "connect", map[string]any{"flow_id": "old"}, verify); code(err) != availability.Code || created || verified != (availability.TrialRequested() && domain == availability.TrialDomain) {
+				t.Fatal("trial must check package and reject existing accounts", err, verified)
 			}
 			if _, err = Run(t.Context(), c, "remove", map[string]any{"id": "existing", "yes": true}); err != nil || !removed {
 				t.Fatal("removal refused", err)

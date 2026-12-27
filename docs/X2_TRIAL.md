@@ -27,7 +27,9 @@ R5 安装脚本第 147–179 行检查配置命名、导入层及正式标签与
 
 ## 米家方案待确认
 
-建议先评估已有 `xiaomi_home` 适配的专用内测版本，限无历史条目的测试机。先由许可负责人核对[小米协议](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)对非商业 Home Assistant 使用及其他软件、云接口的限制。内部免费试用和本人登录都不足以确认许可。现有 `OfferDeferred` 同时影响 `xiaomi_home`、`xiaomi_miio`，不能作为单集成放行。若获准，仅在内测构建允许已审核的域、提交、归档和许可摘要，默认发行继续拒绝。保留现有条目管理路径。
+建议先评估已有 `xiaomi_home` 适配的专用内测版本，限无历史条目的测试机。先由许可负责人核对[小米协议](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)对非商业 Home Assistant 使用及其他软件、云接口的限制。内部免费试用和本人登录都不足以确认许可。公开版拒绝两个域的新接入，保留既有条目管理。仅在获准的 `xiaomi_home_trial` 构建中，由管理员设置 `SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL=noncommercial:<install_id>`，要求本机生成的完整安装 ID，旧字段 `offer_deferred_integrations` 必须关闭。只允许 `xiaomi_home` 的固定官方提交、归档和许可摘要，忽略社区镜像。官方来源不可达时停止安装。
+
+安装及续跑期间须独占 HA 写入。先结束其他配网流程，禁止通过 HA 自身界面、自动化或其他客户端并发添加条目。网关在安装入口、发布、激活及发现或重启前复查条目，无法与外部 HA 写入构成原子事务。发现小米条目或读失败时停止，发布后的待激活目录保留。排查冲突并恢复独占后再按原审批重试。
 
 备选 [Xiaomi Miot Auto v1.1.6](https://github.com/al-one/hass-xiaomi-miot/tree/18e4a8e2a9639f341d624076f808f148e2aa71d6) 使用独立域 `xiaomi_miot`。上游仓库标注 Apache-2.0。[manifest](https://github.com/al-one/hass-xiaomi-miot/blob/18e4a8e2a9639f341d624076f808f148e2aa71d6/custom_components/xiaomi_miot/manifest.json) 要求 http、intent、persistent_notification、ffmpeg。按最低声明版本核查 [construct 2.10.68](https://pypi.org/project/construct/2.10.68/) MIT、[python-miio 0.5.12](https://pypi.org/project/python-miio/0.5.12/) GPL-3.0-only、[micloud 0.5](https://pypi.org/project/micloud/0.5/) MIT。实际解析版本和再分发义务需单独审查。[云端实现](https://github.com/al-one/hass-xiaomi-miot/blob/18e4a8e2a9639f341d624076f808f148e2aa71d6/custom_components/xiaomi_miot/core/xiaomi_cloud.py) 涉及小米账号、home/device_list、miotspec/prop/get、prop/set 和 action，仍缺本产品使用这些接口的授权依据。
 

@@ -17,6 +17,8 @@ type archiveSource struct {
 	base, label string
 }
 
+func githubSource() archiveSource { return archiveSource{"https://codeload.github.com", "github"} }
+
 // Only the local catalog can enable mirrors for a commit. A caller-supplied
 // approval, a ref advertisement or a checksum served by the mirror cannot.
 func archiveSources(pinned bool) ([]archiveSource, error) {
@@ -32,7 +34,7 @@ func archiveSources(pinned bool) ([]archiveSource, error) {
 	for i, part := range parts {
 		base := strings.TrimSpace(part)
 		if base == "github" {
-			sources = append(sources, archiveSource{"https://codeload.github.com", "github"})
+			sources = append(sources, githubSource())
 			continue
 		}
 		if !config.PublicBaseURL(base) {

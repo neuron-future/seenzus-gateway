@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -36,6 +37,13 @@ func validLicenseText(data []byte) bool {
 	return utf8.Valid(data) && !strings.Contains(strings.ReplaceAll(text, "\r\n", ""), "\r") && !strings.ContainsFunc(text, func(r rune) bool {
 		return r != '\r' && r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r))
 	})
+}
+
+func (c *Catalog) checkEntries(ctx context.Context) error {
+	if c.CheckEntries != nil {
+		return c.CheckEntries(ctx)
+	}
+	return nil
 }
 
 func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first bool, a approval) (any, error) {
@@ -77,7 +85,16 @@ func (c *Catalog) activate(ctx context.Context, dir *os.Root, plan Plan, first b
 			return nil, err
 		}
 	}
-	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: verify}); err != nil {
+	if err := c.checkEntries(ctx); err != nil {
+		return nil, err
+	}
+	beforeEffect := func(ctx context.Context) error {
+		if err := verify(ctx); err != nil {
+			return err
+		}
+		return c.checkEntries(ctx)
+	}
+	if err := c.Activate(Activation{Context: ctx, Domain: plan.Domain, ConfigFlow: plan.ConfigFlow, FirstInstall: first, Verify: beforeEffect}); err != nil {
 		return nil, err
 	}
 	// Discovery or restart and pool resync may have taken minutes. Bind the
@@ -132,6 +149,12 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	plan.Notice = LicenseNotice
 	if plan.Noncommercial {
 		plan.Notice = NoncommercialNotice
+	}
+	if availability.TrialRequested() && plan.Domain == availability.TrialDomain {
+		plan.Notice = TrialNotice
+		if err := checkTrialPlan(plan); err != nil {
+			return nil, err
+		}
 	}
 	if plan.DryRun {
 		return plan, nil
@@ -209,6 +232,9 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	}
 	err = errors.Join(err, dest.Close(), ctx.Err())
 	if err != nil {
+		return nil, err
+	}
+	if err = c.checkEntries(ctx); err != nil {
 		return nil, err
 	}
 	if err = plugins.Rename(staging, plan.Domain); err != nil {

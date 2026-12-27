@@ -18,7 +18,7 @@ Go 守护进程通过本地 REST 和 WebSocket 访问 `seenzus-gateway-engine`�
 
 许可条件尚未确认的集成当前版本不提供，名单见 `internal/availability`。目录、搜索、CLI、Web、MCP 和远程接入都不列出它们，新的接入和安装返回 `integration_unavailable`。适配代码保留。已有的接入照常查看、控制、重新授权和移除，网页不显示对应品牌图标。
 
-网关操作者可在本机停机后把数据目录 `config.json` 的 `offer_deferred_integrations` 设为 `true`，再启动网关。默认不写入，等同关闭。CLI、Web、MCP 和远程接口都不能修改，恢复备份时沿用当前值。
+旧字段 `offer_deferred_integrations` 仅保留配置兼容性，不能开放米家新接入。设为 `true` 时专用内测也会拒绝新接入。CLI、Web、MCP 和远程接口都不能修改，恢复备份时沿用当前值。
 
 ## 3. 伴随服务
 
