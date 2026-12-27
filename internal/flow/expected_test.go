@@ -8,6 +8,39 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func TestExpectedConfirmation(t *testing.T) {
+	for _, schema := range []any{nil, []any{}} {
+		ctx := ExpectedConfirmation(t.Context(), SchemaHash("form", "confirm", schema), "original")
+		page := map[string]any{"flow_id": "original", "type": "form", "step_id": "confirm", "data_schema": schema, "errors": map[string]any{}}
+		if !matchesExpected(ctx, page) {
+			t.Fatal("empty form rejected")
+		}
+		for _, id := range []any{"different", "", nil, false} {
+			page["flow_id"] = id
+			if matchesExpected(ctx, page) {
+				t.Fatal("unexpected flow accepted")
+			}
+		}
+		page["flow_id"] = "original"
+		for _, errors := range []any{map[string]any{"base": "invalid_input"}, false} {
+			page["errors"] = errors
+			if matchesExpected(ctx, page) {
+				t.Fatal("live error accepted")
+			}
+		}
+		delete(page, "errors")
+		page["step_id"] = "other"
+		if matchesExpected(ctx, page) {
+			t.Fatal("changed step accepted")
+		}
+		page["step_id"] = "confirm"
+		page["data_schema"] = []any{map[string]any{"name": "confirm", "type": "boolean"}}
+		if matchesExpected(ctx, page) {
+			t.Fatal("real field accepted")
+		}
+	}
+}
+
 func TestPromptErrors(t *testing.T) {
 	c := engine.New(t.TempDir(), "", 1, 2)
 	for _, tc := range []struct {
