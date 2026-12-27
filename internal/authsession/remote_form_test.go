@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/neuron-future/seenzus-gateway/internal/access"
+	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/flow"
@@ -27,12 +30,17 @@ import (
 
 func remoteFixture(t *testing.T, connect func(object) (any, error)) *Manager {
 	t.Helper()
+	return remoteFixtureForDomain(t, "midea", connect)
+}
+
+func remoteFixtureForDomain(t *testing.T, domain string, connect func(object) (any, error)) *Manager {
+	t.Helper()
 	m := New(t.TempDir(), 1, func(_ context.Context, group, action string, args object) (any, error) {
 		switch group + "/" + action {
 		case "device/list":
 			return []object{}, nil
 		case "integration/search":
-			return []object{{"domain": "midea", "source": "builtin"}}, nil
+			return []object{{"domain": domain, "source": "builtin"}}, nil
 		case "integration/connect":
 			return connect(args)
 		}
@@ -942,6 +950,425 @@ func TestRemoteSecretLabelEcho(t *testing.T) {
 				t.Fatal("incorrect alias or fallback label")
 			}
 		})
+	}
+}
+
+func TestRemoteTranslatedPrivatePresets(t *testing.T) {
+	const p = "component.midea.config.step.user."
+	for _, typ := range []string{"integer", "select"} {
+		for _, preset := range []string{"default", "suggested_value", "description"} {
+			for _, alt := range []bool{false, true} {
+				for _, echo := range []string{"label", "option"} {
+					t.Run(fmt.Sprintf("%s/%s/alternate=%t/%s", typ, preset, alt, echo), func(t *testing.T) {
+						row := object{"name": "value", "type": typ, preset: 7319}
+						if typ == "select" {
+							row["options"] = []any{[]any{7319, "First"}, []any{8720, "Second"}}
+						}
+						if preset == "description" {
+							row[preset] = object{"suggested_value": 7319}
+						}
+						labels := map[string]string{p + "description": "Login with your password"}
+						other := map[string]string{}
+						target := labels
+						if alt {
+							target = other
+						}
+						option := "Ordinary"
+						if echo == "label" {
+							target[p+"data_description.value"] = "PIN"
+							labels[p+"data.mode"] = "Mode 7319"
+						} else {
+							target[p+"data.value"] = "PIN"
+							option = "Mode 7319"
+						}
+						m := remoteFixture(t, func(object) (any, error) {
+							return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+								row, {"name": "mode", "type": "select", "options": []any{[]any{"one", option}}},
+							}}, nil
+						})
+						m.Translations = func(context.Context, string, string) engine.ConfigText {
+							return engine.ConfigText{Labels: labels, Alternate: other}
+						}
+						remoteCall(t, m, "start", nil, nil, true)
+						v := awaitRemote(t, m, "failed")
+						checkRemoteSnapshot(t, v, "7319")
+						if mapAt(v["step"])["code"] != "unsupported_step" {
+							t.Fatal("expected refusal before first form")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestRemoteCatalogCannotDeclassifyForm(t *testing.T) {
+	const p = "component.example.config."
+	for _, alt := range []bool{false, true} {
+		res := map[string]string{
+			p + "step.user.description": "登录并保存你的兰花用户名及密码",
+			p + "error.one":             "兰花平台不可用",
+			p + "error.two":             "兰花平台暂时无法登录",
+		}
+		s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user", translations: res,
+			view: View{Fields: []Field{{Name: "entry", Type: "text", Label: "兰花"}, {Name: "mode", Type: "select", Options: []Option{{Value: "one", Label: "兰花"}}}}}}
+		if alt {
+			s.translations, s.otherLanguage = nil, res
+		}
+		step := s.remoteForm()
+		assertHidden(t, step, "兰花")
+		for _, f := range step["fields"].([]object) {
+			if f["secret"] != true {
+				t.Fatal("private form released")
+			}
+		}
+	}
+}
+
+func installEnumFixture(t *testing.T, root, variant string) {
+	t.Helper()
+	const repo = "https://github.com/sususweet/midea_auto_cloud"
+	p := catalog.Plan{
+		Integration: catalog.Integration{
+			Domain: "midea_auto_cloud", Repository: repo,
+			ArchiveSHA256: "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05",
+		},
+		Installed: true, Commit: "116515622725f5ec67893a6ec40f70697c20f864",
+		Integrity: "catalog", DownloadSource: "github", LicenseText: "Fixture",
+	}
+	if variant == "repository" {
+		p.Repository = "https://github.com/example/midea_auto_cloud"
+	}
+	if variant == "commit" {
+		p.Commit = strings.Repeat("a", 40)
+	}
+	if variant == "archive" {
+		p.ArchiveSHA256 = strings.Repeat("b", 64)
+	}
+	p.LicenseURL = p.Repository + "/blob/" + p.Commit + "/LICENSE"
+	p.LicenseSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(p.LicenseText)))
+	dir := filepath.Join(root, "engine", "custom_components", p.Domain)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		".seenzus-gateway-install.json": b,
+		".seenzus-gateway-license":      []byte(p.LicenseText),
+		"manifest.json":                 []byte(`{"domain":"midea_auto_cloud","version":"0.4.24"}`),
+	}
+	if variant == "pending" {
+		files[".seenzus-gateway-activation-pending"] = nil
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemoteServerEnumIsFieldScoped(t *testing.T) {
+	domain := "midea_auto_cloud"
+	m := &Manager{root: t.TempDir()}
+	installEnumFixture(t, m.root, "")
+	for _, tc := range []struct {
+		kind   string
+		public bool
+	}{
+		{"schema", true}, {"cross-domain", false}, {"other-step", false}, {"changed", false},
+		{"ordinary-form", false}, {"preset-echo", false},
+		{"alternate", false}, {"space", false}, {"extra", false}, {"missing", false}, {"wrong-id", false},
+		{"swap", false}, {"wrong-default", false}, {"absent", false}, {"commit", false}, {"archive", false},
+		{"repository", false}, {"pending", false}, {"different-key", false}, {"string-id", false}, {"no-default", false}, {"reflected", false},
+		{"private-translation", false}, {"pin", false}, {"no-credentials", false}, {"selector", false}, {"no-label", false},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			manager := m
+			d, stepID := domain, "user"
+			if tc.kind == "cross-domain" {
+				d = "example"
+			}
+			if tc.kind == "other-step" {
+				stepID = "other"
+			}
+			p := "component." + d + ".config.step." + stepID + "."
+			first := []any{float64(1), "MSmartHome"}
+			row := object{"name": "server", "type": "select", "options": []any{first, []any{float64(2), "美的美居"}}, "default": float64(2)}
+			res := map[string]string{p + "description": "登录并保存你的兰花用户名及密码", p + "data.server": "兰花", p + "data.extra": "兰花"}
+			alt := map[string]string{}
+			rows := []object{row, {"name": "extra", "type": "string"}, {"name": "account", "type": "string"}, {"name": "password", "type": "string"}}
+			opts := row["options"].([]any)
+			switch tc.kind {
+			case "ordinary-form":
+				res = map[string]string{p + "data.server": "区域"}
+			case "preset-echo":
+				rows[3]["suggested_value"] = "服务器"
+			case "absent", "repository", "commit", "archive", "pending":
+				manager = &Manager{root: t.TempDir()}
+				if tc.kind != "absent" {
+					installEnumFixture(t, manager.root, tc.kind)
+				}
+			case "changed", "alternate":
+				first[1] = "BlueOrchid"
+				labels := res
+				if tc.kind == "alternate" {
+					labels = alt
+				}
+				labels[p+"data.password"] = "Password BlueOrchid"
+			case "space":
+				first[1] = " MSmartHome"
+			case "extra":
+				row["options"] = append(opts, []any{float64(3), "ExtraChoice"})
+			case "missing":
+				row["options"] = opts[1:]
+			case "wrong-id":
+				first[0] = float64(3)
+			case "swap":
+				opts[0], opts[1] = opts[1], opts[0]
+			case "wrong-default":
+				row["default"] = float64(1)
+			case "different-key":
+				row["name"] = "device_id"
+			case "string-id":
+				first[0] = "1"
+			case "no-default":
+				delete(row, "default")
+			case "reflected":
+				first[1] = "兰花"
+			case "private-translation":
+				alt[p+"data_description.server"] = "PIN"
+			case "pin":
+				alt[p+"title"] = "Login PIN: 7298"
+			case "no-credentials":
+				rows = rows[:2]
+			case "selector":
+				rows[0] = object{"name": "server", "default": float64(2), "selector": object{"select": object{"options": row["options"]}}}
+			case "no-label":
+				first[1] = nil
+			}
+			s := &session{remote: &remoteSession{}, req: Request{Domain: d, Language: "zh-Hans"}, step: stepID, translations: res, otherLanguage: alt,
+				view: View{Fields: remoteFields(rows)}}
+			manager.describeForm(s, &s.view, rows)
+			step := s.remoteForm()
+			if tc.kind == "preset-echo" {
+				if step != nil {
+					t.Fatal("reviewed caption echoed a private preset")
+				}
+				return
+			}
+			assertHidden(t, step, "兰花", "7298", "BlueOrchid", "ExtraChoice")
+			fs := step["fields"].([]object)
+			if tc.kind == "ordinary-form" {
+				if fs[0]["label"] != "区域" || s.view.Fields[0].publicEnum != nil {
+					t.Fatal("private caption applied to ordinary form")
+				}
+				return
+			}
+			if fs[1]["secret"] != true || fs[0]["secret"] != !tc.public {
+				t.Fatal("wrong visibility")
+			}
+			if tc.public {
+				val, ok := remoteValue(fs[0], s.view.Fields[0], "choice-1")
+				data := object{"server": val}
+				if !ok || !allowedFields(s.view.Fields[:1], data) || data["server"] != float64(2) {
+					t.Fatal("lost typed value")
+				}
+				if fs[0]["name"] != "server" || fs[0]["label"] != "服务器" || fs[0]["default"] != "choice-1" {
+					t.Fatal("lost schema enum")
+				}
+			} else {
+				assertHidden(t, step, "服务器", "MSmartHome", "美的美居")
+			}
+		})
+	}
+}
+
+func TestRemoteLoginProjection(t *testing.T) {
+	for _, lang := range []string{"zh-Hans", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			m := remoteFixtureForDomain(t, "midea_auto_cloud", func(object) (any, error) {
+				return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+					{"name": "account", "type": "string", "default": "hidden-user"},
+					{"name": "password", "type": "string", "default": "hidden-pass"},
+					{"name": "server", "type": "select", "default": 2, "options": []any{[]any{1, "MSmartHome"}, []any{2, "美的美居"}}},
+				}}, nil
+			})
+			m.DefaultLanguage = lang
+			const p = "component.midea_auto_cloud.config.step.user."
+			en := map[string]string{p + "title": "Login", p + "description": "Login and save storage your Midea account", p + "data.account": "Account", p + "data.password": "Password"}
+			zh := map[string]string{p + "title": "登录", p + "description": "登录并保存你的美的用户名及密码", p + "data.account": "用户名", p + "data.password": "密码",
+				"component.midea_auto_cloud.config.error.account_invalid": "登录美的云服务器失败，是否已修改过密码",
+				"component.midea_auto_cloud.config.error.login_failed":    "无法登录到选择的美的云服务器，请检查用户名或密码",
+			}
+			if lang == "en" {
+				zh, en = en, zh
+			}
+			m.Translations = func(context.Context, string, string) engine.ConfigText {
+				return engine.ConfigText{Labels: zh, Alternate: en}
+			}
+			installEnumFixture(t, m.root, "")
+			if _, err := m.RemoteAuth(t.Context(), t.Context(), "start", "fixture", object{"owner": "fixture", "domain": "midea_auto_cloud"}); err != nil {
+				t.Fatal(err)
+			}
+			v := awaitRemote(t, m, "form")
+			checkRemoteSnapshot(t, v, "hidden-user", "hidden-pass", "字段 3", "Field 3")
+			step := mapAt(v["step"])
+			fs := step["fields"].([]object)
+			if step["description"] != nil || fs[0]["label"] != zh[p+"data.account"] || fs[1]["label"] != zh[p+"data.password"] || fs[1]["type"] != "password" || fs[1]["secret"] != true {
+				t.Fatal("credential protection")
+			}
+			f := fs[2]
+			wantLabel := "server"
+			if lang == "zh-Hans" {
+				wantLabel = "服务器"
+			}
+			if f["name"] != "server" || f["label"] != wantLabel || f["secret"] != false || f["default"] != "choice-1" || !reflect.DeepEqual(f["options"], []object{{"id": "choice-0", "name": "MSmartHome"}, {"id": "choice-1", "name": "美的美居"}}) {
+				t.Fatal("lost public enum", f)
+			}
+		})
+	}
+}
+
+func TestRemoteLoginInstructions(t *testing.T) {
+	for _, text := range []string{"Log in and save your username and password", "登录并保存你的用户名及密码"} {
+		if !loginInstruction(text) {
+			t.Fatal("rejected fixed instruction")
+		}
+	}
+	for _, text := range []string{"Sign in with your Example account", "登录并保存你的示例用户名及密码"} {
+		if loginInstruction(text) {
+			t.Fatal("variable instruction released form")
+		}
+	}
+}
+
+func TestRemotePrivateLoginSiblings(t *testing.T) {
+	const p = "component.example.config.step.user."
+	for _, key := range []string{"title", "description"} {
+		for _, source := range []string{"shown", "current", "alternate"} {
+			for _, note := range []string{"Login with password Blue Orchid", "Login and save your Orchid account", "登录并保存你的兰花用户名及密码", "Login with {password}"} {
+				s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, step: "user",
+					translations: map[string]string{}, otherLanguage: map[string]string{},
+					view: View{Fields: []Field{
+						{Name: "entry", Type: "text", Label: "Blue Orchid"},
+						{Name: "mode", Type: "select", Options: []Option{{Value: "one", Label: "Blue Orchid 兰花"}}, Default: "one"},
+					}}}
+				switch source {
+				case "shown":
+					if key == "title" {
+						s.view.Title = note
+					} else {
+						s.view.Description = note
+					}
+				case "current":
+					s.translations[p+key] = note
+				case "alternate":
+					s.otherLanguage[p+key] = note
+				}
+				step := s.remoteForm()
+				if step == nil {
+					t.Fatal("missing form")
+				}
+				assertHidden(t, step, "Orchid", "兰花")
+				for _, f := range step["fields"].([]object) {
+					if f["secret"] != true || f["default"] != nil {
+						t.Fatalf("unmasked %s %s", source, key)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestRemoteInitialPresetEcho(t *testing.T) {
+	for _, key := range []string{"default", "suggested_value"} {
+		for _, where := range []string{"label", "option", "translation"} {
+			rows := []object{
+				{"name": "password", "type": "string", key: "Blue Orchid"},
+				{"name": "mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{object{"value": "auto eco", "label": "Eco"}}}}},
+			}
+			s := &session{remote: &remoteSession{}, step: "user", req: Request{Domain: "example"}, translations: map[string]string{}, view: View{Description: "Login with your password", Fields: remoteFields(rows)}}
+			if !s.rememberPresets(rows, s.view) {
+				t.Fatal("guard rejected fixture")
+			}
+			switch where {
+			case "label":
+				s.view.Fields[1].Label = "Blue Orchid"
+			case "option":
+				s.view.Fields[1].Options[0].Label = "Blue Orchid"
+			case "translation":
+				s.translations["component.example.selector.mode.options.auto eco"] = "Blue Orchid"
+			}
+			if s.remoteForm() != nil {
+				t.Fatalf("reflected %s through %s", key, where)
+			}
+		}
+	}
+}
+
+func TestRemoteStringOptionTranslation(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"auto eco", "Translated"}, {"节能 模式", "Translated"}, {"auto\neco", "Eco"}, {strings.Repeat("x", 513), "Eco"},
+	} {
+		s := &session{remote: &remoteSession{}, req: Request{Domain: "example"}, translations: map[string]string{
+			"component.example.selector.mode.options." + tc.value: "Translated",
+		}, view: View{Fields: remoteFields([]object{{"name": "mode", "selector": object{"select": object{
+			"translation_key": "mode", "options": []any{object{"value": tc.value, "label": "Eco"}},
+		}}}})}}
+		f := s.remoteForm()["fields"].([]object)[0]
+		if f["options"].([]object)[0]["name"] != tc.want {
+			t.Fatalf("bad option for %q", tc.value)
+		}
+		if raw, ok := remoteValue(f, s.view.Fields[0], "choice-0"); !ok || raw != tc.value {
+			t.Fatal("lost original value")
+		}
+	}
+}
+
+func TestRemoteSelectorCaptions(t *testing.T) {
+	m := remoteFixture(t, func(object) (any, error) {
+		return object{"type": "form", "flow_id": "fixture", "step_id": "user", "fields": []object{
+			{"name": "some_mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{object{"value": "first", "label": "One"}, object{"value": "second", "label": "Two"}, "third"}}}},
+			{"name": "entity_id", "type": "select", "options": []any{"switch.hidden"}},
+			{"name": "device_id", "type": "select", "options": []any{"internal-unit"}},
+			{"name": "home_id", "type": "select", "options": []any{"internal-home"}},
+			{"name": "entry", "selector": object{"text": object{"type": "password"}}, "default": "hidden-pass"},
+			{"name": "other", "type": "select", "options": []any{"hidden-choice"}},
+		}}, nil
+	})
+	const p = "component.midea."
+	m.Translations = func(context.Context, string, string) engine.ConfigText {
+		return engine.ConfigText{Labels: map[string]string{
+			p + "config.step.user.description":    "Login with your password",
+			p + "config.step.user.data.some_mode": "Mode",
+			p + "selector.mode.options.first":     "Translated",
+		}, Alternate: map[string]string{p + "selector.mode.options.third": "PIN: 7654", p + "config.step.user.data_description.other": "Password"}}
+	}
+	remoteCall(t, m, "start", nil, nil, true)
+	v := awaitRemote(t, m, "form")
+	checkRemoteSnapshot(t, v, "switch.hidden", "internal-unit", "internal-home", "hidden-pass", "hidden-choice", "7654", "third")
+	fs := mapAt(v["step"])["fields"].([]object)
+	os := fs[0]["options"].([]object)
+	if fs[0]["label"] != "Mode" || os[0]["name"] != "Translated" || os[1]["name"] != "Two" || fs[4]["type"] != "password" || fs[5]["secret"] != true {
+		t.Fatal("unsafe selector projection")
+	}
+}
+
+func TestRemoteSelectorTranslationEcho(t *testing.T) {
+	r := &remoteSession{}
+	if !r.remember(object{"kind": "credentials"}, object{"password": "Orchid"}, nil) {
+		t.Fatal("missing input guard")
+	}
+	s := &session{remote: r, req: Request{Domain: "example"}, translations: map[string]string{
+		"component.example.selector.mode.options.first": "Mode Orchid",
+	}, view: View{Fields: remoteFields([]object{
+		{"name": "some_mode", "selector": object{"select": object{"translation_key": "mode", "options": []any{"first"}}}},
+	})}}
+	if s.remoteForm() != nil {
+		t.Fatal("translated option reflected earlier input")
 	}
 }
 

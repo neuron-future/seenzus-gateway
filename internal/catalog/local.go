@@ -215,6 +215,21 @@ func localInstall(root, domain string) (*os.Root, *Plan, error) {
 	return dir, &plan, nil
 }
 
+// MatchesInstalledRelease checks the active installation record, not the
+// contents of the running engine. Never trust runtime text on this basis.
+func MatchesInstalledRelease(root, domain, repository, commit, archive string) bool {
+	dir, pending, err := localInstall(root, domain)
+	if err != nil || dir == nil {
+		return false
+	}
+	defer dir.Close()
+	if pending != nil || archive == "" {
+		return false
+	}
+	p, err := readRecord(dir, domain)
+	return err == nil && p.Installed && !p.DryRun && p.Repository == repository && p.Commit == commit && p.ArchiveSHA256 == archive
+}
+
 // ActivationPending distinguishes an absent manifest (os.ErrNotExist) from
 // an invalid pending installation, which must never trigger a fresh download.
 func ActivationPending(root, domain string) (bool, error) {
