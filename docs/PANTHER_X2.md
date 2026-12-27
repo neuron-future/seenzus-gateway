@@ -1,8 +1,10 @@
 # 黑豹 X2 部署与巡检
 
-首位内部试用交付前，请管理员确认实际包版本和引擎身份，另从同批源码领取用户配对卡 `docs/X2_PAIRING.md` 和内部验收表 `docs/X2_TRIAL.md`。两份材料均不在离线套件内。
+本手册适用于已有合格系统的板卡。**应用套件不含可刷写的整盘镜像。** 不要把源码、套件或实验产物写入磁盘，也不要按 MMC 编号猜测目标盘。先只读核对板型、实测容量、引导介质、挂载关系和备份归属。容量模拟不能证明硬件兼容。身份不清、底座不匹配或没有可恢复备份时停止。
 
-适用于 Rockchip RK3566（四核 Cortex-A55）、4 GB LPDDR4、32 GB eMMC 5.1 的 Panther X2。建议先用千兆有线网络安装 Armbian Debian Bookworm 或 Trixie Minimal。确认板型、引导介质和备份，再按板卡维护者指引刷机。本套件不写分区或引导器。容器验证只能说明 ARM64 用户态能运行，实机仍须检查温度、闪存、无线和断电恢复。
+配对前请向用户提供同一源码版本的 `docs/X2_GUIDE.md` 和 `docs/X2_PAIRING.md`。管理员使用 `docs/X2_TRIAL.md` 及 `docs/X2_RECORD.md` 核对版本和记录结果。这四份文档不在安装套件中。
+
+适用于 Rockchip RK3566（四核 Cortex-A55）、4 GB LPDDR4、32 GB eMMC 5.1 的 Panther X2。参考系统为 Armbian Debian Bookworm 或 Trixie Minimal，优先千兆有线网络。本套件不写分区或引导器。容器验证只能说明 ARM64 用户态能运行，实机仍须检查温度、闪存、无线和断电恢复。
 
 ## 准备板卡
 
@@ -17,21 +19,22 @@ df -h / /tmp /var/lib
 python3 --version
 docker info --format '{{.Architecture}}'
 docker compose version
-install -d -m 0700 /root/panther-030
 ```
 
-系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。建议使用全新目录。若 `seenzus-gateway-engine:2026.12.2` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
+系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。使用全新的收件目录。若 `seenzus-gateway-engine:2026.12.2` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
 
 ## 在 Windows 制包和传输
 
-在仓库根目录，用已缓存模块的 Go 工具链、Python 3.11+ 和本地 ARM64 镜像运行下列 PowerShell 命令。将 SSH 地址替换为实际板卡地址。仅从可信构建机传输。保留终端中的四个 SHA-256，在板卡独立比对，清单本身不能证明发布者身份。
+标准套件与专用试用套件须分别核对来源、清单和许可范围，禁止混用。以下文件名对应源码中的版本示例，请按本次构建器输出逐项核对。先在目标机经授权创建全新且仅管理员可写的收件目录（示例为 `/root/panther-030`，目录权限为 0700。如已存在，请改用新路径并同步调整收发两端的示例）。
+
+在仓库根目录，用已缓存模块的 Go 工具链、Python 3.11+ 和本地 ARM64 镜像运行下列 PowerShell 命令。使用预先配置并核实的 SSH 别名。仅从可信构建机传输。保留终端中的四个 SHA-256，在板卡独立比对，清单本身不能证明发布者身份。
 
 ```powershell
 python -B scripts/build_panther_x2.py
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-$board = 'root@panther-x2.local'
+$board = Read-Host '输入已独立核实的板卡 SSH 别名'
 $d = 'output/m4/panther-x2'
-& "$env:WINDIR\System32\OpenSSH\scp.exe" "$d/SHA256SUMS.txt" "$d/engine-debian-packages.tsv" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.4-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
+& "$env:WINDIR\System32\OpenSSH\scp.exe" -o BatchMode=yes "$d/SHA256SUMS.txt" "$d/engine-debian-packages.tsv" "$d/seenzus-gateway-linux-arm64" "$d/seenzus-gateway-panther-x2-0.3.4-linux-arm64.tar.gz" "$d/seenzus-gateway-engine-2026.12.2-arm64.tar.gz" "${board}:/root/panther-030/"
 if ($LASTEXITCODE -ne 0) { throw 'Transfer failed' }
 ```
 
@@ -39,7 +42,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Transfer failed' }
 
 ## 在板卡安装
 
-先在板卡 root shell 中校验外层清单并解压。将清单和可信构建记录逐行比对后再执行。内层清单保留在 kit 下，与外层分开。可用下列命令从头完成离线安装。
+**先独立核定清单自身的来源、摘要和适用签发记录。** 外层清单必须恰好覆盖包清单 TSV、裸程序、套件和引擎归档四个不同文件。缺项、重复、路径异常或错批时停止，交付人另建目录重传全批。不得自行改清单。
+
+先在板卡 root shell 中校验外层清单并解压。将清单和可信构建记录逐行比对后再执行。内层清单保留在 kit 下，与外层分开。以下先只做预演。
 
 ```sh
 set -e
@@ -50,8 +55,9 @@ tar -xzf seenzus-gateway-panther-x2-0.3.4-linux-arm64.tar.gz -C kit
 mv seenzus-gateway-engine-2026.12.2-arm64.tar.gz kit/
 cd kit
 sh deploy/panther-x2/install-panther-x2.sh --dry-run
-sh deploy/panther-x2/install-panther-x2.sh --yes
 ```
+
+预演通过、备份可恢复且安装已获准后，才在同一 kit 目录执行 `sh deploy/panther-x2/install-panther-x2.sh --yes`。由管理员将同次导入的配置摘要、暂存与正式镜像 ID、运行中容器的镜像 ID 和目标架构逐一对照。身份不一致即停，不能用容器 ID 或压缩包摘要代替。
 
 若只需联网安装，用 `python -B scripts/build_panther_x2.py --skip-engine-export`，从输出的 light 子目录传输轻量包、裸程序与 SHA256SUMS.txt 校验清单。校验并解压轻量包后进入 kit，设置由可信发布渠道获得的完整 GHCR 摘要引用，再运行下面一条命令。仅接受形如 `ghcr.io/组织名/seenzus-gateway-engine@sha256:64位小写十六进制` 的引用，拒绝浮动标签。
 
@@ -63,7 +69,7 @@ sh deploy/panther-x2/install-panther-x2.sh --engine-image "${ENGINE_REF:?需要�
 
 ## 可选机身标签与 BLE 配网
 
-只在授权的黑豹 X2 系统安装上使用。先确认板卡有支持 BLE peripheral 和广播的 hci0、已装好固件、蓝牙开关开启，NetworkManager 已接管目标无线网卡。以太网建议先完成离线镜像安装。若现有网络由其他程序维护，请先安排切换，避免断开管理连接。用受信任的 Debian 软件源预装依赖，离线环境须提前备好同版本依赖包。
+没有逐机标签时不得使用机身码认领。BLE 只负责近场配网。只在授权的黑豹 X2 系统安装上使用。先确认板卡有支持 BLE peripheral 和广播的 hci0、已装好固件、蓝牙开关开启，NetworkManager 已接管目标无线网卡。以太网建议先完成离线镜像安装。若现有网络由其他程序维护，请先安排切换，避免断开管理连接。用受信任的 Debian 软件源预装依赖，离线环境须提前备好同版本依赖包。
 
 ```sh
 apt-get install bluez network-manager wpasupplicant dbus
@@ -77,7 +83,7 @@ nmcli device status
 仅 Linux ARM64、root、数据目录 `/var/lib/seenzus-gateway` 的守护进程会读取该文件。放置有效标签即启用配网。为上述安装器命令加 `--ble` 可先检查标签权限、格式和系统服务，正式安装还会添加手动配对服务 `/etc/systemd/system/seenzus-gateway-panther-open.service`。该选项的预览也需要 root。系统服务通过本地 D-Bus 访问 BlueZ 和 NetworkManager，无需对普通用户、容器、网页或远程调用者开放总线权限。
 
 - 未绑定启动时，若 NetworkManager 已有站点或互联网连接，先以标签派生的 claimHash 申请 Device Flow。App 扫标签即可尝试认领。其余情况尝试广播 seenzus-gateway 服务，最长 10 分钟。绑定、取消当前邀请、另一邀请接管或超时后停播。广播窗口结束后，已签发的云邀请仍按自身到期时间处理。
-- App 扫标签并验证网关身份，选择蓝牙设备后输入 WPA/WPA2 个人网络信息。当前 App 手填 SSID。网关使用第一张受 NetworkManager 管理的无线网卡，先用唯一 UUID 建立禁用自动连接的内存占位配置，不带家庭 SSID 或口令。取得配置路径后，才在内存中填入网络信息并单独请求激活。连接成功后由系统同时启用自动连接并保存为 seenzus-gateway Wi-Fi。取消或失败时按此次 UUID 尝试清理。若系统总线不可用，未保存的配置可能留在 NetworkManager 内存中。清理期后才完成的占位请求不携带家庭网络信息，也无法自行激活网卡。云端暂不可用时已连接的 Wi-Fi 仍会保留。App 收到会话号后认领，选择 World 和 Site，再确认绑定。
+- App 扫标签并验证网关身份，选择蓝牙设备后输入 WPA/WPA2 个人网络信息。在支持该流程的 App 中手填 SSID。网关使用第一张受 NetworkManager 管理的无线网卡，先用唯一 UUID 建立禁用自动连接的内存占位配置，不带家庭 SSID 或口令。取得配置路径后，才在内存中填入网络信息并单独请求激活。连接成功后由系统同时启用自动连接并保存为 seenzus-gateway Wi-Fi。取消或失败时按此次 UUID 尝试清理。若系统总线不可用，未保存的配置可能留在 NetworkManager 内存中。清理期后才完成的占位请求不携带家庭网络信息，也无法自行激活网卡。云端暂不可用时已连接的 Wi-Fi 仍会保留。App 收到会话号后认领，选择 World 和 Site，再确认绑定。
 - 超时后由管理员执行 `systemctl start seenzus-gateway-panther-open.service`，通过 root 0600 的 `/run/seenzus-gateway-panther-open` 请求一次限时窗口。引擎启动期间发出的有效请求优先于有线认领。重启或当前窗口结束后收到的待处理请求只使用自标记写入起 10 分钟内的剩余时长。已有有效邀请时先在本机管理界面取消。已绑定时须先在管理界面解绑，确认旧连接器撤权和清理完成，再执行该命令。若板卡提供经验证的实体按键，可让板级按键服务在长按后仅调用这条命令。没有默认 GPIO 映射，按键不能直接清除绑定。
 - 恢复出厂或转移设备时须单独处理保存在 NetworkManager 的网络资料。卸载前由管理员核对并移除自有配对服务、运行标记和标签文件，重新加载 systemd。常规卸载不处理这些材料。
 
@@ -111,9 +117,18 @@ SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway con
 
 ## 访问与维护
 
-在个人电脑运行 `ssh -N -L 127.0.0.1:9792:127.0.0.1:9792 root@panther-x2.local`，在浏览器打开 http://127.0.0.1:9792/ 。两端端口应一致。若本机已有网关占用 9792，请换用空闲的管理电脑，不要停止现有网关。可在板卡执行 `SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway ui` 取得短时访问链接，切勿转发凭据或将控制端口映射至公网。在仪表盘选择 seenzus 配对环境并生成链接。用手机扫码或打开链接授权，网关会主动查询配对结果。请在连接器状态中核对授权与在线状态。不要将调试日志中的访问链接发给他人。
+在获准管理电脑上用已核验的 SSH 别名做本机转发（Windows 使用系统 OpenSSH，将下例占位符换成该别名）`ssh -o BatchMode=yes -N -L 127.0.0.1:9792:127.0.0.1:9792 <板卡别名>`，在浏览器打开 http://127.0.0.1:9792/ 。两端端口应一致。若本机已有网关占用 9792，请换用空闲的管理电脑，不要停止现有网关。可在板卡执行 `SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway ui` 取得短时访问链接，切勿转发凭据或将控制端口映射至公网。在仪表盘选择 seenzus 配对环境并生成链接。用手机扫码或打开链接授权，网关会主动查询配对结果。请在连接器状态中核对授权与在线状态。不要将调试日志中的访问链接发给他人。
+
+## 手动换包和失败回退
+
+1. 网关、App 和服务端负责人确认环境、停机影响及批准窗口。若涉及配对服务切换或回退，先暂停配对写入，排空旧服务，禁止新旧写入方混跑。核实迁移与回退兼容性，恢复写入前由双端确认唯一来源和旧会话隔离。
+2. 准备原包、原镜像、收据、配置、受保护的完整数据与绑定备份。先验可恢复性、依赖可达性、新包预演及原安装适用的保数据回退流程。暂停写入后另留一致副本。禁止清数据、套用个人版卸载命令或把含密备份放进交付包。
+3. 在隔离板上按获批流程演练手动换包和退回。每次复核程序与镜像身份、自启、健康、原绑定与状态回读。安装异常时保留现场并停止写入。经批准才恢复兼容的旧包、镜像、收据和配置。若已有新写入或撤权，先核对差异，禁止覆盖用户数据、恢复已撤授权或自动回滚数据库。
+4. 分别记录 ARM64 断网首启、联网后首次同步、断网恢复、正常重启、受控断电后冷启。断网首启只验本地引擎和离线依赖，联网后再验云端。冷启由现场人员在获批的专用板上做，记录供电、温度、存储、就绪耗时、重启计数和目录状态。缺证就保持停用。
 
 ## 签名更新与回滚
+
+先核对发行来源、签名与本机信任配置。手动换包须单独演练恢复，不要依赖 OTA 自动回滚。
 
 原生 systemd 安装支持云端签名 OTA。管理员可在侧栏底部查看当前版本，点击版本号检查更新。也可在板卡上运行 `SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway update status --target local --json`。原生模式显示 `native`，隔离的外部引擎模式显示 `notify_only`。
 
