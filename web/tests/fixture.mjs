@@ -437,7 +437,8 @@ const handleRequest = async (req, res) => {
         assert.equal(args.api_base, undefined);
         assert.equal(args.callback_scope, undefined);
         generation++;
-        const url = "https://pair.example.invalid/配对/網關?label=灯💡&sample=" + generation;
+        const url = "https://pair.example.invalid/配对/網關?label=灯💡&sample=" + generation +
+          (generation === 1 ? "a".repeat(2400) : "");
         current = {
           invitation_id: "invitation-" + generation,
           mode,
@@ -1026,6 +1027,30 @@ try {
       await page.getByLabel("配对授权二维码").waitFor();
       assert.equal(current.mode, "relay");
       assert.equal(current.environment, "cn");
+      const legacy = qr(0, "L");
+      legacy.addData(Buffer.from(current.qr_text, "utf8").toString("latin1"), "Byte");
+      legacy.make();
+      assert.ok(Buffer.byteLength(current.qr_text) > 2331);
+      const legacyCanvas = panel.locator(".qr-well canvas");
+      assert.equal(await legacyCanvas.evaluate(el => el.width), (legacy.getModuleCount() + 12) * 8);
+      assert.equal(await panel.getByRole("link", {name:"打开 seenzus 授权页"}).getAttribute("href"),new URL(current.qr_text).href);
+      await page.setViewportSize({ width: 320, height: 700 });
+      await page.evaluate(() => {
+        window.originalDPR = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+        Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 0.75 });
+        window.dispatchEvent(new Event("resize"));
+      });
+      assert.equal(await widthOK(page), 320);
+      const shown = await legacyCanvas.evaluate(el => el.getBoundingClientRect().width * devicePixelRatio);
+      assert.ok(Math.abs(shown - (legacy.getModuleCount() + 12)) < 0.02);
+      await page.evaluate(() => {
+        if (window.originalDPR) Object.defineProperty(window, "devicePixelRatio", window.originalDPR);
+        else delete window.devicePixelRatio;
+        delete window.originalDPR;
+        window.dispatchEvent(new Event("resize"));
+      });
+      await page.setViewportSize({width:1376,height:900});
+      checks.push("legacy long relay falls back to L without clipping modules or changing the direct link");
       assert.equal(await pasteFallback.count(), 0);
       assert.equal(await returnField.count(), 0);
       const first = await page

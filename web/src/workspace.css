@@ -434,7 +434,7 @@ select,
   min-width: 0;
   aspect-ratio: 1;
 }
-.qr-well .qr {
+.qr-well .qr-frame {
   margin: 0;
 }
 .pair-fields {

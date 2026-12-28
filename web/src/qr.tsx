@@ -12,7 +12,9 @@ export function QR({ url }: { url: string }) {
     const el = canvas.current;
     if (!el) return;
     try {
-      const code = qr(0, "M");
+      // Version 40 holds 2331 bytes at M and 2953 at L. Keep legacy
+      // invitations intact when they exceed the M byte-mode capacity.
+      const code = utf8.encode(url).length > 2331 ? qr(0, "L") : qr(0, "M");
       code.addData(url);
       code.make();
       const n = code.getModuleCount(),
@@ -32,8 +34,7 @@ export function QR({ url }: { url: string }) {
       // Fit whole physical pixels per module, including on a zoomed display.
       const parent = el.parentElement!;
       const fit = () => {
-        const style = getComputedStyle(parent);
-        const width = parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const width = parent.getBoundingClientRect().width;
         const ratio = window.devicePixelRatio || 1;
         const pixels = Math.max(1, Math.floor((Math.min(width, 320) * ratio) / modules));
         el.style.width = `${(modules * pixels) / ratio}px`;
@@ -52,12 +53,13 @@ export function QR({ url }: { url: string }) {
     }
   }, [url]);
   return (
-    <canvas
-      hidden={!valid}
-      class="qr"
-      role="img"
-      aria-label={tr("配对授权二维码", "Pairing QR code")}
-      ref={canvas}
-    />
+    <div class="qr-frame" hidden={!valid}>
+      <canvas
+        class="qr"
+        role="img"
+        aria-label={tr("配对授权二维码", "Pairing QR code")}
+        ref={canvas}
+      />
+    </div>
   );
 }
