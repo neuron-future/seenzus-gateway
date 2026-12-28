@@ -1,6 +1,7 @@
 """Two phases: exclusive initrd growth, then read-only verification on mounted root."""
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import uuid
@@ -34,14 +35,32 @@ def root_node(layout):
     return expected, start, candidates
 
 
+def unique_root(uid, nodes, part, run):
+    # The initrd resolves PARTUUID globally. Check the settled udev inventory
+    # without probing the other medium with blkid. Unknown identities fail closed.
+    matches = []
+    for node in nodes:
+        properties = run("udevadm", "info", "--query=property", "--path", str(node))
+        ids = [line.removeprefix("ID_PART_ENTRY_UUID=").lower()
+               for line in properties.splitlines() if line.startswith("ID_PART_ENTRY_UUID=")]
+        require(len(ids) == 1 and re.fullmatch(
+            r"[0-9a-f]{8}-(?:[0-9a-f]{2}|(?:[0-9a-f]{4}-){3}[0-9a-f]{12})", ids[0]),
+            "unknown partition identity")
+        if ids[0] == uid:
+            matches.append(node)
+    require(matches == [part], "missing or ambiguous root")
+    require((Path("/dev/disk/by-partuuid") / uid).samefile(device(part)), "initrd root mismatch")
+
+
 def select_root(layout, run, medium):
     """Read-only selection, including preflight on unqualified media."""
-    uid, start, nodes = root_node(layout)
+    uid, start, inventory = root_node(layout)
+    nodes = inventory
     scope = []
     if medium:
         # Never call blkid with an empty device list on Panther. It would
         # scan every disk, including the other boot medium.
-        nodes = [n for n in nodes if medium.controller in n.parent.parts]
+        nodes = [n for n in inventory if medium.controller in n.parent.parts]
         require(len({n.parent for n in nodes}) == 1, "missing or ambiguous Panther disk")
         medium.check_disk(nodes[0].parent)
         scope = [device(n) for n in nodes]
@@ -49,6 +68,8 @@ def select_root(layout, run, medium):
                   "-o", "device", *scope).split()
     require(len(matches) == 1, "missing or ambiguous root")
     part, = [node for node in nodes if "/dev/" + node.name == matches[0]]
+    if medium:
+        unique_root(uid, inventory, part, run)
     return start, part
 
 
@@ -59,6 +80,7 @@ class LinuxDisk:
         require(layout.sector == board.sector, "sector mismatch")
         if self.medium:
             payload.lock(board)
+            run("udevadm", "settle", "--timeout=30")
         start, self.part = select_root(layout, run, self.medium)
         self.disk = self.part.parent
         self.sector = int((self.disk / "queue/logical_block_size").read_text())
@@ -76,7 +98,7 @@ class LinuxDisk:
 
     def geometry(self):
         if self.medium:
-            self.medium.check_disk(self.disk)
+            require(select_root(self.initial, self.run, self.medium)[1] == self.part, "root changed")
         require(device(self.disk) == self.path and device(self.part) == self.root, "disk changed")
         with open(self.path, "rb", buffering=0) as f:
             layout = gpt.parse(f, self.sector, self.initial.count)

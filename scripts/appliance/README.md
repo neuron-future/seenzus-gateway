@@ -170,8 +170,12 @@ Other capacities require their own review. U-Boot numbering differs from Linux.
 A TF root was observed with U-Boot 2023.10 matching the eMMC version while
 the card contains 2017.09. Neither independent boot path has been proven.
 
-Use separate root PARTUUIDs, initrds and proofs per medium. Scope discovery
-to the intended controller before probing partitions. Qualification requires
+Use separate root PARTUUIDs, initrds and proofs per medium. Probe with blkid
+only on the intended controller. The trusted initrd must enumerate all boot
+media before growth and keep them stable through sysroot.mount. Require a
+settled udev ID_PART_ENTRY_UUID for every partition, a globally unique root
+and a matching /dev/disk/by-partuuid link. Missing or conflicting evidence
+stops growth or handoff. Qualification requires
 both a production Board and a reviewed PantherApproval for the same board
 and exact geometry. Pin distinct inventory, independent cold boot and
 MaskROM restore evidence digests only after hardware review. Both registries

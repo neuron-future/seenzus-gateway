@@ -1011,6 +1011,59 @@ class PantherMediaTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     media.for_board(replace(board, **bad))
 
+    def test_cloned_partuuid_on_other_controller_stops_root_selection(self):
+        from appliance import linux_disk, media
+        uid = "abcdef01-1234-5678-9abc-def012345678"
+        with tempfile.TemporaryDirectory() as tmp:
+            parts = []
+            for index, medium in enumerate(media.OBSERVED):
+                disk = Path(tmp)/medium.controller/f"mmcblk{index}"
+                part = disk/(disk.name+"p2")
+                part.mkdir(parents=True)
+                (disk/"device").mkdir()
+                (disk/"queue").mkdir()
+                for name, value in (("size", medium.sectors), ("device/type", medium.card_type),
+                                    ("removable", 0), ("queue/logical_block_size", 512)):
+                    (disk/name).write_text(str(value))
+                parts.append(part)
+
+            def probe(command, *args):
+                if command == "udevadm":
+                    return "ID_PART_ENTRY_UUID=" + uid.upper()
+                self.assertEqual(command, "blkid")
+                return " ".join(a for a in args if a.startswith("/dev/mmcblk"))
+
+            with patch.object(linux_disk, "root_node", return_value=(uid, 90, parts)), \
+                    patch.object(linux_disk, "device", side_effect=lambda n: "/dev/"+n.name), \
+                    patch.object(Path, "samefile", return_value=True):
+                for target, part in zip(media.OBSERVED, parts):
+                    with self.subTest(target=target.name), self.assertRaisesRegex(ValueError, "ambiguous root"):
+                        linux_disk.select_root(layout(256), probe, target)
+                    # A clone can also appear after the initial selection.
+                    disk = object.__new__(linux.LinuxDisk)
+                    disk.medium, disk.part, disk.run, disk.early = target, part, probe, True
+                    disk.initial = layout(256)
+                    disk.final = disk.initial.expand_root(ROOT)
+                    with patch.object(linux_disk.os, "open", side_effect=self.fail):
+                        with self.assertRaisesRegex(ValueError, "ambiguous root"):
+                            disk.write_gpt(disk.final.metadata())
+                        with self.assertRaisesRegex(ValueError, "ambiguous root"):
+                            disk.check_and_resize_ext4(77)
+
+    def test_initrd_rechecks_root_after_growth_before_handoff(self):
+        image = Mock(board=BOARD, layout=layout(256))
+        with patch.object(linux.os, "geteuid", create=True, return_value=0), \
+                patch.object(linux.os, "umask"), patch.object(Path, "exists", return_value=True), \
+                patch.object(linux, "profile", return_value=(image, "", "", "")), \
+                patch.object(linux, "LinuxDisk") as disk, patch.object(boot, "grow") as grow, \
+                patch.object(linux, "persist") as save:
+            disk.return_value.disk.parts = (BOARD.controller,)
+            disk.return_value.geometry.side_effect = ValueError("ambiguous root")
+            with self.assertRaisesRegex(ValueError, "ambiguous root"):
+                linux.start(early=True)
+            grow.assert_called_once()
+            save.assert_not_called()
+
     def test_only_expected_controller_is_probed(self):
         from appliance import linux_disk, media
         for medium, other in ((media.TF, media.EMMC), (media.EMMC, media.TF)):
@@ -1028,13 +1081,25 @@ class PantherMediaTests(unittest.TestCase):
                 foreign = root/other.controller/"mmcblk0"/"mmcblk0p2"
                 (foreign.parent/"device").mkdir(parents=True)
                 (foreign.parent/"device/type").write_text(medium.card_type)
-                run = Mock(return_value="/dev/mmcblk7p2")
-                with patch.object(linux_disk, "root_node", return_value=("id", 90, [foreign, part])), \
-                        patch.object(linux_disk, "device", side_effect=lambda n: "/dev/"+n.name):
+                uid = "abcdef01-1234-5678-9abc-def012345678"
+                identities = {str(part): "ID_PART_ENTRY_UUID="+uid, str(foreign): "ID_PART_ENTRY_UUID=01234567-02"}
+                run = Mock(side_effect=lambda cmd, *args: identities[args[-1]] if cmd == "udevadm"
+                           else "/dev/mmcblk7p2")
+                with patch.object(linux_disk, "root_node", return_value=(uid, 90, [foreign, part])), \
+                        patch.object(linux_disk, "device", side_effect=lambda n: "/dev/"+n.name), \
+                        patch.object(Path, "samefile", autospec=True, return_value=True) as link:
                     chosen = media.for_board(board)
                     self.assertEqual(linux_disk.select_root(layout(256), run, chosen), (90, part))
+                    link.assert_called_once_with(Path("/dev/disk/by-partuuid")/uid, "/dev/mmcblk7p2")
                     self.assertEqual(run.call_args_list[0].args[1:],
-                                     ("-c", "/dev/null", "-t", "PARTUUID=id", "-o", "device", "/dev/mmcblk7p2"))
+                                     ("-c", "/dev/null", "-t", "PARTUUID="+uid, "-o", "device", "/dev/mmcblk7p2"))
+                    link.return_value = False
+                    with self.assertRaisesRegex(ValueError, "initrd root mismatch"):
+                        linux_disk.select_root(layout(256), run, chosen)
+                    link.return_value = True
+                    for invalid in ("", "ID_PART_ENTRY_UUID=bad", identities[str(part)]+"\n"+identities[str(foreign)]):
+                        with patch.dict(identities, {str(foreign): invalid}), self.assertRaises(ValueError):
+                            linux_disk.select_root(layout(256), run, chosen)
                     run.reset_mock()
                     for key, bad in (("device/type", other.card_type), ("size", medium.sectors+1),
                                      ("queue/logical_block_size", 4096), ("removable", 1)):

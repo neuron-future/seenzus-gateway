@@ -336,6 +336,9 @@ def start(early=False):
     if early:
         require(Path("/etc/initrd-release").exists(), "initrd only")
         boot.grow(disk, disk.initial, image.layout.partitions()[-1][2])
+        if disk.medium:
+            # Recheck the global PARTUUID binding before handing off to sysroot.mount.
+            require(disk.geometry() == (disk.final, False), "unexpected root before handoff")
         persist(HANDOFF, encode_profile(image, installer, unit))
         persist(RECEIPT, fingerprint)
         return
