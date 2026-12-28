@@ -6,7 +6,8 @@ import stat
 
 from .gpt import Layout, parse, relocate, require
 from .journal import durable
-from .payload import Board, Verified, canonical, digest, hashes
+from .payload import Board, Verified, canonical, digest, hashes, lock
+from . import media
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,10 @@ def flash_plan(image: Verified, devices, before, backup_hash, raw, *, expected):
     device = expected
     require(device.board == image.board and device.area == "user" and
             device.sector == image.board.sector and all(asdict(device).values()), "target")
+    target = media.for_board(device.board)
+    if target:
+        lock(device.board)
+        require(device.count == target.sectors, "wrong Panther capacity")
     old = parse(before, device.sector, device.count)
     require(hashes(before, 0, old.end)[0] == backup_hash, "backup mismatch")
     require(raw.seek(0, 2) == image.layout.end and

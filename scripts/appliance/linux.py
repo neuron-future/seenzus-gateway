@@ -330,12 +330,15 @@ def start(early=False):
         return
     os.umask(0o077)
     image, installer, unit, fingerprint = profile(early)
-    disk = LinuxDisk(image.layout, run, early)
+    disk = LinuxDisk(image.layout, run, early, image.board)
     if image.board.arch == "arm64":
         require(image.board.controller in disk.disk.parts, "unexpected root controller")
     if early:
         require(Path("/etc/initrd-release").exists(), "initrd only")
         boot.grow(disk, disk.initial, image.layout.partitions()[-1][2])
+        if disk.medium:
+            # Recheck the global PARTUUID binding before handing off to sysroot.mount.
+            require(disk.geometry() == (disk.final, False), "unexpected root before handoff")
         persist(HANDOFF, encode_profile(image, installer, unit))
         persist(RECEIPT, fingerprint)
         return

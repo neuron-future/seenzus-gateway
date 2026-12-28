@@ -11,8 +11,10 @@ else:
     import engine_packages
 
 from .gpt import Layout, parse, require
+from . import media
 
 OTA_PIN = "72a543d5ac7ee8b880074f3a5edefbd7818804c168b609f3ef956f51be0bec7d"
+TRIAL_MARKER = b"SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL"
 DOMAIN = b"seenzus-image-v1\0"
 CHUNK = 1024 * 1024
 PRODUCTION = ()
@@ -51,11 +53,34 @@ class Board:
     boot_evidence: str  # approved inventory incl. offsets, loader, power and tool
 
 
+@dataclass(frozen=True)
+class PantherApproval:
+    board: Board
+    medium: media.Medium
+    independent_boot: str
+    maskrom_restore: str
+
+
+# Reviewed evidence digests for this exact revision and medium only. Never
+# populated from a candidate, a test allowlist or operator-supplied switches.
+PANTHER_APPROVALS: tuple[PantherApproval, ...] = ()
+
+
 def lock(observed, approved=PRODUCTION):
     require(observed in approved and observed.compatible and
             all(asdict(observed).values()) and observed.arch in ("arm64", "amd64")
             and observed.sector in (512, 4096) and
             re.fullmatch("[a-f0-9]{64}", observed.boot_evidence), "board not approved")
+    target = media.for_board(observed)
+    if target:
+        require(observed in PRODUCTION, "Panther board not approved")
+        matches = [entry for entry in PANTHER_APPROVALS
+                   if entry.board == observed and entry.medium == target]
+        require(len(matches) == 1, "missing or ambiguous Panther qualification")
+        proof, = matches
+        evidence = {proof.independent_boot, proof.maskrom_restore, observed.boot_evidence}
+        require(len(evidence) == 3 and all(re.fullmatch("[a-f0-9]{64}", value)
+                and value != "0"*64 for value in evidence), "missing Panther evidence")
     return observed
 
 
@@ -138,6 +163,11 @@ class Seed:
 
 def assemble(board, raw, seed):
     """Canonical signing request. Assembly of the OS itself belongs to the builder."""
+    # Trial staging is not a production signing channel. Binary authentication
+    # by release_check remains mandatory even when this sanity check passes.
+    require(TRIAL_MARKER not in seed.binary, "internal trial binary")
+    if media.for_board(board):
+        lock(board)
     n = raw.seek(0, 2)
     layout = parse(raw, board.sector, n // board.sector)
     require(layout.partitions()[-1][2] == seed.root_partuuid, "root is not last")
