@@ -197,8 +197,8 @@ try {
             try {
                 $page = Invoke-WebRequest -Uri $dashboard -UseBasicParsing -TimeoutSec 4 -MaximumRedirection 0
                 if ($page.StatusCode -eq 200 -and $page.Content -match '<title>seenzus-gateway') {
-                    $status = & $exe status --target local --json
-                    if (!$LASTEXITCODE -and ($status | ConvertFrom-Json).data.engine.managed) {
+                    & $exe doctor --target local --require-ready --json | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
                         $ready = $true
                         break
                     }
@@ -207,7 +207,7 @@ try {
             Start-Sleep -Seconds 2
         }
     } finally { $env:SEENZUS_GATEWAY_HOME = $oldData }
-    if (!$ready) { throw '网关已安装，等待引擎就绪超时。请运行 seenzus-gateway doctor --target local。' }
+    if (!$ready) { throw '网关已安装，等待就绪超时。保留安装和数据，先查 seenzus-gateway status --target local 和 seenzus-gateway doctor --target local。不要重跑整套安装，就绪后仅补注册所选客户端。' }
     if ($Client) {
         $registration = @('agent','install','--client',$Client.ToLowerInvariant(),'--yes')
         if ($ReadOnly) { $registration += '--read-only' }

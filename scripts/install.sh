@@ -153,14 +153,13 @@ if [ -z "$dry" ]; then
     while [ "$attempt" -lt 240 ]; do
         attempt=$((attempt + 1))
         if curl -q --noproxy '*' --max-time 4 -fsS http://127.0.0.1:9792/ 2>/dev/null | grep -q '<title>seenzus-gateway' &&
-           status=$("$binary" status --target local --json) &&
-           printf '%s\n' "$status" | grep -q '"engine":{"managed":true'; then
+           "$binary" doctor --target local --require-ready --json >/dev/null; then
             ready=1
             break
         fi
         sleep 2
     done
-    [ -n "$ready" ] || fail "Startup timed out. Run seenzus-gateway doctor --target local."
+    [ -n "$ready" ] || fail "Startup timed out. Keep the installation and data. Check seenzus-gateway status --target local and seenzus-gateway doctor --target local. Do not rerun installation. After readiness, register only the requested client."
 fi
 if [ -n "$client" ]; then
     "$binary" agent install --client "$client" --yes $mode $dry

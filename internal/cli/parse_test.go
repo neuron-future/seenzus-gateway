@@ -13,6 +13,43 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
+func TestInstallOptionsAndReadyProbe(t *testing.T) {
+	for _, cmd := range []string{"agent install --client codex", "agent uninstall --client claude", "mcp config --client generic"} {
+		if _, err := parse(strings.Fields(cmd), nil); err != nil {
+			t.Fatal(cmd, err)
+		}
+	}
+	if _, err := parse(strings.Fields("status --client codex"), nil); err == nil || !strings.Contains(err.Error(), "agent install") {
+		t.Fatal(err)
+	}
+	if _, err := parse(strings.Fields("status --require-ready"), nil); err == nil {
+		t.Fatal("unexpected ready flag")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/doctor" {
+			t.Errorf("unexpected probe %s", r.URL.Path)
+		}
+		io.WriteString(w, `{"ok":true,"data":{"engine":{"managed":true},"pool":{"ready":false},"runtime_recovery_pending":false,"checks":{"control_api":"ready","engine_api":"ready"}}}`)
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"", "--require-ready"} {
+		v, err := parse(strings.Fields("doctor --target local --json "+flag), nil)
+		if err != nil || len(v.args) != 0 {
+			t.Fatal(err, v.args)
+		}
+		res, exit := execute(t.Context(), v, strings.NewReader(""), io.Discard, false)
+		if flag == "" && (!res.OK || exit != 0) || flag != "" && (exit != 4 || res.Error == nil || res.Error.Code != "startup_pending") {
+			t.Fatal(flag, res, exit)
+		}
+	}
+}
+
 func TestConnectorForceUnbind(t *testing.T) {
 	for _, argv := range []string{"connector status --force", "connector bind seenzus --force", "connector unbind --force=true", "connector unbind --stdin", "connector unbind --manual"} {
 		if _, err := parse(strings.Fields(argv), strings.NewReader(`{"force":true}`)); err == nil {

@@ -15,11 +15,11 @@ type invocation struct {
 	cmd                                                  control.Command
 	args                                                 map[string]any
 	target                                               string
-	openUI                                               bool
+	openUI, requireReady                                 bool
 	jsonOut, help, readOnly, allowDestructive, outOfBand bool
 }
 
-var boolFlags = map[string]bool{"engine": true, "download": true, "no-hosts": true, "purge-data": true, "json": true, "help": true, "open": true, "read-only": true, "dry-run": true, "yes": true, "force": true, "stdin": true, "manual": true, "allow-destructive": true, "out-of-band": true}
+var boolFlags = map[string]bool{"require-ready": true, "engine": true, "download": true, "no-hosts": true, "purge-data": true, "json": true, "help": true, "open": true, "read-only": true, "dry-run": true, "yes": true, "force": true, "stdin": true, "manual": true, "allow-destructive": true, "out-of-band": true}
 var valueFlags = strings.Fields("target data-file id domain name url query fields limit integration service entity-id bridge-id broker topic-root repository ref version flow-id step request-id start end kind client transport session-id step-id revision language cloud-server mode environment callback-scope api-base machine-name operation approval-id timeout enabled auto-download auto-apply channel check-interval-minutes section")
 
 func usage(msg string) error { return config.NewError(2, "usage", msg) }
@@ -125,6 +125,10 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 		return v, usage("Unknown command.")
 	}
 	v.cmd = cmd
+	v.requireReady = opts["require-ready"] != ""
+	if v.requireReady && (group != "" || action != "doctor") {
+		return v, usage("--require-ready applies to doctor.")
+	}
 	for key := range opts {
 		switch key {
 		case "engine", "download", "enabled", "auto-download", "auto-apply", "channel", "check-interval-minutes":
@@ -206,8 +210,11 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 			}
 		}
 	}
-	if (opts["client"] != "" || opts["transport"] != "") && !(group == "mcp" && action == "config") {
-		return v, usage("--client and --transport apply to mcp config.")
+	if opts["client"] != "" && !(group == "mcp" && action == "config") {
+		return v, usage("--client applies to agent install, agent uninstall and mcp config.")
+	}
+	if opts["transport"] != "" && !(group == "mcp" && action == "config") {
+		return v, usage("--transport applies to mcp config.")
 	}
 	if opts["timeout"] != "" && !(group == "auth" && action == "wait") {
 		return v, usage("--timeout applies to auth wait.")
@@ -246,7 +253,7 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	}
 	for k, val := range opts {
 		switch k {
-		case "json", "help", "target", "open", "read-only", "stdin", "data-file", "allow-destructive", "out-of-band":
+		case "require-ready", "json", "help", "target", "open", "read-only", "stdin", "data-file", "allow-destructive", "out-of-band":
 			continue
 		case "enabled", "auto-download", "auto-apply":
 			if val != "true" && val != "false" {
@@ -281,7 +288,7 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	return v, nil
 }
 func schema() any {
-	return map[string]any{"name": "seenzus-gateway", "version": 2, "build_version": config.BuildVersion, "commands": commandList(), "switches": []string{"--engine", "--download", "--json", "--help", "--open", "--read-only", "--dry-run", "--yes", "--force", "--stdin", "--manual", "--out-of-band", "--allow-destructive", "--purge-data", "--no-hosts"}, "options": append(valueFlags, "scope", "sandbox"),
+	return map[string]any{"name": "seenzus-gateway", "version": 2, "build_version": config.BuildVersion, "commands": commandList(), "switches": []string{"--require-ready", "--engine", "--download", "--json", "--help", "--open", "--read-only", "--dry-run", "--yes", "--force", "--stdin", "--manual", "--out-of-band", "--allow-destructive", "--purge-data", "--no-hosts"}, "options": append(valueFlags, "scope", "sandbox"),
 		"inputSchema": map[string]any{"type": "object", "additionalProperties": true}, "responseSchema": map[string]any{"type": "object", "required": []string{"ok", "data"}, "properties": map[string]any{"ok": map[string]string{"type": "boolean"}, "data": map[string]any{}, "warnings": map[string]string{"type": "array"}, "next": map[string]string{"type": "string"}, "error": map[string]string{"type": "object"}}},
 		"exitCodes": map[int]string{0: "success", 1: "runtime error", 2: "invalid usage", 3: "authorization or confirmation required", 4: "unavailable or timed out"}}
 }

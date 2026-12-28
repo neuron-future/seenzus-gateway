@@ -7,6 +7,22 @@ import unittest
 
 
 class InstallerPins(unittest.TestCase):
+    def test_readiness(self):
+        # A reachable dashboard alone must never advance to client registration.
+        root = Path(__file__).resolve().parent
+        for script in ("install.ps1", "install.sh"):
+            source = (root / script).read_text("utf-8-sig")
+            gate = "doctor --target local --require-ready --json"
+            probe = source.index(gate)
+            self.assertLess(source.index("<title>seenzus-gateway"), probe)
+            if script == "install.ps1":
+                self.assertIn("if ($LASTEXITCODE -eq 0)", source[probe:source.index("$ready = $true", probe)])
+                self.assertIn("if (!$ready) { throw", source[probe:])
+            else:
+                self.assertIn("&&", source[source.index("<title>seenzus-gateway"):probe])
+                self.assertIn(gate + " >/dev/null; then", source)
+                self.assertIn('[ -n "$ready" ] || fail', source[probe:])
+
     def test_resolvers(self):
         root = Path(__file__).resolve().parent
         ps = (root / "install.ps1").read_text("utf-8-sig")
@@ -70,3 +86,7 @@ engine_image=$SELECTED
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout, (want + rollback + current).encode())
+
+
+if __name__ == "__main__":
+    unittest.main()
