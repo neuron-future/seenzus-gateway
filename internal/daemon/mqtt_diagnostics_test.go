@@ -22,7 +22,7 @@ func TestMQTTDiagnosticsRequireAuthenticatedLocalSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/v1/connector/status", "/v1/status"} {
-		for _, kind := range []string{"local", "remoteTLS", "remotePeer", "forwarded", "missingDestination", "noAuth"} {
+		for _, kind := range []string{"local", "alias", "header", "readonly", "remoteTLS", "remotePeer", "forwarded", "missingDestination", "noAuth"} {
 			t.Run(path+"/"+kind, func(t *testing.T) {
 				for _, credential := range []string{auth.Read, auth.Admin} {
 					endpoint, host, peer := "http://127.0.0.1:9792", "127.0.0.1", "127.0.0.1:39101"
@@ -33,10 +33,17 @@ func TestMQTTDiagnosticsRequireAuthenticatedLocalSocket(t *testing.T) {
 						peer = "198.51.100.20:21412"
 					}
 					s.listen = host + ":9792"
+					s.readOnly = kind == "readonly"
+					if kind == "alias" {
+						endpoint = "http://127.0.0.2:9792"
+					}
 					r := httptest.NewRequest("GET", endpoint+path, nil)
 					r.RemoteAddr = peer
 					if kind != "missingDestination" {
 						r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP(host), Port: 9792}))
+					}
+					if kind == "header" {
+						r.Header.Set("X-seenzus-gateway-Read-Only", "1")
 					}
 					if kind == "forwarded" {
 						r.Header.Set("X-Forwarded-For", "127.0.0.1")
@@ -71,10 +78,10 @@ func TestMQTTDiagnosticsRequireAuthenticatedLocalSocket(t *testing.T) {
 					if res.Data["bound"] == nil {
 						t.Fatal("ordinary connector status missing")
 					}
-					if _, found := res.Data["mqtt_diagnostics"]; found != (kind == "local") {
+					if _, found := res.Data["mqtt_diagnostics"]; found != (kind == "local" || kind == "header" || kind == "readonly") {
 						t.Fatal("diagnostics visibility mismatch")
 					}
-					if _, found := res.Data["binding_id"]; found != (kind == "local") {
+					if _, found := res.Data["binding_id"]; found != ((kind == "local" || kind == "alias") && credential == auth.Admin) {
 						t.Fatal("binding ID visibility mismatch")
 					}
 				}

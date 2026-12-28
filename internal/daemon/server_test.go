@@ -93,7 +93,69 @@ func TestForceUnbindAuthorization(t *testing.T) {
 	}
 }
 
+func TestWebBindingIDRequiresLocalAdmin(t *testing.T) {
+	s, auth := entryFixture(t)
+	s.connector = seenzus.New(s.root, nil)
+	if _, err := s.connector.Do(t.Context(), "bind", map[string]any{
+		"manual": true, "broker": "mqtt://127.0.0.1:1", "bridge_id": "fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"admin", "read", "header", "readonly", "forwarded", "public", "callback"} {
+		t.Run(kind, func(t *testing.T) {
+			token := auth.Admin
+			if kind == "read" {
+				token = auth.Read
+			}
+			s.readOnly = kind == "readonly"
+			s.publicURL, s.callbackURL = "", ""
+			if kind == "public" {
+				s.publicURL = "https://example.invalid"
+			}
+			if kind == "callback" {
+				s.callbackURL = "https://example.invalid"
+			}
+			web := webReader(t, s, token)
+			for _, group := range []string{"gateway", "connector"} {
+				args := map[string]any{}
+				if group == "gateway" {
+					args["section"] = "connectors"
+				}
+				r := web("command", map[string]any{"group": group, "action": "status", "args": args})
+				if kind == "header" {
+					r.Header.Set("X-seenzus-gateway-Read-Only", "1")
+				}
+				if kind == "forwarded" {
+					r.Header.Set("Forwarded", "for=127.0.0.1")
+				}
+				w := entryResponse(s, r)
+				var reply struct{ Data map[string]any }
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+					t.Fatalf("%s status failed: %d", group, w.Code)
+				}
+				v := reply.Data
+				if group == "gateway" {
+					v = v["connector"].(map[string]any)
+				}
+				if v["bridge_id"] != "fixture" || v["bound"] != true || v["mqtt_diagnostics"] != nil {
+					t.Fatal("unexpected connector status")
+				}
+				id, found := v["binding_id"]
+				if found != (kind == "admin") || found && !control.ValidUnbindOption("binding_id", id) {
+					t.Errorf("%s binding_id present = %t", group, found)
+				}
+			}
+		})
+	}
+}
+
 func TestWebUnbindReusedBridgeID(t *testing.T) {
+	for _, origin := range []string{localOrigin, "http://127.0.0.2:9792"} {
+		t.Run(origin, func(t *testing.T) { testWebUnbind(t, origin) })
+	}
+}
+
+func testWebUnbind(t *testing.T, origin string) {
 	s, auth := entryFixture(t)
 	s.connector = seenzus.New(s.root, nil)
 	broker, err := net.Listen("tcp", "127.0.0.1:0")
@@ -116,12 +178,12 @@ func TestWebUnbindReusedBridgeID(t *testing.T) {
 			t.Fatal("unexpected manual bind response")
 		}
 	}
-	login := entryResponse(s, entryReq(localOrigin, "/api/web/login", map[string]string{"token": auth.Admin}, true))
+	login := entryResponse(s, entryReq(origin, "/api/web/login", map[string]string{"token": auth.Admin}, true))
 	proof := entryData(t, login)["proof"]
 	cookie := login.Result().Cookies()[0]
 	command := func(group, action string, args map[string]any, want int) map[string]any {
 		t.Helper()
-		r := entryReq(localOrigin, "/api/web/command", map[string]any{"group": group, "action": action, "args": args}, true)
+		r := entryReq(origin, "/api/web/command", map[string]any{"group": group, "action": action, "args": args}, true)
 		r.Header.Set("X-seenzus-gateway-Session-Proof", proof)
 		r.AddCookie(cookie)
 		w := entryResponse(s, r)

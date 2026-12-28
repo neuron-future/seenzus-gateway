@@ -346,7 +346,7 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			err = invalidArgs()
 			break
 		}
-		if (req.Group == "update" || req.Group == "connector") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
+		if (req.Group == "update" || req.Group == "connector" || req.Group == "gateway") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}
 		directBind := req.Group == "connector" && req.Action == "bind" && req.Args["operation"] != "wait" && (req.Args["mode"] == "lan" || req.Args["mode"] == "relay")
@@ -357,7 +357,8 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		if req.Args == nil {
 			req.Args = map[string]any{}
 		}
-		if (req.Group == "gateway" || req.Group == "connector") && req.Action == "status" && s.localSocket(r) {
+		if (req.Group == "gateway" || req.Group == "connector") && req.Action == "status" &&
+			s.scope(p) == access.Admin && s.loopbackSocket(r, true) {
 			ctx = seenzus.WithLocalBindingID(ctx)
 		}
 		value, err = s.clientCall(ctx, p, base, "web", req.Group, req.Action, req.Args)
