@@ -4,10 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +35,7 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	cloud                  cloudSync
 	origins                map[string]string // Immutable administrator policy for new relay invitations.
 	trust                  map[string]bool   // nil keeps the original environment-only policy.
 	history                mqttHistory
@@ -83,7 +82,8 @@ func NewWithAgents(root string, p *pool.Pool, agents *access.Store) *Connector {
 }
 
 func NewWithAgentsAndUpdates(root string, p *pool.Pool, agents *access.Store, updates UpdateSource) *Connector {
-	return &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root), trust: machineTrust(root)}
+	return &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root), trust: machineTrust(root),
+		cloud: cloudSync{wake: make(chan string, 1), ack: make(chan struct{}, 1)}}
 }
 
 func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector {
@@ -117,13 +117,10 @@ func (c *Connector) presence(b Binding, status string) object {
 }
 
 func (c *Connector) load() (Binding, error) {
-	var b Binding
-	e := config.ReadPrivate(c.root, bindingFile, &b)
-	if errors.Is(e, os.ErrNotExist) {
-		return b, nil
-	}
-	if e != nil {
-		return b, unavailable()
+	rec, e := readRecordFile(c.root)
+	b := rec.Binding
+	if e != nil || b.Cloud != nil && (!b.Cloud.valid(b) || !control.ValidUnbindOption("binding_id", b.BindingID)) {
+		return Binding{}, unavailable()
 	}
 	if b.Environment != "" && !environmentLabel.MatchString(b.Environment) {
 		return Binding{}, unavailable()
@@ -181,6 +178,7 @@ func (c *Connector) stop() {
 }
 func (c *Connector) Run(ctx context.Context) {
 	c.life.Lock()
+	c.resetChecks()
 	c.parent = ctx
 	b, e := c.load()
 	if e == nil {
@@ -189,20 +187,35 @@ func (c *Connector) Run(ctx context.Context) {
 	}
 	// Controls consult both durable indexes on demand. A full union is needed
 	// only at backup/restore boundaries, never to bring the read channel online.
-	if e == nil && c.synchronizeIndex(b) == nil {
+	if e == nil && c.synchronizeIndex(b) == nil && b.Cloud == nil {
 		c.start(b)
 	}
 	if e == nil && b.Pending != nil {
 		c.resumeCommit(ctx, b)
 	}
 	c.life.Unlock()
+	var receipts sync.WaitGroup
+	receipts.Go(func() { c.receiptLoop(ctx) })
+	defer receipts.Wait()
+	c.reconcile(ctx, "")
+	c.life.Lock()
+	if current, err := c.load(); err == nil && current.Cloud != nil && c.cancel == nil && c.synchronizeIndex(current) == nil {
+		c.start(current)
+	}
+	c.life.Unlock()
 	joinSetup := startPanther(ctx, c)
 	defer joinSetup()
 	retry := time.NewTicker(3 * time.Second)
 	defer retry.Stop()
+	check := time.NewTicker(time.Second)
+	defer check.Stop()
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
+		case hint := <-c.cloud.wake:
+			c.reconcile(ctx, hint)
+		case <-check.C:
+			c.reconcile(ctx, "")
 		case <-retry.C:
 			c.life.Lock()
 			if !c.committing {
@@ -213,7 +226,7 @@ func (c *Connector) Run(ctx context.Context) {
 			c.life.Unlock()
 			if c.pending.Load() {
 				c.life.Lock()
-				if current, err := c.load(); err == nil && current.Retiring {
+				if current, err := c.load(); err == nil && current.Retiring && current.Cloud == nil {
 					_ = c.finishRetirement(ctx, current)
 				}
 				c.life.Unlock()
@@ -249,6 +262,21 @@ func (c *Connector) status(b Binding) object {
 	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": count, "catalog_ready": connected && ready, "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": connected, "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
 	if ts := c.lastHeartbeat.Load(); b.Broker != "" && ts > 0 {
 		result["heartbeat_seconds"] = int64(time.Since(time.Unix(ts, 0)).Seconds())
+	}
+	if g := b.Cloud; g != nil && b.Pending == nil {
+		result["unbind_supported"] = true
+		result["pending_cleanup"] = b.Retiring || g.Request != ""
+		result["force_allowed"] = c.cloud.offlineID == b.BindingID && !g.Denied
+		switch {
+		case g.Denied:
+			result["unbind_state"] = "insufficient_permission"
+		case c.cloud.offlineID == b.BindingID:
+			result["unbind_state"] = "unbind_offline"
+		case b.Retiring:
+			result["unbind_state"] = "unbind_revoking"
+		case g.Request != "":
+			result["unbind_state"] = "unbind_unverified"
+		}
 	}
 	return result
 }
@@ -311,7 +339,7 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 			// that a restart or another status reader cannot recover.
 			if b.BindingID == "" {
 				b.BindingID, err = config.Random()
-				if err != nil || config.WritePrivate(c.root, bindingFile, b) != nil {
+				if err != nil || c.writeBinding(b) != nil {
 					return nil, unavailable()
 				}
 			}
@@ -330,13 +358,16 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 		}
 		return c.status(b), nil
 	case "unbind":
+		if b.Cloud != nil {
+			return c.requestCloudUnbind(ctx, b, args)
+		}
 		force := control.Bool(args, "force")
 		// Pin the cleanup scope before stopping publishers. A retry must
 		// never widen a local-only retirement back to broker cleanup.
 		if b.Broker != "" && (!b.Retiring || force && !b.RetireLocalOnly) {
 			b.Retiring = true
 			b.RetireLocalOnly = force
-			if config.WritePrivate(c.root, bindingFile, b) != nil {
+			if c.writeBinding(b) != nil {
 				return nil, unavailable()
 			}
 		}
@@ -403,17 +434,24 @@ func (c *Connector) storeBinding(b, next Binding) (any, error) {
 	if err = rememberBroker(c.root, b); err != nil {
 		return nil, unavailable()
 	}
-	if err = config.WritePrivate(c.root, bindingFile, next); err != nil {
+	if err = c.writeBinding(next); err != nil {
 		return nil, unavailable()
 	}
 	if err = c.synchronizeIndex(next); err != nil {
-		if config.WritePrivate(c.root, bindingFile, b) != nil {
+		if c.writeBinding(b) != nil {
 			c.stop()
 		}
 		return nil, unavailable()
 	}
+	c.resetChecks()
+	// A new durable binding can win the race with recovery of a previous
+	// visible-but-unsynced clear. Never inherit the old LAN retirement gate.
+	c.pending.Store(next.Retiring)
 	if c.cancel == nil {
 		c.start(next)
+	}
+	if next.Pending == nil {
+		c.wakeBinding(next)
 	}
 	c.notify()
 	return c.status(next), nil
@@ -436,6 +474,7 @@ func (c *Connector) runBinding(ctx context.Context, b Binding) {
 		if ctx.Err() != nil {
 			return
 		}
+		c.wakeBinding(b)
 		c.errors.Add(1)
 		if time.Since(began) > 30*time.Second {
 			delay = time.Second
@@ -464,6 +503,9 @@ func cleanupPending() error {
 
 // Caller holds life. The persisted retirement mode applies to every retry.
 func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
+	if b.Cloud != nil {
+		return unconfirmed()
+	}
 	if b.Broker != "" {
 		if err := rememberBroker(c.root, b); err != nil {
 			return unavailable()
@@ -475,15 +517,24 @@ func (c *Connector) finishRetirement(ctx context.Context, b Binding) error {
 			return cleanupPending()
 		}
 	}
-	if config.WritePrivate(c.root, pairingFile, pairingSession{}) != nil || c.synchronizeIndex(Binding{}) != nil || config.WritePrivate(c.root, bindingFile, Binding{}) != nil {
+	return c.clearBinding()
+}
+
+func (c *Connector) clearBinding() error {
+	if config.WritePrivate(c.root, pairingFile, pairingSession{}) != nil || c.synchronizeIndex(Binding{}) != nil || c.writeBinding(Binding{}) != nil {
 		return unavailable()
 	}
+	c.finishLocalClear()
+	return nil
+}
+
+func (c *Connector) finishLocalClear() {
+	c.resetChecks()
 	c.pending.Store(false)
 	c.synced.reset()
 	c.lastHeartbeat.Store(0)
 	c.lastOwner, c.lastFailure = "", ""
 	c.notify()
-	return nil
 }
 
 func (c *Connector) retireWithOptions(ctx context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {
@@ -695,7 +746,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 		cancel()
 		workers.Wait()
 		pub.acks.Wait()
-		if !pub.abandoned.Load() && m.IsConnectionOpen() {
+		if !pub.abandoned.Load() && m.IsConnectionOpen() && !(b.Cloud != nil && c.pending.Load()) {
 			off, done := context.WithTimeout(context.Background(), time.Second)
 			fence.offline.Store(true)
 			pub.publish(off, "offline", t.path("presence"), true, c.presence(b, "offline"), 0)
@@ -811,6 +862,11 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 						return
 					}
 					item.ack()
+					// Reconciliation may stop this session immediately. Wait
+					// for the QoS 1 result before waking the reconciler.
+					if r.checkBinding {
+						c.wakeBinding(b)
+					}
 					if r.fullSnapshotReady && r.Status == 200 {
 						r.fullSnapshot.capturedSeq = seq
 						r.fullSnapshot.hasSeq = true
@@ -866,6 +922,7 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 		return
 	}
 	c.connected.Store(true)
+	c.wakeBinding(b)
 	workers.Go(func() {
 		heartbeat := time.NewTicker(30 * time.Second)
 		defer heartbeat.Stop()

@@ -18,8 +18,11 @@ import (
 type command struct {
 	Method, Path, MsgID, OperationKey string
 	Body                              object
+	RawBody                           json.RawMessage
 	Person, Ambiguous                 bool
 }
+
+const bindingChangedPath = gatewayPrefix + "binding/changed"
 
 func parseCommand(topicID string, raw []byte) (command, bool) {
 	if !segment.MatchString(topicID) || len(raw) > maxGrantBytes || len(raw) > maxCommandBytes && !grantEnvelope(raw) {
@@ -36,7 +39,7 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		// Unmarshal merges duplicate names and replaces lone surrogate escapes.
 		// Check the original bytes before forwarding operator input.
 		switch path {
-		case gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel", gatewayPrefix + "lan/grant":
+		case bindingChangedPath, gatewayPrefix + "auth/start", gatewayPrefix + "auth/submit", gatewayPrefix + "auth/callback", gatewayPrefix + "auth/cancel", gatewayPrefix + "lan/grant":
 			if !jsontext.Value(raw).IsValid() {
 				return command{}, false
 			}
@@ -44,7 +47,17 @@ func parseCommand(topicID string, raw []byte) (command, bool) {
 		if len(v) != 4 || v["msgId"] != topicID || (v["method"] != "GET" && v["method"] != "POST") || obj(v["body"]) == nil || len(path) > 128 {
 			return command{}, false
 		}
-		return command{Method: str(v["method"]), Path: path, MsgID: topicID, Body: obj(v["body"])}, true
+		cmd := command{Method: str(v["method"]), Path: path, MsgID: topicID, Body: obj(v["body"])}
+		if path == gatewayPrefix+"lan/grant" {
+			// The issuer hashes the exact UTF-8 JSON value, including inner
+			// whitespace and escape sequences. RawMessage omits outer spacing.
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &fields) != nil {
+				return command{}, false
+			}
+			cmd.RawBody = fields["body"]
+		}
+		return cmd, true
 	}
 	// A wake is not a device command. Ignore even message IDs, operation
 	// keys and paths from its payload; reply using the validated topic ID.
@@ -93,6 +106,7 @@ func digest(v any) string {
 
 type response struct {
 	outcome
+	checkBinding      bool
 	states            []pool.Entity
 	stateGeneration   uint64
 	fullSnapshotReady bool
@@ -139,6 +153,16 @@ func denied(status int, reason string) response {
 	return response{outcome: outcome{Status: status, Data: object{"message": reason}}}
 }
 func (c *Connector) dispatch(ctx context.Context, b Binding, req command) response {
+	// This wake grants no authority, including on custom environments.
+	// The operation and endpoint are learned only from authenticated HTTPS.
+	if req.Path == bindingChangedPath {
+		if req.Method != "POST" || b.Cloud == nil || ctx.Err() != nil || len(req.Body) != 3 ||
+			req.Body["type"] != "binding_changed" || req.Body["bindingId"] != b.Cloud.ID ||
+			!generationID.MatchString(str(req.Body["operationId"])) {
+			return denied(409, "Binding unavailable")
+		}
+		return response{outcome: outcome{Status: 202}, checkBinding: true}
+	}
 	if strings.HasPrefix(req.Path, gatewayPrefix) {
 		return c.manage(ctx, b, req)
 	}

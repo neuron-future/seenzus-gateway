@@ -424,6 +424,9 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 		}
 		mgr := backup.New(s.root, s.templates, stop, start)
 		mgr.PrepareRestore = func(staging string) error {
+			if err := seenzus.PreserveCloudBinding(s.root, staging); err != nil {
+				return err
+			}
 			current, err := config.Load(s.root)
 			if err != nil {
 				return err

@@ -219,6 +219,24 @@ func TestDurablePrivatePublication(t *testing.T) {
 	}
 }
 
+func TestFileSyncFailureBeforeReplace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "record.json")
+	if err := atomicJSON(path, 1); err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("file sync failed")
+	err := atomicJSONWithBarriers(path, 2, func(f *os.File) error {
+		if stat, e := f.Stat(); e != nil || stat.Size() == 0 {
+			t.Fatal("sync must follow the write")
+		}
+		return fault
+	}, func(string) error { t.Fatal("published after sync failure"); return nil })
+	var got int
+	if !errors.Is(err, fault) || load(path, &got) != nil || got != 1 {
+		t.Fatal("lost previous record after temp sync failure")
+	}
+}
+
 func TestSettingsReplaceSyncError(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "config.json")

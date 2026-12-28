@@ -21,6 +21,10 @@ func TestConnectorForceUnbind(t *testing.T) {
 	}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/connector/status" {
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"bound":true}}`)
+			return
+		}
 		var args map[string]any
 		if r.URL.Path != "/v1/connector/unbind" || json.NewDecoder(r.Body).Decode(&args) != nil || args["force"] != true || (args["dry_run"] != true && args["yes"] != true) {
 			t.Error("invalid CLI unbind request")
@@ -45,9 +49,60 @@ func TestConnectorForceUnbind(t *testing.T) {
 			t.Fatal("CLI parse", err)
 		}
 		res, exit := execute(t.Context(), v, strings.NewReader(""), io.Discard, false)
+		if tc.flags == "--yes" && len(res.Warnings) != 1 {
+			t.Fatal("missing unsynced cloud warning")
+		}
 		if exit != tc.exit || calls.Load() != tc.wantCalls || exit == 0 && res.Data.(map[string]any)["local_only"] != true {
 			t.Fatalf("exit %d and %d calls for %q", exit, calls.Load(), tc.flags)
 		}
+	}
+}
+
+func TestCloudUnbindConfirmationAndLanguage(t *testing.T) {
+	for lang, want := range map[string][]string{
+		"zh-Hans": {"删除 seenzus 云端数据源", "委托已撤销", "云端数据源尚未同步删除，请稍后在 seenzus App 中手动移除"},
+		"en":      {"Remove this source", "delegation was revoked", "Cloud deletion was not synced"},
+	} {
+		t.Run(lang, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("SEENZUS_GATEWAY_HOME", root)
+			t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+			id := strings.Repeat("a", 64)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/connector/status" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"unbind_supported": true, "bridge_id": "fixture", "binding_id": id}})
+					return
+				}
+				var args map[string]any
+				if r.URL.Path != "/v1/connector/unbind" || json.NewDecoder(r.Body).Decode(&args) != nil || args["bridge_id"] != "fixture" || args["binding_id"] != id || args["yes"] != true {
+					t.Error("missing preconditions")
+				}
+				calls.Add(1)
+				if args["force"] == true {
+					_, _ = io.WriteString(w, `{"ok":true,"data":{"local_only":true}}`)
+					return
+				}
+				w.Header().Set("X-seenzus-gateway-Exit", "3")
+				w.WriteHeader(403)
+				_, _ = io.WriteString(w, `{"ok":false,"error":{"code":"insufficient_permission","message":"Permission denied or the pairing delegation was revoked."}}`)
+			}))
+			defer server.Close()
+			if err := config.Init(root, config.Settings{Language: lang, Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+				t.Fatal(err)
+			}
+			for i, flags := range []string{"", "--yes", "--force --yes"} {
+				v, err := parse(strings.Fields("connector unbind --json "+flags), strings.NewReader(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				env, code := execute(t.Context(), v, strings.NewReader(""), io.Discard, false)
+				if calls.Load() != int32(i) || i < 2 && (code == 0 || env.Error == nil || !strings.Contains(env.Error.Message, want[i])) ||
+					i == 2 && (code != 0 || len(env.Warnings) != 1 || !strings.Contains(env.Warnings[0], want[i])) {
+					t.Fatalf("wrong CLI confirmation or language at step %d", i)
+				}
+			}
+		})
 	}
 }
 

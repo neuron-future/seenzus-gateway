@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -29,8 +30,9 @@ func (s *localServer) frame(ctx context.Context, line string) string {
 	}
 	s.mu.Lock()
 	g := s.grants[parts[1]]
+	live := s.leaseLiveLocked(g, time.Now())
 	s.mu.Unlock()
-	if g == nil || !s.active() || !g.live(time.Now()) {
+	if !live || !s.active() {
 		return ""
 	}
 	aad := []byte(line[:len(line)-len(parts[3])-1])
@@ -52,7 +54,7 @@ func (s *localServer) frame(ctx context.Context, line string) string {
 	run, cancel := context.WithDeadline(ctx, g.deadline)
 	defer cancel()
 	result := s.request(run, g, plain)
-	if result == nil || run.Err() != nil || !s.active() || !g.live(time.Now()) {
+	if !s.leaseLive(g) || result == nil || run.Err() != nil || !s.active() {
 		return ""
 	}
 	raw, err := json.Marshal(result)
@@ -67,7 +69,7 @@ func (s *localServer) request(ctx context.Context, g *localLease, plain []byte) 
 	fields, ok := claimFields(plain, "action", "challenge", "operationId", "deviceId", "controlKey", "service")
 	var req map[string]string
 	if !ok || !utf8.Valid(plain) || json.Unmarshal(plain, &req) != nil || !s.active() ||
-		!g.live(time.Now()) || ctx.Err() != nil {
+		!s.leaseLive(g) || ctx.Err() != nil {
 		return nil
 	}
 	if req["action"] == "hello" && len(fields) == 1 {
@@ -152,7 +154,7 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 	manualRequired := target.manualRequired
 	ready := target.execute != nil && s.available(target.entity)
 	now := time.Now()
-	if ctx.Err() != nil || !s.active() || !g.live(now) {
+	if !s.leaseLive(g) || ctx.Err() != nil || !s.active() {
 		s.abandon(id)
 		return nil
 	}
@@ -164,8 +166,18 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		}
 		attempt := &localAttempt{entity: target.entity, state: state, until: time.Now().Add(5 * time.Second), done: make(chan struct{})}
 		s.mu.Lock()
+		if !s.leaseLiveLocked(g, time.Now()) || ctx.Err() != nil || !s.active() {
+			s.mu.Unlock()
+			s.abandon(id)
+			return nil
+		}
 		s.commands[id] = attempt
 		s.mu.Unlock()
+		if s.binding.Cloud != nil {
+			ctx = engine.WithServiceGuard(ctx, func() bool {
+				return s.leaseLive(g) && s.active()
+			})
+		}
 		result, err := target.execute(ctx)
 		// Only the POST response can attribute an event. A later GET can
 		// confirm current state but may already reflect a physical switch.

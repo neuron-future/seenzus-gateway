@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 // Service parameters are device-local. Every call supplies explicit registry-owned
@@ -518,6 +519,9 @@ func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, err
 				return nil, manualOnly()
 			}
 		}
+	}
+	if err := engine.CheckServiceGuard(ctx); err != nil {
+		return nil, err
 	}
 	if receipt != nil {
 		*receipt = nil

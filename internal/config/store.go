@@ -110,6 +110,10 @@ func atomicJSON(path string, v any) error {
 // after this returns successfully. A sync error after replacement does not
 // imply that the old contents are still visible.
 func atomicJSONWithSync(path string, v any, syncDir func(string) error) error {
+	return atomicJSONWithBarriers(path, v, (*os.File).Sync, syncDir)
+}
+
+func atomicJSONWithBarriers(path string, v any, syncFile func(*os.File) error, syncDir func(string) error) error {
 	data, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
 		return e
@@ -121,7 +125,7 @@ func atomicJSONWithSync(path string, v any, syncDir func(string) error) error {
 	name := tmp.Name()
 	defer os.Remove(name)
 	if _, e = tmp.Write(append(data, '\n')); e == nil {
-		e = tmp.Sync()
+		e = syncFile(tmp)
 	}
 	ce := tmp.Close()
 	if e != nil {
@@ -151,6 +155,16 @@ func ReadPrivate(root, name string, dst any) error {
 }
 func WritePrivate(root, name string, v any) error {
 	return writePrivate(root, name, v, syncDirectory)
+}
+
+// SyncPrivate re-establishes both publication barriers after reading a
+// private record. A failed directory sync can leave the rename visible
+// even to a restarted process. Callers must serialize reads and writes.
+func SyncPrivate(root string) error {
+	if err := syncDirectory(filepath.Join(root, "private")); err != nil {
+		return err
+	}
+	return syncDirectory(root)
 }
 
 func writePrivate(root, name string, v any, syncDir func(string) error) error {

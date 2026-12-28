@@ -106,7 +106,7 @@ func (c *Connector) manage(ctx context.Context, b Binding, r command) response {
 	if r.Method == "POST" {
 		switch action {
 		case "lan/grant":
-			return c.localGrant(ctx, b, r.Body)
+			return c.acceptGrant(ctx, b, r)
 		case "lan/receipt/ack":
 			return c.localAck(ctx, b, r.Body)
 		}
