@@ -12,7 +12,7 @@ import (
 
 type Object = map[string]any
 type Call func(context.Context, string, string, map[string]any) (any, error)
-type Access struct{ ReadOnly, AllowDestructive bool }
+type Access struct{ ReadOnly, AllowDestructive, RemoteTarget bool }
 type spec struct {
 	name, description             string
 	read, destructive, idempotent bool
@@ -74,7 +74,7 @@ var specs = []spec{
 // instructions cover requests that no tool matches, which is when an agent
 // would otherwise improvise a timer of its own.
 const instructions = "This gateway reads and controls the user's connected devices on this machine. " +
-	"On installation or 继续设置 seenzus Gateway, first call seenzus_gateway_get_status with section all. Verify the intended gateway, engine.managed and pool.ready true and runtime_recovery_pending false. Never reinstall to resume. " +
+	"On installation or 继续设置 seenzus Gateway, first call seenzus_gateway_get_status with section all. For local installation require target_mode local. If remote or missing, verify the selected target before setup. Check engine.managed and pool.ready true and runtime_recovery_pending false. Never reinstall to resume. " +
 	"Only access_mode configurable allows setup. Never infer access from the tool list or probe writes. For read_only or missing access, ask the operator to configure on the local dashboard, then return here and re-read integrations and devices. " +
 	"Only for setup_state choose with no prior intent, accounts or active setup, ask once: 独立使用 Gateway / 连接 seenzus. Do not ask again after a choice or cancellation. " +
 	"For independent use, configurable agents call seenzus_gateway_configure_connector action dismiss and verify connector.setup_choice independent. Read-only users select independent on their local dashboard. Honor later explicit bind requests. " +

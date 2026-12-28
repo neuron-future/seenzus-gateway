@@ -125,6 +125,10 @@ The message is meant for the user and says “Please do this on the device or in
 | Authorize integrations and configure seenzus | `seenzus_gateway_connect_integration`, `seenzus_gateway_configure_connector` |
 | Remove an integration (operator only) | `seenzus_gateway_remove_integration` |
 
+A personal `agent install` registers `mcp serve --target local` even when the active CLI target is remote. The readiness probe `seenzus-gateway doctor --require-ready` always selects local and rejects any other explicit target. Use ordinary `doctor --target NAME` for remote diagnostics.
+
+Status reports `target_mode` as `local` or `remote` without exposing endpoint addresses or credentials. Local installation requires `local`. Stop if that field is absent or the target is unexpected. Named remote and environment-bound stdio connections are marked remote. Only an authenticated administrator on a verified direct loopback connection can configure via MCP. Forwarded requests, proxy configurations and non-loopback sources are read-only even with administrator credentials.
+
 Start or resume setup with `seenzus_gateway_get_status` and `{"section":"all"}`. Verify the target, managed engine, ready pool and absence of recovery. Only `access_mode=configurable` permits configuration. Treat `read_only` or an absent or unknown value as read-only. Never infer permissions from tool discovery or test a write.
 
 The `setup_state` field can be `not_ready`, `unknown`, `choose`, `resume`, `independent` or `bound`. Ask once about independent use or connecting seenzus only for `choose` with no prior intent. Record independent use with `seenzus_gateway_configure_connector` action `dismiss` and recheck `connector.setup_choice`. Read-only users can make this choice on the authenticated loopback dashboard and return to the chat. Explicit binding remains available. Action `unbind` hands off to that dashboard or the operator’s trusted terminal (`seenzus-gateway unbind --target local`, an alias for `connector unbind`). MCP does not perform removal.

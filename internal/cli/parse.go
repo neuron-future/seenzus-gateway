@@ -131,6 +131,12 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	if v.requireReady && (group != "" || action != "doctor") {
 		return v, usage("--require-ready applies to doctor.")
 	}
+	if v.requireReady {
+		if v.target != "" && v.target != "local" {
+			return v, usage("doctor --require-ready checks only --target local. Use doctor without --require-ready to inspect a remote target.")
+		}
+		v.target = "local"
+	}
 	for key := range opts {
 		switch key {
 		case "engine", "download", "enabled", "auto-download", "auto-apply", "channel", "check-interval-minutes":

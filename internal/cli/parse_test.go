@@ -53,6 +53,22 @@ func TestInstallOptionsAndReadyProbe(t *testing.T) {
 	if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
 		t.Fatal(err)
 	}
+	if err := config.ChangeTarget(root, "add", "other", "https://example.invalid", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ChangeTarget(root, "use", "other", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parse(strings.Fields("doctor --require-ready --target other"), nil); err == nil {
+		t.Fatal("accepted remote readiness")
+	}
+	ready, err := parse(strings.Fields("doctor --require-ready"), nil)
+	if err != nil || ready.target != "local" {
+		t.Fatal("readiness did not pin local", err)
+	}
+	if res, exit := execute(t.Context(), ready, strings.NewReader(""), io.Discard, false); exit != 4 || res.Error.Code != "startup_pending" {
+		t.Fatal("wrong target", exit, res.Error)
+	}
 	for _, flag := range []string{"", "--require-ready"} {
 		v, err := parse(strings.Fields("doctor --target local --json "+flag), nil)
 		if err != nil || len(v.args) != 0 {

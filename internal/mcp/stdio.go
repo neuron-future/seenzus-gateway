@@ -110,6 +110,9 @@ func (b *stdioBridge) post(ctx context.Context, raw []byte, session, version str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+b.token)
+	if b.policy.RemoteTarget {
+		req.Header.Set("X-Seenzus-Gateway-Remote-Target", "1")
+	}
 	if b.policy.ReadOnly {
 		req.Header.Set("X-seenzus-gateway-Read-Only", "1")
 	}

@@ -69,7 +69,7 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	status := func(token string) string {
 		return mcp(token, "tools/call", map[string]any{"name": "seenzus_gateway_get_status", "arguments": map[string]any{"section": "connectors"}})
 	}
-	if body := status(agent); !strings.Contains(body, `"access_mode":"configurable"`) || strings.Contains(body, "binding_id") {
+	if body := status(agent); !strings.Contains(body, `"access_mode":"configurable"`) || !strings.Contains(body, `"target_mode":"local"`) || strings.Contains(body, "binding_id") {
 		t.Error("wrong admin mode")
 	}
 	if body := status(reader); !strings.Contains(body, `"access_mode":"read_only"`) || !strings.Contains(body, `"suggest":true`) {
@@ -108,6 +108,47 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	}
 	if s.suggestSeenzus(t.Context(), done).Suggestion != nil || saved() != "" {
 		t.Error("suggested to a connected gateway")
+	}
+}
+
+func TestMCPRemoteRequestsOnlyRead(t *testing.T) {
+	s, a := entryFixture(t)
+	if err := s.reset(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.sessions.Close()
+	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "X-Forwarded-Proto", "Via", "X-Seenzus-Gateway-Remote-Target", "nonloopback"} {
+		t.Run(header, func(t *testing.T) {
+			call := func(name string, args map[string]any) string {
+				r := entryReq(localOrigin, "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}}, false)
+				r.Header.Set("Authorization", "Bearer "+a.Admin)
+				if header == "nonloopback" {
+					r.RemoteAddr = "192.0.2.2:443"
+				} else {
+					r.Header.Set(header, "1")
+				}
+				return entryResponse(s, r).Body.String()
+			}
+			body := call("seenzus_gateway_get_status", map[string]any{"section": "connectors"})
+			if !strings.Contains(body, `"target_mode":"remote"`) || !strings.Contains(body, `"access_mode":"read_only"`) {
+				t.Fatal("incorrect remote scope")
+			}
+			for _, item := range []struct {
+				name string
+				args map[string]any
+			}{
+				{"seenzus_gateway_configure_connector", map[string]any{"action": "dismiss"}},
+				{"seenzus_gateway_control_device", map[string]any{"id": "lamp", "service": "switch.turn_on"}},
+				{"seenzus_gateway_connect_integration", map[string]any{"operation": "wait", "session_id": "fake"}},
+			} {
+				if !strings.Contains(call(item.name, item.args), `"code":"read_only"`) {
+					t.Fatal("write not denied", item.name)
+				}
+			}
+			if c, err := config.Load(s.root); err != nil || c.SeenzusTip != "" {
+				t.Fatal("preference changed", err)
+			}
+		})
 	}
 }
 

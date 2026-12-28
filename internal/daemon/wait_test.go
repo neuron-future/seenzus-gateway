@@ -41,7 +41,7 @@ func TestMCPWaitConcurrentBrowserAndRevocation(t *testing.T) {
 	}
 	wait := func(secret, id string) string {
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": map[string]any{"name": "seenzus_gateway_connect_integration", "arguments": map[string]any{"operation": "wait", "session_id": id, "timeout_seconds": 1}}})
-		r := httptest.NewRequest("POST", origin+"/mcp", strings.NewReader(string(body)))
+		r := entryReq(origin, "/mcp", json.RawMessage(body), false)
 		r.Header.Set("Authorization", "Bearer "+secret)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Accept", "application/json")

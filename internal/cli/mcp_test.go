@@ -50,6 +50,45 @@ func TestConfigForFourClients(t *testing.T) {
 		}
 	}
 }
+func TestStdioResolvedTargetMode(t *testing.T) {
+	t.Setenv("SEENZUS_GATEWAY_AGENT_TOKEN", "")
+	t.Setenv("SEENZUS_GATEWAY_MCP_URL", "")
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := "local"
+		if r.Header.Get("X-Seenzus-Gateway-Remote-Target") == "1" {
+			target = "remote"
+			if r.Header.Get("X-Seenzus-Gateway-Read-Only") != "1" {
+				t.Error("unrestricted remote target")
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"structuredContent": map[string]any{"target_mode": target}}})
+	}))
+	defer server.Close()
+	if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ChangeTarget(root, "add", "other", server.URL, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ChangeTarget(root, "use", "other", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for flags, want := range map[string]string{"": "remote", "--target local": "local", "--target other": "remote"} {
+		v, err := parse(strings.Fields("mcp serve "+flags), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := strings.NewReader(`{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"seenzus_gateway_get_status","arguments":{"section":"all"}}}`)
+		var out bytes.Buffer
+		if err := mcpCommand(t.Context(), v, input, &out, io.Discard); err != nil || !strings.Contains(out.String(), `"target_mode":"`+want+`"`) || strings.Contains(out.String(), "fixture") {
+			t.Fatal("wrong status target", flags, err)
+		}
+	}
+}
+
 func TestStdioAuthRequiresExplicitMatchingEndpoint(t *testing.T) {
 	t.Setenv("SEENZUS_GATEWAY_HOME", t.TempDir())
 	t.Setenv("SEENZUS_GATEWAY_AGENT_TOKEN", "sample")

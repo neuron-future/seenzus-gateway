@@ -149,8 +149,12 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+agent)
 		return entryResponse(s, r).Body.String()
 	}
-	endpoint := httptest.NewServer(s)
-	s.publicURL = endpoint.URL
+	// Match the synthetic listener used by the other three local clients.
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local := entryReq(localOrigin, "/mcp", nil, false)
+		local.Header, local.Body, local.ContentLength = r.Header, r.Body, r.ContentLength
+		s.ServeHTTP(w, local)
+	}))
 	defer endpoint.Close()
 	stdio := func(args map[string]any) string {
 		frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -228,6 +232,10 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 		}
 	}
 	s.publicURL = endpoint.URL
+	if body := mcp(map[string]any{"id": "lamp", "service": "switch.turn_on"}); !strings.Contains(body, "read_only") || fake.sent() != "" {
+		t.Fatal("proxy origin allowed MCP control")
+	}
+	s.publicURL = ""
 	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
 		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
 			service, id, _ := strings.Cut(action, " ")

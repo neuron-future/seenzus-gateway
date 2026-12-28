@@ -91,6 +91,7 @@ func mcpCommand(ctx context.Context, v invocation, in io.Reader, out, progress i
 		return printMCPConfig(root, v, out, progress)
 	}
 	var addr, token string
+	local := false
 	if os.Getenv("SEENZUS_GATEWAY_MCP_URL") != "" || os.Getenv("SEENZUS_GATEWAY_AGENT_TOKEN") != "" {
 		if os.Getenv("SEENZUS_GATEWAY_MCP_URL") == "" || os.Getenv("SEENZUS_GATEWAY_AGENT_TOKEN") == "" {
 			return usage("Set both SEENZUS_GATEWAY_MCP_URL and SEENZUS_GATEWAY_AGENT_TOKEN for an environment-bound agent credential.")
@@ -105,9 +106,9 @@ func mcpCommand(ctx context.Context, v invocation, in io.Reader, out, progress i
 		if e != nil {
 			return e
 		}
-		addr, token = ep.url+"/mcp", ep.token
+		addr, token, local = ep.url+"/mcp", ep.token, ep.local
 	}
-	return mcp.ServeStdio(ctx, in, out, addr, token, mcp.Access{ReadOnly: v.readOnly, AllowDestructive: v.allowDestructive})
+	return mcp.ServeStdio(ctx, in, out, addr, token, mcp.Access{ReadOnly: v.readOnly || !local, AllowDestructive: v.allowDestructive, RemoteTarget: !local})
 }
 func printMCPConfig(root string, v invocation, out, progress io.Writer) error {
 	client := control.Str(v.args, "client")

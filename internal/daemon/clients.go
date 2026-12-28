@@ -142,7 +142,9 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, base string) {
 		fail(w, 3, 401, "authorization_required", "A valid MCP credential is required.")
 		return
 	}
-	ro := s.scope(p) != access.Admin || r.Header.Get("X-seenzus-gateway-Read-Only") == "1"
+	// An explicit remote selection may itself use a loopback tunnel.
+	local := s.loopbackSocket(r, false) && r.Header.Get("X-Seenzus-Gateway-Remote-Target") != "1"
+	ro := !local || s.scope(p) != access.Admin || r.Header.Get("X-seenzus-gateway-Read-Only") == "1"
 	// Only the gateway operator may opt into removal. Agent credentials keep
 	// their issued scope regardless of transport flags or headers.
 	destructive := p.id == "local-admin" && !ro &&
@@ -180,7 +182,15 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, base string) {
 		}
 		timeout, cancel := context.WithTimeout(ctx, 8*time.Minute)
 		defer cancel()
-		return s.clientCall(timeout, current, base, "mcp", group, action, args)
+		value, err := s.clientCall(timeout, current, base, "mcp", group, action, args)
+		if err == nil && group == "gateway" && action == "status" {
+			status := value.(map[string]any)
+			status["target_mode"] = "remote"
+			if local {
+				status["target_mode"] = "local"
+			}
+		}
+		return value, err
 	}).ServeHTTP(w, r)
 }
 

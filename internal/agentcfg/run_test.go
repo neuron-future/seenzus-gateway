@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 func writeFile(t *testing.T, path, txt string) {
@@ -63,6 +64,14 @@ func fileText(t *testing.T, path string) string {
 }
 
 func TestPreserveAndRestore(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	if err := config.ChangeTarget(root, "add", "other", "https://example.invalid", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ChangeTarget(root, "use", "other", "", ""); err != nil {
+		t.Fatal(err)
+	}
 	opts, home := sandbox(t)
 	before := map[string]string{
 		"codex":  "# 注释\r\nmodel='preferred'\r\n[mcp_servers.other]\r\nargs = ['a'] # keep",
@@ -104,7 +113,7 @@ func TestPreserveAndRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		reg := settings.Servers["seenzus-gateway"]
-		if reg.Command != filepath.Join(opts.Sandbox, "bin", "seenzus-gateway.exe") || strings.Join(reg.Args, " ") != "mcp serve --read-only" {
+		if reg.Command != filepath.Join(opts.Sandbox, "bin", "seenzus-gateway.exe") || strings.Join(reg.Args, " ") != "mcp serve --target local --read-only" {
 			t.Fatal("invalid registration")
 		}
 	}
