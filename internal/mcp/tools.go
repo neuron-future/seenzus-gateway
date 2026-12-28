@@ -181,6 +181,10 @@ func pick(a Object, keys ...string) Object {
 	}
 	return out
 }
+func unbindHandoff() error {
+	return config.NewError(3, "unbind_operator_required", "MCP cannot unbind. Use the authenticated loopback management page or run seenzus-gateway unbind --target local in a trusted terminal on the gateway host.")
+}
+
 func run(ctx context.Context, call Call, access Access, name string, a Object) (any, error) {
 	for _, s := range specs {
 		if s.name != name || !s.visible(access) {
@@ -300,7 +304,7 @@ func run(ctx context.Context, call Call, access Access, name string, a Object) (
 				return call(ctx, "auth", "start", Object{"kind": "connector", "operation": "bind"})
 			}
 			if action == "unbind" {
-				return nil, config.NewError(3, "unbind_operator_required", "MCP cannot unbind. Use the authenticated loopback management page or run seenzus-gateway unbind --target local in a trusted terminal on the gateway host.")
+				return nil, unbindHandoff()
 			}
 			return call(ctx, "connector", action, Object{})
 		case "seenzus_gateway_remove_integration":

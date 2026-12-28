@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -39,6 +40,44 @@ func stdioExchange(t *testing.T, s *httptest.Server, access Access, frames ...st
 		items = append(items, r)
 	}
 }
+func TestStdioUnbindNeverReachesLegacyDaemon(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	request := toolFrame("seenzus_gateway_configure_connector", Object{"action": "unbind"})
+	for _, policy := range []Access{{}, {ReadOnly: true}, {AllowDestructive: true}} {
+		replies := stdioExchange(t, server, policy, request)
+		if posts.Load() != 0 || len(replies) != 1 {
+			t.Fatal("legacy unbind forwarded", posts.Load())
+		}
+		got, _ := json.Marshal(replies[0]["result"])
+		want, _ := json.Marshal(toolResult(nil, unbindHandoff()))
+		var expected Object
+		json.Unmarshal(want, &expected)
+		canonical, _ := json.Marshal(expected)
+		if !bytes.Equal(got, canonical) || !strings.Contains(string(got), "unbind_operator_required") {
+			t.Fatal("wrong handoff", string(got))
+		}
+	}
+}
+
+func TestStdioLostControlReply(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+	result := stdioExchange(t, server, Access{}, toolFrame("seenzus_gateway_control_device", Object{"id": "lamp", "service": "switch.turn_on"}))
+	raw, _ := json.Marshal(result)
+	if posts.Load() != 1 || !strings.Contains(string(raw), "Never automatically retry") || strings.Contains(string(raw), "retry when") {
+		t.Fatal("ambiguous control outcome", string(raw))
+	}
+}
+
 func expiredReceipt(r *http.Request) {
 	p := "1.test-nonce"
 	r.Header.Set("Mcp-Session-Id", p+"."+signReceipt(p, r.Header.Get("Authorization")))
