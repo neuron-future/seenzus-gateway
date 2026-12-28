@@ -962,7 +962,7 @@ pre {
 }
 .qr {
   display: block;
-  width: 155px;
+  width: 320px;
   max-width: 100%;
   height: auto;
   margin: 0 auto 15px;
@@ -1155,9 +1155,6 @@ input[type="checkbox"] {
   .switch i {
     height: 15px;
     width: 15px;
-  }
-  .qr {
-    width: 144px;
   }
 }
 select[multiple] {

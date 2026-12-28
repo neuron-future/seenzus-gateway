@@ -416,7 +416,7 @@ select,
 }
 .pair-output {
   display: grid;
-  grid-template-columns: minmax(150px, 208px) minmax(0, 1fr);
+  grid-template-columns: minmax(220px, 338px) minmax(0, 1fr);
   gap: 24px;
   align-items: center;
   padding: 18px;
@@ -430,13 +430,12 @@ select,
   padding: 9px;
   display: grid;
   place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   aspect-ratio: 1;
 }
 .qr-well .qr {
   margin: 0;
-  width: 100%;
-  height: auto;
-  image-rendering: pixelated;
 }
 .pair-fields {
   display: grid;
@@ -647,7 +646,7 @@ select,
     padding: 13px;
   }
   .qr-well {
-    width: min(205px, 100%);
+    width: min(338px, 100%);
   }
   .pair-fields {
     width: 100%;

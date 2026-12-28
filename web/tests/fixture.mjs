@@ -1057,7 +1057,7 @@ try {
         .screenshot({ path: path.join(out, "pair-relay.png") });
       // Independently build byte-mode modules from Node's UTF-8 bytes, then compare
       // every module to the actual browser canvas and check the clickable URL agrees.
-      const expectedQR = qr(0, "L");
+      const expectedQR = qr(0, "M");
       expectedQR.addData(
         Buffer.from(current.qr_text, "utf8").toString("latin1"),
         "Byte",
@@ -1066,11 +1066,23 @@ try {
       const moduleCount = expectedQR.getModuleCount();
       const actual = await page.locator(".qr-well canvas").evaluate((el, n) => {
         const ctx = el.getContext("2d"),
-          px = el.width / (n + 8),
+          px = el.width / (n + 12),
           image = ctx.getImageData(0, 0, el.width, el.height).data;
+        const width = el.getBoundingClientRect().width;
+        if (px < 6 || width < 220 || !Number.isInteger(width * devicePixelRatio / (n + 12)))
+          throw new Error("QR modules too small or uneven");
+        for (let y = 0; y < el.height; y++)
+          for (let x = 0; x < el.width; x++) {
+            const at = (y * el.width + x) * 4;
+            const value = image[at];
+            if ((value !== 0 && value !== 255) || image[at + 1] !== value || image[at + 2] !== value || image[at + 3] !== 255)
+              throw new Error("QR contrast");
+            if (Math.min(x, y, el.width - x - 1, el.height - y - 1) < 6 * px && value !== 255)
+              throw new Error("QR quiet zone");
+          }
         return Array.from({ length: n * n }, (_, i) => {
-          const x = Math.floor(((i % n) + 4.5) * px),
-            y = Math.floor((Math.floor(i / n) + 4.5) * px);
+          const x = Math.floor(((i % n) + 6.5) * px),
+            y = Math.floor((Math.floor(i / n) + 6.5) * px);
           return image[(y * el.width + x) * 4] < 128;
         });
       }, moduleCount);
