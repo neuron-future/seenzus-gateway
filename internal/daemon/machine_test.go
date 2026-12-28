@@ -14,6 +14,9 @@ func TestNoSystemBootstrap(t *testing.T) {
 		s.root = filepath.Join(os.Getenv("ProgramFiles"), "seenzus-gateway", "data")
 	}
 	r := entryReq(localOrigin, "/api/web/local-bootstrap", map[string]string{}, true)
+	if !s.loopbackSocket(r, true) {
+		t.Fatal("machine loopback excluded from authenticated admin status")
+	}
 	if s.localSocket(r) {
 		t.Fatal("machine-wide autologin")
 	}

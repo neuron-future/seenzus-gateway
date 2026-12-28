@@ -504,13 +504,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bearer, has := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	var admin bool
 	authorized := func() bool {
 		var auth config.Auth
 		if !has || config.ReadPrivate(s.root, "daemon.json", &auth) != nil || (!sameToken(bearer, auth.Admin) && !sameToken(bearer, auth.Read)) {
 			fail(w, 3, 401, "authorization_required", "A valid gateway credential is required.")
 			return false
 		}
-		if cmd.Writes && (s.readOnly || r.Header.Get("X-seenzus-gateway-Read-Only") == "1" || sameToken(bearer, auth.Read)) {
+		admin = !s.readOnly && r.Header.Get("X-seenzus-gateway-Read-Only") != "1" && !sameToken(bearer, auth.Read)
+		if cmd.Writes && !admin {
 			fail(w, 3, 403, "read_only", "This client is read-only.")
 			return false
 		}
@@ -596,6 +598,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if (group == "connector" || group == "") && action == "status" && s.localSocket(r) {
 		ctx = seenzus.WithLocalDiagnostics(ctx)
+	}
+	if admin && action == "status" && (group == "connector" || group == "gateway" || group == "") && s.loopbackSocket(r, true) {
 		ctx = seenzus.WithLocalBindingID(ctx)
 	}
 	if group == "connector" && action == "bind" {

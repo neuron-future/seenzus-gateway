@@ -42,8 +42,14 @@ func browserFetch(r *http.Request, base string) bool {
 }
 
 func (s *Server) localSocket(r *http.Request) bool {
+	return !config.MachineGateway(s.root) && s.loopbackSocket(r, false)
+}
+
+// Only authenticated admin status may use a same-port loopback alias
+// (e.g. an SSH tunnel). Bootstrap and local-only operations stay stricter.
+func (s *Server) loopbackSocket(r *http.Request, allowAlias bool) bool {
 	// Either configured origin can proxy to loopback and rewrite all headers.
-	if s.publicURL != "" || s.callbackURL != "" || config.MachineGateway(s.root) {
+	if s.publicURL != "" || s.callbackURL != "" {
 		return false
 	}
 	lh, lp, e := net.SplitHostPort(s.listen)
@@ -62,7 +68,10 @@ func (s *Server) localSocket(r *http.Request) bool {
 		return false
 	}
 	hostname, port, e := net.SplitHostPort(r.Host)
-	if e != nil || port != lp || !(strings.EqualFold(hostname, "localhost") || dst.IP.Equal(net.ParseIP(hostname))) {
+	if e != nil || port != lp || !config.Loopback(hostname) {
+		return false
+	}
+	if !allowAlias && !strings.EqualFold(hostname, "localhost") && !dst.IP.Equal(net.ParseIP(hostname)) {
 		return false
 	}
 	for k := range r.Header {
