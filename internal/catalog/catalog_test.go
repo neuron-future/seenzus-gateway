@@ -3,7 +3,9 @@ package catalog
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -61,7 +63,7 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 	const domain = "midea_auto_cloud"
 	const repo = "https://github.com/sususweet/midea_auto_cloud"
 	c := New(t.TempDir())
-	for _, query := range []string{"midea", domain, "Midea Auto Cloud", "美的"} {
+	for _, query := range []string{"midea", domain, "Midea Auto Cloud", "美的", "美居", "美的美居", "MSmartHome"} {
 		result, err := c.Do(t.Context(), "search", map[string]any{"query": query, "limit": 40})
 		if err != nil {
 			t.Fatal(err)
@@ -72,12 +74,26 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 			t.Fatal("missing or misranked integration", query)
 		}
 		row := rows[i]
-		if row.Name != "Midea Auto Cloud" || row.Source != "community" || row.Repository != repo || row.Version != "HEAD" || row.License != "Apache-2.0" || row.Noncommercial {
+		if row.Name != "Midea Auto Cloud" || row.Source != "community" || row.Repository != repo || row.Version != "116515622725f5ec67893a6ec40f70697c20f864" || row.ArchiveSHA256 != "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05" || row.License != "Apache-2.0" || row.Noncommercial {
 			t.Fatal("incorrect community metadata")
 		}
 	}
-	// Exercise HEAD resolution, archive validation, consent and activation
-	// without fetching or executing upstream code.
+	t.Run("mirror without refs", func(t *testing.T) {
+		t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", mirrorBase)
+		calls := 0
+		c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.String() != mirrorBase+"/sususweet/midea_auto_cloud/zip/"+MideaCommit {
+				t.Fatalf("unexpected request: %s", r.URL)
+			}
+			return response(200, []byte("unreviewed bytes")), nil
+		})
+		_, err := c.Do(t.Context(), "install", map[string]any{"domain": domain, "dry_run": true})
+		if calls != 1 || err == nil || !strings.Contains(err.Error(), "SHA-256 differs") {
+			t.Fatalf("mirror calls=%d, error=%v", calls, err)
+		}
+	})
+	// Pin a separate synthetic archive to exercise activation offline.
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
 	for name, value := range map[string]string{
@@ -97,17 +113,16 @@ func TestMideaAutoCloudCatalog(t *testing.T) {
 	if err := z.Close(); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "github")
+	body := fmt.Sprintf(`{"integrations":[{"domain":%q,"repository":%q,"version":%q,"archive_sha256":"%x","license":"Apache-2.0"}]}`, domain, repo, fixtureSHA, sha256.Sum256(buf.Bytes()))
+	if err := os.WriteFile(filepath.Join(c.root, "catalog.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		var body io.Reader
-		switch r.URL.String() {
-		case repo + ".git/info/refs?service=git-upload-pack":
-			body = strings.NewReader(advertisement(fixtureSHA + " HEAD"))
-		case "https://codeload.github.com/sususweet/midea_auto_cloud/zip/" + fixtureSHA:
-			body = bytes.NewReader(buf.Bytes())
-		default:
-			return nil, errors.New("unexpected request")
+		if r.URL.String() != "https://codeload.github.com/sususweet/midea_auto_cloud/zip/"+fixtureSHA {
+			t.Fatalf("unexpected request: %s", r.URL)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
+		return response(200, buf.Bytes()), nil
 	})
 	activated := false
 	c.Activate = func(a Activation) error { activated = a.FirstInstall && a.ConfigFlow && a.Domain == domain; return nil }

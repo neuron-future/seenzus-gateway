@@ -1025,6 +1025,21 @@ func TestRemoteCatalogCannotDeclassifyForm(t *testing.T) {
 	}
 }
 
+func TestDefaultMideaReleaseMatchesRemoteForm(t *testing.T) {
+	root := t.TempDir()
+	installEnumFixture(t, root, "")
+	rows, err := catalog.New(root).Do(t.Context(), "search", object{"query": "美居"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows.([]catalog.Integration) {
+		if row.Domain == "midea_auto_cloud" && catalog.MatchesInstalledRelease(root, row.Domain, row.Repository, row.Version, row.ArchiveSHA256) {
+			return
+		}
+	}
+	t.Fatal("default catalog does not match reviewed release")
+}
+
 func installEnumFixture(t *testing.T, root, variant string) {
 	t.Helper()
 	const repo = "https://github.com/sususweet/midea_auto_cloud"

@@ -26,9 +26,9 @@ var publicEnums = []publicEnumRule{{
 	emptyConfirmation: "confirm", // async_step_confirm creates the entry on {}.
 
 	labelZH:      "服务器",
-	repository:   "https://github.com/sususweet/midea_auto_cloud",
-	commit:       "116515622725f5ec67893a6ec40f70697c20f864",
-	archive:      "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05",
+	repository:   catalog.MideaRepository,
+	commit:       catalog.MideaCommit,
+	archive:      catalog.MideaArchiveSHA256,
 	defaultValue: 2,
 	options:      []publicEnumOption{{1, "MSmartHome"}, {2, "美的美居"}},
 }}
