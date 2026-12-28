@@ -121,6 +121,8 @@ let update, checkResult, readProgress,
   healthReads = 0,
   health = { version: prepared.current_version };
 let controls = 0,
+  controlFailure = null,
+  historyUnavailable = false,
   restores = 0,
   exchanges = 0;
 const ok = (res, data) => res.end(JSON.stringify({ ok: true, data })),
@@ -458,6 +460,10 @@ const handleRequest = async (req, res) => {
           res,
           devices.find((d) => d.id === args.id),
         );
+      if (group === "device" && action === "history" && historyUnavailable) {
+        res.statusCode = 503;
+        return res.end(JSON.stringify({ ok: false, error: { code: "unavailable" } }));
+      }
       if (group === "device" && action === "history")
         return ok(
           res,
@@ -470,7 +476,20 @@ const handleRequest = async (req, res) => {
         );
       if (group === "device" && action === "call") {
         assert.equal(scope, "admin");
-        if (!args.dry_run) controls++;
+        if (!args.dry_run) {
+          controls++;
+          if (controlFailure === "lost") return ok(res, {});
+          if (controlFailure === "truncated") {
+            res.write('{"ok":');
+            setTimeout(() => res.destroy(), 50);
+            return;
+          }
+          if (controlFailure === "malformed") return res.end("{");
+          if (controlFailure) {
+            res.statusCode = controlFailure.code === "manual_action_required" ? 409 : 503;
+            return res.end(JSON.stringify({ ok: false, error: controlFailure }));
+          }
+        }
         return ok(res, {});
       }
       if (group === "service" && action === "logs")
@@ -712,10 +731,18 @@ try {
       };
       await monitor(ctx);
       const foreign = [];
-      await ctx.route("**/*", (r) => {
+      await ctx.route("**/*", async (r) => {
         if (![origin, remoteOrigin].includes(new URL(r.request().url()).origin)) {
           foreign.push(r.request().resourceType());
           return r.abort();
+        }
+        if (controlFailure === "lost" && r.request().url() === origin + "/api/web/command") {
+          const { group, action } = r.request().postDataJSON();
+          if (group === "device" && action === "call") {
+            // Process the write once, then discard the reply before fetch resolves.
+            await r.fetch({ maxRetries: 0 });
+            return r.abort("failed");
+          }
         }
         return r.continue();
       });
@@ -957,6 +984,51 @@ try {
       checks.push(
         "account device filter, live entity, history, dry-run, cancel and confirm",
       );
+      // A legacy gateway may return a generic retry instruction for a write.
+      // The current server's safe suggestion should be localized instead.
+      const retryAdvice = "Check the target and retry when the gateway is ready.";
+      const safeAdvice = "The action may already have taken effect. Read the current device state and timestamp first. Never automatically retry or resend the command.";
+      const drawer = page.locator("dialog.sheet");
+      for (const en of [false, true]) {
+        if (en) await toEnglish();
+        await page.locator(".device-row").click();
+        const testButton = en ? "Test on command" : "测试开启";
+        const runButton = en ? "Run command" : "确认执行";
+        const warning = drawer.getByRole("alert");
+        for (const failure of [
+          "lost", "truncated", "malformed",
+          ...["engine_unavailable", "timeout", "unavailable", "readback_timeout", "control_outcome_unknown"]
+            .map(code => ({ code, suggestion: retryAdvice })),
+          { code: "engine_unavailable", suggestion: safeAdvice },
+          { code: "manual_action_required", suggestion: retryAdvice },
+        ]) {
+          controlFailure = failure;
+          const before = controls;
+          await click(testButton);
+          await click(runButton);
+          await drawer.locator(".confirmation").waitFor({ state: "detached" });
+          await warning.waitFor();
+          const text = await warning.innerText();
+          assert.doesNotMatch(text, /重试|再试|retry|try again/i);
+          if (failure.code === "manual_action_required") {
+            assert.match(text, en ? /blocked.*high-risk.*yourself.*device.*manufacturer's app/ : /拒绝.*高风险.*本人.*设备.*原厂 App.*手动/);
+          } else {
+            assert.match(text, en ? /current device state.*last update time.*Do not resend/ : /设备当前状态.*更新时间.*勿盲目重复发送/);
+            assert.equal(text.includes(en ? "may already have taken effect" : "可能已生效"), failure.suggestion === safeAdvice);
+          }
+          assert.equal(controls, before + 1);
+        }
+        controlFailure = null;
+        await page.keyboard.press("Escape");
+        historyUnavailable = true;
+        await page.locator(".device-row").click();
+        await warning.waitFor();
+        assert.match(await warning.innerText(), en ? /Try again later/ : /稍后重试/);
+        historyUnavailable = false;
+        await page.keyboard.press("Escape");
+      }
+      await toChinese();
+      checks.push("zh/en lost control replies, unavailable engine, timeouts, safe suggestion, manual refusal, unchanged read-only guidance");
       await click("Mosquitto 详情");
       await page.getByText("开始监听").waitFor();
       await page.getByRole("switch", { name: "启用服务", exact: true }).click();

@@ -130,9 +130,27 @@ fault("stale_revision flow_step_changed approval_changed", "当前步骤已更�
 fault("authorization_busy authorization_conflict reauth_busy", "已有授权正在进行，请先完成或取消。", "Finish or cancel the active authorization first.");
 fault("agent_limit session_limit ticket_limit", "已达到数量上限，请先清理不再使用的授权。", "Limit reached. Remove unused authorizations first.");
 fault("not_found unknown_token", "找不到指定的项目，请刷新后重试。", "Item not found. Refresh and try again.");
+fault("manual_action_required", "网关已拒绝这项高风险操作。请本人在设备上或原厂 App 中手动完成。", "The gateway blocked this high-risk action. Complete it yourself on the device or in the manufacturer's app.");
 fault("readback_timeout", "设备状态尚未确认，请刷新后查看。", "Device state is unconfirmed. Refresh to check it.");
 fault("invalid_backup", "备份无效，请检查备份文件。", "Invalid backup. Check the backup file.");
 fault("restore_pending runtime_recovery_pending", "网关正在等待恢复，请先完成恢复。", "Gateway recovery is pending. Finish recovery first.");
+// Translate the server's control advice rather than displaying arbitrary
+// backend text. Older gateways may still suggest retrying a lost write.
+const unconfirmedAdvice = "The action may already have taken effect. Read the current device state and timestamp first. Never automatically retry or resend the command.";
+const uncertain = "控制结果未确认。请先查看设备当前状态与更新时间，勿盲目重复发送控制指令。";
+const mayHaveActed = "指令可能已生效。请先查看设备当前状态与更新时间，勿盲目重复发送控制指令。";
+notices.set(uncertain, "Command outcome unknown. Check the current device state and last update time first. Do not resend the command blindly.");
+notices.set(mayHaveActed, "The action may already have taken effect. Check the current device state and last update time first. Do not resend the command blindly.");
+
+export function controlFaultMessage(code: string, suggestion?: string) {
+  if (code === "manual_action_required") return faultMessage(code);
+  if (suggestion === unconfirmedAdvice) return feedback(mayHaveActed);
+  if (["network", "invalid_response", "unavailable", "engine_unavailable", "timeout", "readback_timeout",
+       "control_outcome_unknown", "outcome_unknown", "operation_failed"].includes(code) || !faults.has(code))
+    return feedback(uncertain);
+  return faultMessage(code);
+}
+
 export function faultMessage(code: unknown) {
   return feedback((typeof code === "string" && faults.get(code)) || "操作未完成，请重试。");
 }
