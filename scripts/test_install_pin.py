@@ -23,6 +23,23 @@ class InstallerPins(unittest.TestCase):
                 self.assertIn(gate + " >/dev/null; then", source)
                 self.assertIn('[ -n "$ready" ] || fail', source[probe:])
 
+    def test_wall_clock_deadline(self):
+        source = Path(__file__).with_name("install.sh").read_text("utf-8")
+        loop = source[source.index("    ready="):source.index('    [ -n "$ready" ]')]
+        bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
+        # Replace every external probe. Each failed attempt costs ten seconds plus sleep.
+        script = """set -eu
+now=1000
+date() { echo "$now"; }
+curl() { echo '<title>seenzus-gateway'; }
+binary=probe
+probe() { now=$((now+10)); return 1; }
+sleep() { now=$((now+$1)); }
+""" + loop + 'printf "%s" "$now"'
+        result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                                capture_output=True, check=True, timeout=10)
+        self.assertIn(int(result.stdout), range(1230, 1241))
+
     def test_resolvers(self):
         root = Path(__file__).resolve().parent
         ps = (root / "install.ps1").read_text("utf-8-sig")
