@@ -12,6 +12,7 @@ import (
 // a worker, touch disk or choose an endpoint.
 type cloudSync struct {
 	barrier        func(string) error // optional fault injection for private directory sync
+	resync         bool               // a failed replacement may already be visible
 	wake           chan string
 	ack            chan struct{}
 	busy           bool
@@ -54,17 +55,36 @@ func (c *Connector) reconcile(ctx context.Context, hint string) {
 	if c.cloud.busy || c.committing || ctx.Err() != nil {
 		return
 	}
-	if time.Now().Before(c.cloud.earliest) {
-		if hint != "" && c.cloud.next.After(c.cloud.earliest) {
-			c.cloud.next = c.cloud.earliest
-		}
-		return
+	now := time.Now()
+	if hint != "" && now.Before(c.cloud.earliest) && c.cloud.next.After(c.cloud.earliest) {
+		c.cloud.next = c.cloud.earliest
 	}
-	if hint == "" && time.Now().Before(c.cloud.next) {
+	delayed := now.Before(c.cloud.earliest) || hint == "" && now.Before(c.cloud.next)
+	if delayed && !c.cloud.resync {
 		return
 	}
 	b, err := c.load()
-	if err != nil || b.Pending != nil || b.Cloud == nil || hint != "" && hint != b.Cloud.ID {
+	if err != nil {
+		return
+	}
+	// Recover the local side of a visible rename even during a server-imposed
+	// polling delay. A read error is never evidence of an empty binding.
+	cleared := b == (Binding{}) && c.pending.Load()
+	if c.cloud.resync || cleared {
+		if c.syncBindingRecord() != nil {
+			return
+		}
+		c.cloud.resync = false
+		if b.Retiring {
+			c.stopRetiring()
+		} else if cleared {
+			c.finishLocalClear()
+		}
+	}
+	if delayed {
+		return
+	}
+	if b.Pending != nil || b.Cloud == nil || hint != "" && hint != b.Cloud.ID {
 		if b.Cloud == nil {
 			c.cloud.next = time.Now().Add(time.Minute)
 		}
@@ -124,6 +144,7 @@ func (c *Connector) syncCloud(ctx context.Context, b Binding, initial, force boo
 	defer func() { c.cloud.busy = false }()
 	g := *b.Cloud
 	if b.Retiring {
+		c.stopRetiring()
 		staged, err := c.staged(b)
 		if err != nil {
 			return nil, err
@@ -231,10 +252,8 @@ func (c *Connector) syncCloud(ctx context.Context, b Binding, initial, force boo
 			if c.writeBinding(b) != nil {
 				return nil, unavailable()
 			}
-			c.pending.Store(true)
-			c.stop()
-			c.notify()
 		}
+		c.stopRetiring()
 		c.cloud.delay = 0
 		c.cloud.next = now.Add(max(time.Second, r.retry))
 		return nil, config.NewError(4, "unbind_revoking", "Cloud removal is in progress. The gateway will check again.")
@@ -250,12 +269,21 @@ func (c *Connector) syncCloud(ctx context.Context, b Binding, initial, force boo
 	return nil, unconfirmed()
 }
 
+// With life held, apply retirement idempotently even when another pass
+// already published the durable flag but failed its directory sync.
+func (c *Connector) stopRetiring() {
+	changed := !c.pending.Swap(true)
+	c.stop()
+	if changed {
+		c.notify()
+	}
+}
+
 // A staged receipt and local-only intent both survive restarts. Neither
 // goes through broker retirement or needs credentials from a new generation.
 func (c *Connector) clearCloud(ctx context.Context, b Binding) (any, error) {
-	c.pending.Store(true)
 	c.clearPair()
-	c.stop()
+	c.stopRetiring()
 	if ctx.Err() != nil || rememberBroker(c.root, b) != nil {
 		return nil, unavailable()
 	}

@@ -95,6 +95,47 @@ func CheckServiceGuard(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// The transport may finish dialing long after request preparation. Keep
+// the original request context here: net/http can detach its dial context
+// from request cancellation. A failed guard must not write even a header.
+type guardedServiceConn struct {
+	net.Conn
+	ctx context.Context
+}
+
+func (c *guardedServiceConn) Write(p []byte) (int, error) {
+	if err := CheckServiceGuard(c.ctx); err != nil {
+		_ = c.Conn.Close()
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *Client) doGuardedService(req *http.Request) (*http.Response, error) {
+	base, ok := c.http.Transport.(*http.Transport)
+	if !ok || req.URL.Scheme != "http" {
+		return nil, context.Canceled
+	}
+	// The engine uses direct HTTP over loopback or a Unix socket. Preserve
+	// its dial policy, but never borrow or return a connection to its pool.
+	dial := base.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	client := *c.http
+	client.Transport = &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &guardedServiceConn{Conn: conn, ctx: req.Context()}, nil
+		},
+	}
+	return client.Do(req)
+}
+
 func (c *Client) REST(ctx context.Context, method, path string, body any) (any, error) {
 	token, err := c.credentials()
 	if err != nil {
@@ -134,12 +175,16 @@ func (c *Client) request(ctx context.Context, method, path string, body any, tok
 	}
 	// Reading credentials and encoding the service request can outlive
 	// a lease even after the pool verified the target and its current state.
+	do := c.http.Do
 	if method == http.MethodPost && strings.HasPrefix(path, "/api/services/") {
 		if err := CheckServiceGuard(ctx); err != nil {
 			return nil, err
 		}
+		if ctx.Value(serviceGuardKey{}) != nil {
+			do = c.doGuardedService
+		}
 	}
-	res, err := c.http.Do(req)
+	res, err := do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

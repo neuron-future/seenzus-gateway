@@ -444,6 +444,9 @@ func (c *Connector) storeBinding(b, next Binding) (any, error) {
 		return nil, unavailable()
 	}
 	c.resetChecks()
+	// A new durable binding can win the race with recovery of a previous
+	// visible-but-unsynced clear. Never inherit the old LAN retirement gate.
+	c.pending.Store(next.Retiring)
 	if c.cancel == nil {
 		c.start(next)
 	}
@@ -521,13 +524,17 @@ func (c *Connector) clearBinding() error {
 	if config.WritePrivate(c.root, pairingFile, pairingSession{}) != nil || c.synchronizeIndex(Binding{}) != nil || c.writeBinding(Binding{}) != nil {
 		return unavailable()
 	}
+	c.finishLocalClear()
+	return nil
+}
+
+func (c *Connector) finishLocalClear() {
 	c.resetChecks()
 	c.pending.Store(false)
 	c.synced.reset()
 	c.lastHeartbeat.Store(0)
 	c.lastOwner, c.lastFailure = "", ""
 	c.notify()
-	return nil
 }
 
 func (c *Connector) retireWithOptions(ctx context.Context, b Binding, opts *mqtt.ClientOptions, newClient func(*mqtt.ClientOptions) mqtt.Client) bool {

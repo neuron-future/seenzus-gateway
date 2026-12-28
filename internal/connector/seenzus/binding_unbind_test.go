@@ -2,6 +2,8 @@ package seenzus
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -66,6 +68,10 @@ func cloudTest(t *testing.T, serve func(*unbindFixture, string, object) (int, ob
 		case "binding-status":
 			if len(body) != 1 && len(body) != 2 {
 				t.Error("bad query")
+			}
+		case "lan-grant-verify":
+			if len(body) != 3 || body["grantId"] == nil || body["grantDigest"] == nil {
+				t.Error("bad LAN verification")
 			}
 		case "unbind-ack":
 			f.acks.Add(1)
@@ -555,6 +561,105 @@ func TestCloudExpiredPreparationLedger(t *testing.T) {
 					t.Fatal("unknown outcome discarded")
 				}
 			}
+		})
+	}
+}
+
+func TestCloudSameProcessSyncRecovery(t *testing.T) {
+	for _, immediate := range []bool{false, true} {
+		t.Run(map[bool]string{false: "empty recovery", true: "immediate rebind"}[immediate], func(t *testing.T) {
+			issued := time.Now().UnixMilli()
+			f := cloudTest(t, func(f *unbindFixture, action string, body object) (int, object) {
+				switch action {
+				case "unbind":
+					return 202, object{"ok": true, "bindingId": f.b.Cloud.ID, "state": "revoking", "operationId": f.op, "retryAfterSeconds": 300}
+				case "binding-status":
+					return 200, f.result("unbound")
+				case "unbind-ack":
+					return 200, f.result("cleared")
+				case "lan-grant-verify":
+					return 200, object{"ok": true, "bindingId": body["bindingId"], "grantId": body["grantId"], "grantDigest": body["grantDigest"], "issuedAtMs": issued, "expiresAtMs": issued + 120000, "serverNowMs": issued + 1000}
+				}
+				t.Error("unexpected callback")
+				return 500, nil
+			})
+			c := f.c
+			old, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.bindingCtx = old
+			c.done = make(chan struct{})
+			c.cancel = func() { cancel(); c.local.Store(nil); close(c.done) }
+			session := newLocalServer(old, c, f.b)
+			c.local.Store(session)
+			// Fail after the new private record is visible, then keep failing
+			// re-sync until this test explicitly restores the directory.
+			fail := func(matches func(Binding) bool) {
+				c.cloud.barrier = func(root string) error {
+					rec, err := readRecordFile(root)
+					if err != nil || matches(rec.Binding) {
+						return errors.New("directory sync failed")
+					}
+					return nil
+				}
+			}
+			fail(func(b Binding) bool { return b.Retiring })
+			f.do(t, false, "connector_unavailable")
+			if b, err := c.load(); err != nil || !b.Retiring || b.Cloud.Operation != f.op {
+				t.Fatal("missing visible revocation")
+			}
+			c.reconcile(t.Context(), "")
+			c.cloud.barrier = nil
+			c.reconcile(t.Context(), "") // server poll is still five minutes away
+			if !c.pending.Load() || c.cancel != nil || old.Err() == nil || session.active() {
+				t.Fatal("retiring session survived successful re-sync")
+			}
+			fail(func(b Binding) bool { return b == (Binding{}) })
+			f.tick(t)
+			if b, err := c.load(); err != nil || b != (Binding{}) || !c.pending.Load() {
+				t.Fatal("missing visible clear")
+			}
+			c.reconcile(t.Context(), "")
+			c.sendReceipts(t.Context())
+			if !c.pending.Load() || f.acks.Load() != 0 {
+				t.Fatal("premature clear before sync")
+			}
+			c.cloud.barrier = nil
+			if !immediate {
+				c.reconcile(t.Context(), "")
+				checkUnbound(t, c)
+			}
+			// Use this exact same Connector for the new generation, including
+			// the path where it binds before the next reconciliation tick.
+			next := f.b
+			next.Cloud = &cloudBinding{API: f.b.Cloud.API, ID: uuid(), Proof: fixtureProof()}
+			next.Broker, next.Environment = "mqtts://fixture.invalid", "fixture"
+			next.BridgeID, next.SourceID = "bridge", "source"
+			c.trust = map[string]bool{"fixture": true}
+			if _, err := c.storeBinding(Binding{}, next); err != nil {
+				t.Fatal(err)
+			}
+			c.sendReceipts(t.Context())
+			if c.pending.Load() || f.acks.Load() != 1 {
+				t.Fatal("rebind retained prior retirement")
+			}
+			b, err := c.load()
+			if err != nil || b.Cloud.ID != next.Cloud.ID {
+				t.Fatal("lost new generation")
+			}
+			f.b = b
+			s := newLocalServer(t.Context(), c, b)
+			s.address = "fixture"
+			c.local.Store(s)
+			key := fixtureHex(32)
+			block, _ := aes.NewCipher(localHex(key, 32))
+			aead, _ := cipher.NewGCM(block)
+			body := object{"grantId": fixtureHex(16), "key": key, "sourceId": b.SourceID, "bridgeId": b.BridgeID, "issuedAt": issued, "ttlMs": 120000, "targets": []any{}}
+			raw, _ := json.Marshal(body)
+			if r := c.acceptGrant(t.Context(), b, command{RawBody: raw}); r.Status != 200 {
+				t.Fatal("new LAN grant refused", r.Status)
+			}
+			client := localClient{localServer: s, t: t, body: body, aead: aead}
+			client.hello()
 		})
 	}
 }

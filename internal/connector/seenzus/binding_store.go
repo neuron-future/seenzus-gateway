@@ -52,7 +52,17 @@ func (c *Connector) writeBinding(b Binding) error {
 		return err
 	}
 	rec.Binding = b
-	return config.WritePrivate(c.root, bindingFile, rec)
+	return c.publishBinding(rec)
+}
+
+func (c *Connector) publishBinding(rec bindingRecord) error {
+	err := config.WritePrivate(c.root, bindingFile, rec)
+	if err == nil && c.cloud.barrier != nil {
+		// Simulate the final directory sync failing after replacement.
+		err = c.cloud.barrier(c.root)
+	}
+	c.cloud.resync = err != nil
+	return err
 }
 
 // Restore must never replay a previously requested deletion (including one
@@ -97,7 +107,7 @@ func (c *Connector) stageReceipt(b Binding, ack unbindReceipt) error {
 	if !b.Cloud.NoAck {
 		rec.Receipts = append(rec.Receipts, ack)
 	}
-	return config.WritePrivate(c.root, bindingFile, rec)
+	return c.publishBinding(rec)
 }
 
 func (c *Connector) staged(b Binding) (bool, error) {
