@@ -160,3 +160,41 @@ the boot chain, initrd and trusted provisioning profile and cannot boot this pat
    in /var/lib/seenzus-firstboot. A committed completion can reconstruct
    /etc/seenzus-firstboot/complete after interruption. Subsequent activations
    skip installation. Use the separate gateway doctor for live status.
+
+## Panther X2 preflight only
+
+The observed targets share the Linux compatible list panther,x2, rockchip,rk3566.
+TF is SD at fe2b0000.mmc (122138624 sectors), eMMC is MMC at fe310000.mmc
+(61071360 sectors), each 512 bytes per sector. Both report removable=0.
+Other capacities require their own review. U-Boot numbering differs from Linux.
+A TF root was observed with U-Boot 2023.10 matching the eMMC version while
+the card contains 2017.09. Neither independent boot path has been proven.
+
+Use separate root PARTUUIDs, initrds and proofs per medium. Scope discovery
+to the intended controller before probing partitions. Qualification requires
+both a production Board and a reviewed PantherApproval for the same board
+and exact geometry. Pin distinct inventory, independent cold boot and
+MaskROM restore evidence digests only after hardware review. Both registries
+are empty. A matching read-only observation cannot authorize an install.
+
+## Noncommercial Xiaomi Home staging
+
+Run scripts/build_panther_x2.py with --xiaomi-home-trial, --trial-input DIR
+and --engine-ref REF. Only use previously verified offline inputs. Do not
+use --skip-engine-export. Both modes require the ARM64 platform.json,
+engine-debian-packages.tsv and a new output directory under output/m4.
+
+* Kit: provide the Panther ARM64 engine tar.gz, single-platform inventory
+  and config digest (sha256:...) as REF. Leave OTA_PUBLIC_KEY_HEX unset.
+  Transfer only the complete five-file panther-x2-internal-only directory.
+* Image inputs: also pass --appliance. Provide engine.oci.tar, dual-platform
+  inventory, exact GHCR index reference as REF and the approved public
+  OTA_PUBLIC_KEY_HEX. panther-x2-internal-appliance contains unsigned seed
+  files only. It has no OS, boot chain or authenticated profile. Never
+  submit a trial binary to the production signing path.
+
+Neither command enables new connections by itself. Follow docs/X2_TRIAL.md.
+Only after explicit noncommercial approval, on the dedicated fresh instance,
+set SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL to noncommercial:<install_id> at runtime.
+Leave offer_deferred_integrations off. Never bake this value into an image.
+The public build and xiaomi_miio remain closed to new connections.

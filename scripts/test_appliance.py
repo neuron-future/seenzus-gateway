@@ -189,6 +189,15 @@ class Fixture(unittest.TestCase):
 
 
 class ProofTests(Fixture):
+    def test_no_unsigned_panther_or_trial_in_production_request(self):
+        observed = replace(BOARD, compatible=("panther,x2", "rockchip,rk3566"),
+                           controller="fe310000.mmc")
+        with self.assertRaises(ValueError):
+            p.assemble(observed, self.raw, self.seed)
+        trial = replace(self.seed, binary=b"ELF SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL")
+        with self.assertRaises(ValueError):
+            p.assemble(BOARD, self.raw, trial)
+
     def test_board(self):
         with self.assertRaisesRegex(ValueError, "release OCI"):
             self.verify(fixture=False)
@@ -228,6 +237,15 @@ class ProofTests(Fixture):
 
 
 class FlashTests(Fixture):
+    def test_unapproved_panther_cannot_plan(self):
+        self.setup_plan()
+        observed = replace(BOARD, compatible=("panther,x2", "rockchip,rk3566"),
+                           controller="fe310000.mmc")
+        self.image = replace(self.image, board=observed)
+        self.device = replace(self.device, board=observed)
+        with self.assertRaises(ValueError):
+            self.build([self.device])
+
     def test_capacities(self):
         for count, entries in ((160, 128), (161, 128), (193, 128), (194, 128), (300, 256)):
             with self.subTest(count=count):
@@ -967,6 +985,74 @@ class LinuxTests(Fixture):
         for call in (lambda: disk.write_gpt([]), lambda: disk.check_and_resize_ext4(42)):
             with self.assertRaises(ValueError):
                 call()
+
+
+class PantherMediaTests(unittest.TestCase):
+    def test_observations_are_not_boot_approval(self):
+        for controller in ("fe2b0000.mmc", "fe310000.mmc"):
+            board = replace(BOARD, compatible=("panther,x2", "rockchip,rk3566"),
+                            controller=controller)
+            with self.subTest(controller=controller), self.assertRaises(ValueError):
+                p.lock(board, (board,))
+            with self.assertRaises(ValueError):
+                linux.LinuxDisk(layout(256), self.fail, True, board)
+
+    def test_observation_geometry_and_identity(self):
+        from appliance import media
+        for controller, card, count in (("fe2b0000.mmc", "SD", 122138624),
+                                        ("fe310000.mmc", "MMC", 61071360)):
+            board = replace(BOARD, compatible=("panther,x2", "rockchip,rk3566"),
+                            controller=controller)
+            observed = media.for_board(board)
+            self.assertEqual((observed.card_type, observed.sectors, observed.sector),
+                             (card, count, 512))
+            for bad in (dict(arch="amd64"), dict(controller="mmcblk0"), dict(sector=4096),
+                        dict(compatible=("rockchip,rk3566-ha-green", "rockchip,rk3566"))):
+                with self.assertRaises(ValueError):
+                    media.for_board(replace(board, **bad))
+
+    def test_only_expected_controller_is_probed(self):
+        from appliance import linux_disk, media
+        for medium, other in ((media.TF, media.EMMC), (media.EMMC, media.TF)):
+            with self.subTest(medium=medium.name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                disk = root/medium.controller/"mmcblk7"
+                part = disk/"mmcblk7p2"
+                part.mkdir(parents=True)
+                (disk/"device").mkdir()
+                (disk/"queue").mkdir()
+                for name, value in (("size", medium.sectors), ("device/type", medium.card_type),
+                                    ("removable", 0), ("queue/logical_block_size", 512)):
+                    (disk/name).write_text(str(value))
+                board = replace(BOARD, compatible=media.COMPATIBLE, controller=medium.controller)
+                foreign = root/other.controller/"mmcblk0"/"mmcblk0p2"
+                (foreign.parent/"device").mkdir(parents=True)
+                (foreign.parent/"device/type").write_text(medium.card_type)
+                run = Mock(return_value="/dev/mmcblk7p2")
+                with patch.object(linux_disk, "root_node", return_value=("id", 90, [foreign, part])), \
+                        patch.object(linux_disk, "device", side_effect=lambda n: "/dev/"+n.name):
+                    chosen = media.for_board(board)
+                    self.assertEqual(linux_disk.select_root(layout(256), run, chosen), (90, part))
+                    self.assertEqual(run.call_args_list[0].args[1:],
+                                     ("-c", "/dev/null", "-t", "PARTUUID=id", "-o", "device", "/dev/mmcblk7p2"))
+                    run.reset_mock()
+                    for key, bad in (("device/type", other.card_type), ("size", medium.sectors+1),
+                                     ("queue/logical_block_size", 4096), ("removable", 1)):
+                        old = (disk/key).read_text()
+                        (disk/key).write_text(str(bad))
+                        with self.assertRaises(ValueError):
+                            linux_disk.select_root(layout(256), run, chosen)
+                        (disk/key).write_text(old)
+                    with self.assertRaises(ValueError):
+                        linux_disk.select_root(layout(256), run, other)
+                    for nodes in ([foreign], [part, disk.parent/"mmcblk8"/"mmcblk8p2"]):
+                        with patch.object(linux_disk, "root_node", return_value=("id", 90, nodes)), \
+                                self.assertRaises(ValueError):
+                            linux_disk.select_root(layout(256), run, chosen)
+                    run.assert_not_called()
+                    for result in ("", "/dev/mmcblk0p2", "/dev/mmcblk7p2 /dev/mmcblk7p2"):
+                        with self.assertRaises(ValueError):
+                            linux_disk.select_root(layout(256), Mock(return_value=result), chosen)
 
 
 if __name__ == "__main__":

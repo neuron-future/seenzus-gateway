@@ -15,6 +15,7 @@ import tempfile
 import check_compliance as policy
 import engine_packages
 import ota_release
+from appliance import oci, payload as image_proof
 
 ROOT = policy.ROOT
 OUT = ROOT / "output/m4/panther-x2"
@@ -37,15 +38,25 @@ def run(*args, **kwargs):
     return subprocess.check_output(args, cwd=ROOT, **kwargs).decode().strip()
 
 
-def compile_binary(path, version):
-    build_id = f"seenzus-gateway-v{version}-linux-arm64"
+def compile_binary(path, version, *, trial=False, release=None):
+    prefix = "internal-xiaomi-trial" if trial else "seenzus-gateway"
+    build_id = f"{prefix}-v{version}-linux-arm64"
     flags = f"-s -w -buildid={build_id} -X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion={version}"
     pin = ota_release.expected_pin() if "OTA_PUBLIC_KEY_HEX" in os.environ else None
+    if release is not None:
+        oci.stage_name(release)
+        require(trial and pin and policy.sha(bytes.fromhex(pin.decode())) == image_proof.OTA_PIN,
+                "Trial appliance requires the approved public pin")
+        flags += " -X github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + release
+    else:
+        require(not (trial and pin), "No OTA key in trial kits")
     if pin:
         flags += " -X github.com/neuron-future/seenzus-gateway/internal/updater.publicKeyHex=" + pin.decode()
     env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="arm64", GOARM64="v8.0",
-               GOFLAGS="", GOPROXY="off", GOTOOLCHAIN="local")
-    run("go", "build", "-trimpath", "-mod=readonly", "-buildvcs=false", "-ldflags", flags,
+               GOFLAGS="", GOENV="off", GOWORK="off", GOPROXY="off", GOTOOLCHAIN="local")
+    env.pop(image_proof.TRIAL_MARKER.decode(), None)
+    tags = ["-tags", "xiaomi_home_trial"] if trial else []
+    run("go", "build", *tags, "-trimpath", "-mod=readonly", "-buildvcs=false", "-ldflags", flags,
         "-o", str(path), "./cmd/seenzus-gateway", env=env)
     data = path.read_bytes()
     require(data[:6] == b"\x7fELF\x02\x01" and data[18:20] == b"\xb7\x00", "Not ELF64 AArch64")
@@ -53,6 +64,11 @@ def compile_binary(path, version):
     require({"GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0"} <= set(settings), "Wrong Go target")
     require(run("go", "tool", "buildid", str(path), env=env) == build_id and version.encode() in data,
             "Build version mismatch")
+    require([s for s in settings if s.startswith("-tags=")] ==
+            (["-tags=xiaomi_home_trial"] if trial else []) and
+            (image_proof.TRIAL_MARKER in data) == trial, "Wrong trial mode")
+    if release is not None:
+        require(release.encode() + b"\0" in data, "Missing engine pin")
     policy.check_embedded(data)
     if pin:
         ota_release.check_pin(data, pin)
@@ -151,11 +167,77 @@ def export_engine(folder, image_id, meta, arch="arm64", output=ENGINE, tag=None)
     return code, ids
 
 
+def kit_files():
+    for name in ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "SKILL.md", *policy.PANTHER]:
+        path = ROOT / name
+        require(path.resolve() == path and path.is_file(), f"Unsafe kit input: {name}")
+        yield name, path.read_bytes().replace(b"\r\n", b"\n")
+
+
+def build_trial(source, ref, appliance):
+    # Keep both kinds of internal output outside the public transfer tree.
+    suffix = "-internal-appliance" if appliance else "-internal-only"
+    dest = OUT.with_name(OUT.name + suffix)
+    for part in (ROOT / "output", OUT.parent, dest):
+        require(not part.is_symlink() and part.resolve() == part, "Redirected output directory")
+    require(not dest.exists(), "Trial destination already exists")
+    require(source.is_dir() and source.absolute() == source.resolve(), "Redirected trial input")
+    if appliance:
+        oci.stage_name(ref)
+    else:
+        engine_packages.digest(ref)
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    version = policy.version()
+    with tempfile.TemporaryDirectory(dir=OUT.parent, prefix=".internal-") as tmp:
+        folder = Path(tmp)/"stage"
+        folder.mkdir()
+        engine = "engine.oci.tar" if appliance else ENGINE
+        for name in (engine, engine_packages.NAME, "platform.json"):
+            path = source/name
+            require(path.is_file() and not path.is_symlink(), "Missing or redirected trial input")
+            shutil.copyfile(path, folder/name)
+        inventory = (folder/engine_packages.NAME).read_bytes()
+        with (folder/engine).open("rb") as archive:
+            selected = image_proof.inspect_engine(archive, inventory, (folder/"platform.json").read_bytes(),
+                                                  "arm64", ref if appliance else "")
+        require(selected.runtime_id == ref.split("@")[-1], "Wrong offline engine")
+        if appliance:
+            compile_binary(folder/"seenzus-gateway", version, trial=True, release=ref)
+            for name, data in kit_files():
+                (folder/name).parent.mkdir(parents=True, exist_ok=True)
+                (folder/name).write_bytes(data)
+        else:
+            (folder/"platform.json").unlink()
+            entries = dict(kit_files())
+            entries["seenzus-gateway"] = compile_binary(folder/BINARY, version, trial=True)
+            entries[engine_packages.NAME] = inventory
+            entries[SUMS] = checksums({**{n: policy.sha(v) for n, v in entries.items()},
+                                       engine: selected.archive})
+            pack(folder/f"seenzus-gateway-panther-x2-{version}-internal-xiaomi-trial-linux-arm64.tar.gz",
+                 entries)
+        sums = checksums({f.relative_to(folder).as_posix(): digest(f)
+                          for f in folder.rglob("*") if f.is_file()})
+        (folder/SUMS).write_bytes(sums)
+        folder.rename(dest)
+    print(dest, "INTERNAL ONLY - noncommercial, instance approval required", ref,
+          sums.decode(), sep="\n")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--xiaomi-home-trial", action="store_true",
+                        help="Internal noncommercial kit only. Instance approval still required.")
+    parser.add_argument("--appliance", action="store_true", help="Stage internal OCI inputs only")
+    parser.add_argument("--trial-input", type=Path, help="Offline ARM64 engine, inventory and platform.json")
     parser.add_argument("--engine-ref", default=f"seenzus-gateway-engine:{policy.ENGINE}-arm64")
     parser.add_argument("--skip-engine-export", action="store_true")
     args = parser.parse_args()
+    trial = args.xiaomi_home_trial
+    require(trial == bool(args.trial_input) and not (trial and args.skip_engine_export),
+            "Trial requires explicit mode and offline inputs")
+    if trial:
+        return build_trial(args.trial_input, args.engine_ref, args.appliance)
+    require(not args.appliance, "Appliance staging requires internal trial mode")
     image_id = None
     if not args.skip_engine_export:
         require(re.fullmatch("[a-z0-9][a-z0-9./_:@-]*", args.engine_ref), "Invalid engine reference")
@@ -185,10 +267,7 @@ def main():
             # Never attribute the build host's inventory to a later online pull.
             payload[engine_packages.NAME] = engine_packages.extract("arm64", image_id)
             (folder / engine_packages.NAME).write_bytes(payload[engine_packages.NAME])
-        for name in ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "SKILL.md", *policy.PANTHER]:
-            path = ROOT / name
-            require(path.resolve() == path and path.is_file(), f"Unsafe kit input: {name}")
-            payload[name] = path.read_bytes().replace(b"\r\n", b"\n")
+        payload.update(kit_files())
         hashes = {name: policy.sha(data) for name, data in payload.items()}
         if not args.skip_engine_export:
             export_engine(folder, image_id, meta)

@@ -330,7 +330,7 @@ def start(early=False):
         return
     os.umask(0o077)
     image, installer, unit, fingerprint = profile(early)
-    disk = LinuxDisk(image.layout, run, early)
+    disk = LinuxDisk(image.layout, run, early, image.board)
     if image.board.arch == "arm64":
         require(image.board.controller in disk.disk.parts, "unexpected root controller")
     if early:
