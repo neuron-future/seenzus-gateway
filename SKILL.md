@@ -43,6 +43,7 @@ Start device discovery with `seenzus-gateway device list --fields id,name,online
 
 The gateway refuses these for every agent: unlocking or opening a lock, opening gas equipment, and any control of air conditioners, thermostats, water heaters and other heating equipment except switching them off. You may lock, switch off and read states.
 
+- On `readback_timeout` or an unknown control outcome, check current device state and timestamps first. Never automatically repeat the command.
 - On `manual_action_required`, show the user the returned message and stop. Do not retry, use another entity or command, sign in to the dashboard for the user or contact the engine directly.
 - The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch. Before switching on a socket or switch whose load you do not know, ask the user what it feeds. If it feeds gas or heating equipment, ask the user to do it themselves.
 
@@ -60,7 +61,7 @@ Generate client settings with `seenzus-gateway mcp config --client codex --trans
 | `seenzus_gateway_control_device` | Preview with `dry_run: true`, execute an authorized service and inspect readback. |
 | `seenzus_gateway_connect_integration` | Start `connect`, `reauth` or `install` with the `operation` field, check progress with `status`, submit choices with `submit`, or use `wait` after the user returns. |
 | `seenzus_gateway_set_service` | Set `enabled` for `mosquitto`, `zigbee2mqtt` or `matter-server`. |
-| `seenzus_gateway_configure_connector` | Use `action` to check or bind seenzus, or `dismiss` for independent use. Hand unpairing to the user in the local dashboard or a trusted terminal with `seenzus-gateway connector unbind`. After sharing a direct invitation, end the turn and use `operation: "poll"` or `"wait"` when the user returns. For a browser session use `status` and its `session_id`. |
+| `seenzus_gateway_configure_connector` | Use `action` to check or bind seenzus, or `dismiss` for independent use. Hand unpairing to the user in the local dashboard or a trusted terminal with `seenzus-gateway unbind --target local`. After sharing a direct invitation, end the turn and use `operation: "poll"` or `"wait"` when the user returns. For a browser session use `status` and its `session_id`. |
 
 Tool failures provide `isError` and a structured suggestion. Use a read-only token or `seenzus-gateway mcp serve --read-only` to enforce observation. With the gateway operator credential, `seenzus-gateway mcp serve --allow-destructive` enables the tenth tool, `seenzus_gateway_remove_integration`. Pass the selected account `id` and set `confirm: true` only after the user confirms removal. External agent credentials have a maximum of nine tools.
 

@@ -6,12 +6,27 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
+
+func TestUnbindAliasUsesConnectorChecks(t *testing.T) {
+	for _, flags := range []string{"--target local", "--dry-run", "--target local --force --yes"} {
+		cmd := "unbind " + flags
+		alias, err := parse(strings.Fields(cmd), nil)
+		canonical, wantErr := parse(strings.Fields("connector "+cmd), nil)
+		if err != nil || wantErr != nil || !reflect.DeepEqual(alias, canonical) {
+			t.Fatal(cmd, err, wantErr)
+		}
+	}
+	if _, err := parse(strings.Fields("device unbind"), nil); err == nil {
+		t.Fatal("unexpected alias outside top level")
+	}
+}
 
 func TestInstallOptionsAndReadyProbe(t *testing.T) {
 	for _, cmd := range []string{"agent install --client codex", "agent uninstall --client claude", "mcp config --client generic"} {

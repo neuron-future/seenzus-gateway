@@ -24,12 +24,18 @@ type Envelope struct {
 	Error    *Problem `json:"error,omitempty"`
 }
 
+const UnconfirmedControl = "The action may already have taken effect. Read the current device state and timestamp first. Never automatically retry or resend the command."
+
 func Failure(exit int, code, message string) (Envelope, int) {
 	suggestion := map[int]string{1: "Run seenzus-gateway doctor to inspect local service health.", 2: "Consult seenzus-gateway --help --json for valid inputs.", 3: "Complete the requested confirmation or authorization.", 4: "Check the target and retry when the gateway is ready."}[exit]
-	if code == availability.Code {
+	switch code {
+	case "readback_timeout", "control_outcome_unknown", "outcome_unknown":
+		suggestion = UnconfirmedControl
+	case "unbind_operator_required":
+		suggestion = "Ask the user to verify the gateway and confirm removal locally. Do not retry through MCP."
+	case availability.Code:
 		suggestion = "Choose another integration from seenzus-gateway integration search."
-	}
-	if code == pool.ManualCode {
+	case pool.ManualCode:
 		suggestion = "Tell the user to do this on the device or in its original app. Do not retry or use another command."
 	}
 	return Envelope{Error: &Problem{code, message, suggestion}}, exit

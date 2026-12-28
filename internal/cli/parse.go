@@ -88,6 +88,8 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	group, action := "", pos[0]
 	pos = pos[1:]
 	switch action {
+	case "unbind":
+		group = "connector"
 	case "gateway", "update", "agent", "device", "integration", "service", "connector", "target", "backup", "mcp", "auth":
 		group = action
 		if len(pos) == 0 {

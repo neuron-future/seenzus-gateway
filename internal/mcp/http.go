@@ -213,7 +213,7 @@ func handleTool(ctx context.Context, call Call, access Access, payload json.RawM
 		p.Arguments = Object{}
 	}
 	v, e := run(ctx, call, access, p.Name, p.Arguments)
-	result := toolResult(v, e)
+	result := commandResult(v, e, p.Name == "seenzus_gateway_control_device" && p.Arguments["dry_run"] != true)
 	if e == nil && native && (p.Name == "seenzus_gateway_connect_integration" || p.Name == "seenzus_gateway_configure_connector") {
 		handoff := result["structuredContent"].(Object)
 		if p.Arguments["operation"] != "wait" && handoff["status"] == "action_required" && handoff["auth_url"] != nil && handoff["session_id"] != nil {
