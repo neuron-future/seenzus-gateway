@@ -88,6 +88,7 @@ let autoLogin = false,
   bindingID = "a".repeat(64),
   replaceBeforeUnbind = false,
   unbindCalls = 0,
+  cloudMode = "",
   machineName = "Studio",
   current = null,
   generation = 0,
@@ -261,6 +262,8 @@ const handleRequest = async (req, res) => {
           connector: {
             bound: paired,
             pending_cleanup: cleanupPending,
+            unbind_supported: !!cloudMode,
+            force_allowed: cloudMode === "unbind_offline" && cleanupPending,
             connected: paired && !cleanupPending,
             machine_name: machineName,
             environment: paired ? "自定义" : undefined,
@@ -290,6 +293,15 @@ const handleRequest = async (req, res) => {
           assert.ok(cleanupPending);
           paired = cleanupPending = false;
           return ok(res, { bound: false, local_only: true });
+        }
+        if (cloudMode === "success") {
+          paired = cleanupPending = false;
+          return ok(res, { bound: false, cloud_synced: true });
+        }
+        if (cloudMode) {
+          cleanupPending = cloudMode !== "insufficient_permission";
+          res.statusCode = 503;
+          return res.end(JSON.stringify({ ok: false, error: { code: cloudMode, message: "PRIVATE_FIXTURE_DETAIL" } }));
         }
         const code = ["unknown_fixture", "already_bound", "cleanup_pending"][unbindCalls - 1];
         cleanupPending = code === "cleanup_pending";
@@ -1153,6 +1165,7 @@ try {
       await reopen();
       await click("解除绑定");
       await localOnly.click();
+      await click("确认仅解绑本机");
       await page.getByText(/seenzus 绑定已变更/).waitFor();
       assert.equal(await localOnly.count(), 0);
       assert.ok(await page.getByRole("button", { name: "确认解绑" }).isDisabled());
@@ -1172,10 +1185,49 @@ try {
       await reopen();
       await click("解除绑定");
       await localOnly.click();
+      await click("确认仅解绑本机");
       await page.getByRole("button", { name: "连接 seenzus", exact: true }).waitFor();
+      await page.getByText(/云端数据源尚未同步删除/).waitFor();
       assert.equal(unbindCalls, 5);
       assert.ok(!paired && !cleanupPending);
       checks.push("localized safe faults and explicit local-only unbind after cleanup_pending or pending_cleanup");
+      paired = true;
+      cloudMode = "insufficient_permission";
+      await reopen();
+      await click("解除绑定");
+      await page.getByText(/解绑将直接删除/).waitFor();
+      await click("确认解绑");
+      await page.getByText(/权限不足或配对委托已撤销/).waitFor();
+      assert.equal(await localOnly.count(), 0);
+      assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_FIXTURE_DETAIL/);
+      cloudMode = "unbind_revoking";
+      await click("确认解绑");
+      await page.getByText(/云端正在撤销旧连接/).waitFor();
+      assert.equal(await localOnly.count(), 0);
+      cloudMode = "success";
+      await click("确认解绑");
+      await page.getByRole("button", { name: "连接 seenzus", exact: true }).waitFor();
+      paired = true;
+      cloudMode = "unbind_offline";
+      await reopen();
+      await click("解除绑定");
+      await click("确认解绑");
+      await localOnly.click();
+      assert.ok(paired);
+      await page.getByText(/云端数据源尚未同步删除/).waitFor();
+      await page.evaluate(() => {
+        const key = "seenzus-gateway.lang";
+        localStorage.setItem(key, "en");
+        window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+      });
+      await page.getByText(/The cloud source was not removed/).waitFor();
+      await click("Confirm local removal");
+      await page.getByText(/The cloud source was not removed/).waitFor();
+      await page.getByRole("button", { name: "Connect seenzus", exact: true }).waitFor();
+      await click("Switch to Chinese");
+      assert.ok(!paired);
+      cloudMode = "";
+      checks.push("v1 direct removal, revoked delegation, pending revocation and bilingual offline-only confirmation");
       paired = false;
       current = {
         mode: "relay",

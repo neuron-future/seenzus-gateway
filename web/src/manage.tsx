@@ -34,7 +34,7 @@ export type Confirmation = {
   description: () => string;
   label: () => string;
   run: () => Promise<void>;
-  localUnbind?: { bridgeID: string; bindingID: string; pending: boolean; run: () => Promise<void> };
+  localUnbind?: { bridgeID: string; bindingID: string; pending: boolean; cloud: boolean; run: () => Promise<void> };
 };
 export function Confirm({
   item,
@@ -44,6 +44,7 @@ export function Confirm({
   close: () => void;
 }) {
   const [pending, setPending] = useState(item.localUnbind?.pending),
+    [localConfirm, setLocalConfirm] = useState(false),
     [stale, setStale] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -54,9 +55,11 @@ export function Confirm({
       await run();
       close();
     } catch (e) {
-      if (item.localUnbind && e instanceof ApiError && e.code === "cleanup_pending")
+      setLocalConfirm(false);
+      if (item.localUnbind && e instanceof ApiError && (e.code === "cleanup_pending" || e.code === "unbind_offline"))
         setPending(true);
       else {
+        if (item.localUnbind?.cloud) setPending(false);
         if (item.localUnbind && e instanceof ApiError && e.code === "binding_changed") {
           setPending(false);
           setStale(true);
@@ -74,11 +77,11 @@ export function Confirm({
         if (!busy) close();
       }}
     >
-      <p>{item.description()}</p>
+      <p>{localConfirm ? tr("确认仅清除本机绑定？", "Remove the local binding only?") : item.description()}</p>
       {pending && item.localUnbind && (
         <>
-          <Notice text={faultMessage("cleanup_pending")} />
-          <p>{tr("强制解绑只会清除本机绑定，远端可能仍保留设备目录和在线状态。", "Forcing local removal may leave the device catalog and online status on the broker.")}</p>
+          <Notice text={faultMessage(item.localUnbind.cloud ? "unbind_offline" : "cleanup_pending")} />
+          <p>{faultMessage("cloud_not_synced")}</p>
         </>
       )}
       <Notice text={error} />
@@ -89,12 +92,12 @@ export function Confirm({
         <button
           class="danger"
           disabled={busy || stale}
-          onClick={() => submit(item.run)}
+          onClick={() => submit(localConfirm ? item.localUnbind!.run : item.run)}
         >
-          {busy ? tr("执行中…", "Working…") : item.label()}
+          {busy ? tr("执行中…", "Working…") : localConfirm ? tr("确认仅解绑本机", "Confirm local removal") : item.label()}
         </button>
-        {pending && item.localUnbind && (
-          <button class="danger" disabled={busy} onClick={() => submit(item.localUnbind!.run)}>
+        {pending && item.localUnbind && !localConfirm && (
+          <button class="danger" disabled={busy} onClick={() => setLocalConfirm(true)}>
             {tr("强制仅解绑本地", "Force local unbind")}
           </button>
         )}
@@ -255,6 +258,7 @@ export function AccessPanel({
   refresh: () => void;
 }) {
   const [pairing, setPairing] = useState(openRequest > 0);
+  const [localOnly, setLocalOnly] = useState(false);
   useEffect(() => {
     if (openRequest) setPairing(true);
   }, [openRequest]);
@@ -268,13 +272,14 @@ export function AccessPanel({
   const address = location.origin + "/mcp";
   const bridgeID = connector?.bridge_id, bindingID = connector?.binding_id;
   async function unbind(bridge_id: string, binding_id: string, force = false) {
-    await command("connector", "unbind", {
+    const result = await command<{ local_only?: boolean }>("connector", "unbind", {
       kind: "seenzus",
       yes: true,
       bridge_id,
       binding_id,
       ...(force ? { force: true } : {}),
     });
+    setLocalOnly(!!result.local_only);
     setPairing(false);
     refresh();
   }
@@ -335,6 +340,8 @@ export function AccessPanel({
                   : tr("未绑定", "Not paired")}
           </span>
         </div>
+        {localOnly && !connector?.bound && <Notice text={faultMessage("cloud_not_synced")} />}
+        {connector?.unbind_state && <Notice text={faultMessage(connector.unbind_state)} />}
         {connector && <div class="pad line">
           <div class="stack">
             <strong>
@@ -366,10 +373,12 @@ export function AccessPanel({
                 onClick={() => bridgeID && bindingID &&
                   confirm({
                     title: () => tr("解绑 seenzus", "Unpair from seenzus"),
-                    description: () => tr("此连接器将停止向 ", "This connector will stop syncing devices to ") + (connector.world_name || "seenzus") + tr(" 同步设备。", "."),
+                    description: () => connector.unbind_supported
+                      ? tr("解绑将直接删除 seenzus 云端数据源，并停止同步此来源的设备。", "Unpairing will delete this cloud source from seenzus and stop syncing its devices.")
+                      : tr("此绑定不支持同步删除。请在 seenzus App 中核对数据源。", "This binding does not support synced removal. Check the source in the seenzus app."),
                     label: () => tr("确认解绑", "Confirm unpairing"),
                     run: () => unbind(bridgeID, bindingID),
-                    localUnbind: { bridgeID, bindingID, pending: !!connector.pending_cleanup, run: () => unbind(bridgeID, bindingID, true) },
+                    localUnbind: { bridgeID, bindingID, cloud: !!connector.unbind_supported, pending: connector.unbind_supported ? !!connector.force_allowed : !!connector.pending_cleanup, run: () => unbind(bridgeID, bindingID, true) },
                   })
                 }
               >

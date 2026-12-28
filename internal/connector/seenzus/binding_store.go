@@ -1,0 +1,133 @@
+package seenzus
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+// Keep the existing private layout. The outbox is in the same atomic file
+// but outside Binding so later commits and legacy retirements preserve it.
+type bindingRecord struct {
+	Binding
+	Receipts []unbindReceipt `json:"unbind_receipts,omitempty"`
+}
+
+type unbindReceipt struct {
+	API, ID, Operation, Proof string
+	Expires                   time.Time
+}
+
+func readRecordFile(root string) (bindingRecord, error) {
+	var rec bindingRecord
+	err := config.ReadPrivate(root, bindingFile, &rec)
+	if errors.Is(err, os.ErrNotExist) {
+		return bindingRecord{}, nil
+	}
+	if err != nil {
+		return bindingRecord{}, unavailable()
+	}
+	return rec, nil
+}
+
+// Caller holds life. Always read the latest outbox before replacing Binding.
+func (c *Connector) writeBinding(b Binding) error {
+	rec, err := readRecordFile(c.root)
+	if err != nil {
+		return err
+	}
+	rec.Binding = b
+	return config.WritePrivate(c.root, bindingFile, rec)
+}
+
+// Restore must never replay a previously requested deletion (including one
+// explicitly abandoned with --force), resurrect a proof, or roll back ACKs.
+// Preserve the current machine's binding whenever either side uses v1.
+func PreserveCloudBinding(root, staging string) error {
+	current, err := readRecordFile(root)
+	if err != nil {
+		return err
+	}
+	old, err := readRecordFile(staging)
+	if err != nil {
+		return err
+	}
+	if current.Cloud == nil && old.Cloud == nil && len(current.Receipts) == 0 && len(old.Receipts) == 0 {
+		return nil
+	}
+	if err = config.WritePrivate(staging, bindingFile, current); err != nil {
+		return err
+	}
+	if err = config.WritePrivate(staging, pairingFile, pairingSession{}); err != nil {
+		return err
+	}
+	return (&Connector{root: staging}).synchronizeIndex(current.Binding)
+}
+
+func (a unbindReceipt) validFor(g *cloudBinding) bool {
+	return g != nil && a.ID == g.ID && a.API == g.API && a.Operation != g.ID &&
+		generationID.MatchString(a.Operation) && (g.Operation == "" || a.Operation == g.Operation) &&
+		!a.Expires.IsZero() && bearerValue.MatchString(a.Proof) && a.Proof != g.Proof
+}
+
+func (c *Connector) stageReceipt(b Binding, ack unbindReceipt) error {
+	rec, err := readRecordFile(c.root)
+	if err != nil || rec.BindingID != b.BindingID || !sameCloud(rec.Cloud, b.Cloud) || !ack.validFor(b.Cloud) {
+		return unavailable()
+	}
+	b.Retiring = true
+	b.Cloud.Operation = ack.Operation
+	rec.Binding = b
+	rec.Receipts = append(rec.Receipts, ack)
+	return config.WritePrivate(c.root, bindingFile, rec)
+}
+
+func (c *Connector) staged(b Binding) (bool, error) {
+	rec, err := readRecordFile(c.root)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range rec.Receipts {
+		if a.Operation == b.Cloud.Operation && a.validFor(b.Cloud) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Never send cleared for a generation still present on disk. An ACK response
+// can race a new binding or another staged receipt, so remove only its row.
+func (c *Connector) sendReceipts(ctx context.Context) {
+	c.life.Lock()
+	rec, err := readRecordFile(c.root)
+	c.life.Unlock()
+	if err != nil {
+		return
+	}
+	for _, a := range rec.Receipts {
+		if ctx.Err() != nil {
+			return
+		}
+		if rec.Cloud != nil && a.ID == rec.Cloud.ID || !generationID.MatchString(a.ID) || !generationID.MatchString(a.Operation) {
+			continue
+		}
+		if time.Now().Before(a.Expires) {
+			res := bindingPost(ctx, a.API, "unbind-ack", a.Proof, object{"bindingId": a.ID, "operationId": a.Operation, "state": "cleared"})
+			expired := res.code == 410 && res.body["error"] == "ack_expired"
+			if !expired && !(res.code == 200 && res.matches(a.ID) && res.body["operationId"] == a.Operation && res.body["state"] == "cleared") {
+				continue
+			}
+		}
+		c.life.Lock()
+		latest, e := readRecordFile(c.root)
+		if e == nil && slices.Contains(latest.Receipts, a) {
+			latest.Receipts = slices.DeleteFunc(latest.Receipts, func(row unbindReceipt) bool { return row == a })
+			_ = config.WritePrivate(c.root, bindingFile, latest)
+		}
+		c.life.Unlock()
+	}
+}

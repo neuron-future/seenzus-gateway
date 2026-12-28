@@ -72,7 +72,8 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 		}
 		interval = time.Duration(n) * time.Second
 	}
-	return pairingSession{API: base, ID: id, State: state, AuthorizationURL: link, Created: time.Now().UTC(), Expires: expiry, V2: true}, &devicePolling{secret, interval}, nil
+	return pairingSession{API: base, ID: id, State: state, AuthorizationURL: link, Created: time.Now().UTC(), Expires: expiry, V2: true,
+		UnbindV1: obj(reply["capabilities"])[unbindCapability] == true}, &devicePolling{secret, interval}, nil
 }
 
 func validDeviceLink(base, link, id, mappedOrigin string) bool {

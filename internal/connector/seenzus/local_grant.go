@@ -24,17 +24,39 @@ type localTarget struct {
 }
 
 type localLease struct {
+	grantID             string
 	fingerprint         string
 	keyHash             [32]byte
 	aead                cipher.AEAD
 	issuedAt, expiresAt int64
 	deadline            time.Time
+	window              *leaseWindow
 	targets             map[localAction]localTarget
 	used                map[string]bool
 	challenges          map[string]time.Time
 }
 
+func (s *localServer) leaseLiveLocked(g *localLease, now time.Time) bool {
+	if g == nil || s.grants[g.grantID] != g {
+		return false
+	}
+	if (s.binding.Cloud != nil && g.window == nil) || !g.live(now) {
+		delete(s.grants, g.grantID)
+		return false
+	}
+	return true
+}
+
+func (s *localServer) leaseLive(g *localLease) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.leaseLiveLocked(g, time.Now())
+}
+
 func (g *localLease) live(now time.Time) bool {
+	if g.window != nil {
+		return g.window.live(now) && now.Before(g.deadline)
+	}
 	return now.Before(g.deadline) && now.UnixMilli() < g.expiresAt
 }
 
@@ -129,8 +151,8 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 	if len(body) != 7 || body["sourceId"] != b.SourceID || body["bridgeId"] != b.BridgeID ||
 		localHex(str(body["grantId"]), 16) == nil || key == nil || !ok || len(targets) > 1024 ||
 		ttl < 1 || ttl > 120000 || float64(int64(ttl)) != ttl || float64(int64(issued)) != issued ||
-		issued > float64(now.UnixMilli()+5000) || issued < float64(now.UnixMilli()-5000) ||
-		issued+ttl <= float64(now.UnixMilli()) {
+		issued <= 0 || issued > 1<<53-120000 || b.Cloud == nil && (issued > float64(now.UnixMilli()+5000) || issued < float64(now.UnixMilli()-5000) ||
+		issued+ttl <= float64(now.UnixMilli())) {
 		return nil
 	}
 	// Wall time bounds a delayed delivery. The monotonic deadline also caps
@@ -144,7 +166,7 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 	if err != nil {
 		return nil
 	}
-	grant := &localLease{fingerprint: digest(body), keyHash: sha256.Sum256(key), aead: aead,
+	grant := &localLease{grantID: str(body["grantId"]), fingerprint: digest(body), keyHash: sha256.Sum256(key), aead: aead,
 		issuedAt: int64(issued), expiresAt: int64(issued + ttl), deadline: now.Add(time.Duration(remaining) * time.Millisecond),
 		targets: make(map[localAction]localTarget), used: make(map[string]bool), challenges: make(map[string]time.Time)}
 	user := ""
@@ -180,16 +202,27 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 	return grant
 }
 
-func (c *Connector) localGrant(ctx context.Context, b Binding, body object) response {
+func (c *Connector) acceptGrant(ctx context.Context, b Binding, cmd command) response {
 	s := c.local.Load()
 	if s == nil || !c.trustedGateway(b) || s.binding != b || !s.active() || ctx.Err() != nil {
 		return denied(403, "LAN unavailable")
+	}
+	body := cmd.Body
+	if b.Cloud != nil {
+		// Decode only the bytes covered by the HTTPS verification.
+		body = nil
+		if json.Unmarshal(cmd.RawBody, &body) != nil {
+			return denied(400, "Invalid LAN grant")
+		}
 	}
 	g := s.parseGrant(ctx, body)
 	if g == nil {
 		return denied(400, "Invalid LAN grant")
 	}
 	id := str(body["grantId"])
+	if b.Cloud != nil && !g.verify(ctx, *b.Cloud, cmd.RawBody) {
+		return denied(403, "LAN grant verification unavailable")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()

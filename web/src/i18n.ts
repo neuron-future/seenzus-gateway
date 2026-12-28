@@ -96,6 +96,12 @@ function fault(codes: string, zh: string, en: string) {
   notices.set(zh, en);
 }
 fault("cleanup_pending", "远端暂未确认清理。服务可能离线，或数据源已在远端删除。网关会自动重试。", "Remote cleanup is unconfirmed. The service may be offline or the source may have been deleted. The gateway will retry.");
+fault("unbind_offline", "无法连接云端，已保留本地绑定。网关将自动复查。", "The cloud is unreachable. The gateway kept the binding and will check again.");
+fault("unbind_unverified", "云端尚未确认解绑，已保留本地绑定。", "Cloud removal is unconfirmed. The local binding has been kept.");
+fault("unbind_revoking", "云端正在撤销旧连接，网关将自动复查。", "The cloud is revoking the old connection. The gateway will check again.");
+fault("insufficient_permission", "权限不足或配对委托已撤销，已保留本地绑定。请在 seenzus App 中核对权限。", "Permission denied or the pairing delegation was revoked. The binding was kept. Check access in the seenzus app.");
+fault("force_not_allowed", "仅在无法连接云端时可强制本地解绑。", "Force local removal is available only when the cloud is unreachable.");
+fault("cloud_not_synced", "云端数据源尚未同步删除，请稍后在 seenzus App 中手动移除。", "The cloud source was not removed. Remove it manually in the seenzus app later.");
 fault("binding_changed", "seenzus 绑定已变更，请刷新并核对当前绑定后重试。", "The seenzus binding has changed. Refresh and check the current binding before retrying.");
 fault("already_bound", "请先解除当前绑定，再重新配对。", "Unpair the current connector before pairing again.");
 fault("pending_commit", "正在等待 seenzus 确认绑定，请勿重复授权。", "Waiting for seenzus to confirm pairing. Do not authorize again.");

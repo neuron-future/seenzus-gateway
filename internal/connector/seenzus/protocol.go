@@ -46,8 +46,9 @@ func uuid() string {
 }
 
 type Binding struct {
-	BindingID                                           string `json:"binding_id,omitempty"`
-	PairOwner                                           string `json:",omitempty"`
+	Cloud                                               *cloudBinding `json:"binding_unbind_v1,omitempty"`
+	BindingID                                           string        `json:"binding_id,omitempty"`
+	PairOwner                                           string        `json:",omitempty"`
 	WorldID, WorldName                                  string
 	Pending                                             *pendingCommit `json:",omitempty"`
 	Environment                                         string         `json:",omitempty"`

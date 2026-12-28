@@ -67,6 +67,10 @@ func fixtureHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+func (c *Connector) localGrant(ctx context.Context, b Binding, body object) response {
+	return c.acceptGrant(ctx, b, command{Body: body})
+}
+
 func newLocalClient(t *testing.T) *localClient {
 	t.Helper()
 	p := &localPool{}

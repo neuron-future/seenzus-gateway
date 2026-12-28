@@ -59,6 +59,9 @@ export type Connector = {
   bound?: boolean;
   connected?: boolean;
   pending_cleanup?: boolean;
+  unbind_supported?: boolean;
+  unbind_state?: string;
+  force_allowed?: boolean;
   pending_commit?: boolean;
   world_name?: string;
   source_name?: string;

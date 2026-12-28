@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ type pairingSession struct {
 	Created                          time.Time
 	Expires                          time.Time
 	V2                               bool
+	UnbindV1                         bool
 }
 
 func authorization() error {
@@ -198,7 +200,7 @@ func pairingRequest(ctx context.Context, base, method, path string, body any) (o
 		return nil, unavailable()
 	}
 	var out object
-	if json.Unmarshal(raw, &out) != nil || out == nil {
+	if !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &out) != nil || out == nil {
 		if res.StatusCode != http.StatusOK {
 			return nil, &pairingFailure{status: res.StatusCode}
 		}
@@ -305,6 +307,7 @@ func (p *directPair) requestSession(ctx context.Context, base string, body objec
 	v2 := body["protocolVersion"] == 2
 	if v2 {
 		body["environment"] = wireEnv
+		body["capabilities"] = object{unbindCapability: true}
 	}
 	reply, err := pairingRequest(ctx, base, http.MethodPost, "session", body)
 	var failure *pairingFailure
@@ -345,6 +348,7 @@ func (c *Connector) createPair(ctx context.Context, base, machineName string, p 
 	if !session.V2 && (retried || reply["protocolVersion"] != nil) {
 		return pairingSession{}, invalid()
 	}
+	session.UnbindV1 = session.V2 && body["protocolVersion"] == 2 && obj(reply["capabilities"])[unbindCapability] == true
 	if env := reply["environment"]; (session.V2 || env != nil) && env != p.wireEnvironment {
 		return pairingSession{}, invalid()
 	}

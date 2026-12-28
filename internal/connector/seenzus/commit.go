@@ -65,6 +65,15 @@ func (p *directPair) exchanged(payload object) (Binding, error) {
 		b.PairOwner = p.issuer.Owner
 		b.Pending = &pendingCommit{Owner: b.PairOwner, API: p.cloud.API, Token: token, Expires: expiry, RequestID: p.requestID}
 	}
+	if p.cloud.UnbindV1 {
+		if !p.cloud.V2 || b.Pending == nil || payload["ok"] != true {
+			return Binding{}, invalid()
+		}
+		b.Cloud = &cloudBinding{API: p.cloud.API, ID: str(payload["bindingId"]), Proof: str(payload["bindingProof"])}
+		if !b.Cloud.valid(b) || b.Cloud.Proof == b.Pending.Token || b.Cloud.Proof == b.Password {
+			return Binding{}, invalid()
+		}
+	}
 	return b, nil
 }
 
@@ -134,7 +143,11 @@ func (c *Connector) exchangePair(p *directPair, code string, denied bool) (any, 
 			return result, "", err
 		}
 	}
-	return result, safeReturn(p.cloud.API, link, p.cloud.State, code, token, next.Username, next.Password), nil
+	secrets := []string{p.cloud.State, code, token, next.Username, next.Password}
+	if next.Cloud != nil {
+		secrets = append(secrets, next.Cloud.Proof, next.Cloud.ID)
+	}
+	return result, safeReturn(p.cloud.API, link, secrets...), nil
 }
 
 // Older preparations stored the issuer only on the binding. Never treat an
@@ -176,9 +189,9 @@ func (c *Connector) ownerContext(parent context.Context, b Binding) (context.Con
 }
 
 // A stalled network call must not block status, wait, shutdown or cancellation.
-func (c *Connector) attemptCommit(ctx context.Context, b Binding) (object, bool) {
+func (c *Connector) attemptCommit(ctx context.Context, b Binding, deadline time.Time) (object, bool) {
 	p := b.Pending
-	ctx, cancel := context.WithDeadline(ctx, minTime(p.Expires, time.Now().Add(8*time.Second)))
+	ctx, cancel := context.WithDeadline(ctx, minTime(deadline, time.Now().Add(8*time.Second)))
 	defer cancel()
 	// Keep cancellation registered across both the HTTP calls and backoff.
 	reqCtx, cleanup, err := c.ownerContext(ctx, b)
@@ -199,7 +212,8 @@ func (c *Connector) attemptCommit(ctx context.Context, b Binding) (object, bool)
 			return nil, false
 		}
 		if err == nil {
-			if out["sessionId"] == b.SessionID && out["state"] == "committed" && out["ok"] == true {
+			if out["sessionId"] == b.SessionID && out["state"] == "committed" && out["ok"] == true &&
+				(b.Cloud == nil || out["bindingId"] == b.Cloud.ID && str(out["sourceId"]) != "") {
 				return out, false
 			}
 			break
@@ -259,15 +273,49 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 			}
 		}
 		c.life.Unlock()
-		reply, rejected = c.attemptCommit(attempt, b)
+		reply, rejected = c.attemptCommit(attempt, b, p.Expires)
+		// A lost commit response is ambiguous even after the commit token
+		// expires. Only query the already-prepared generation. Never exchange
+		// the one-use code again, or derive a fresh identity on recovery.
+		var verified bindingAnswer
+		if reply == nil && !rejected && b.Cloud != nil && attempt.Err() == nil {
+			verified = b.Cloud.status(attempt)
+			if verified.active(*b.Cloud) {
+				if first(str(verified.body["sourceId"]), b.SourceID) != "" {
+					reply = verified.body
+				} else if !time.Now().Before(p.Expires) {
+					// The active response may omit sourceId. Once activation is
+					// proven, replay only the original committed session to read
+					// its result, even if the preparation window has closed.
+					reply, _ = c.attemptCommit(attempt, b, time.Now().Add(8*time.Second))
+				}
+			}
+		}
 		c.life.Lock()
+		if b.Cloud != nil && reply == nil && active() && c.parent != nil && c.parent.Err() == nil && ctx.Err() == nil {
+			if ack, ok := verified.terminal(*b.Cloud); ok {
+				c.committing = false
+				current, err := c.load()
+				if err != nil || current.Pending == nil || *current.Pending != *p || current.SessionID != b.SessionID || !sameCloud(current.Cloud, b.Cloud) {
+					return nil, "", unavailable()
+				}
+				current.Pending = nil
+				if c.stageReceipt(current, ack) != nil {
+					return nil, "", unavailable()
+				}
+				if _, err = c.clearCloud(ctx, current); err != nil {
+					return nil, "", err
+				}
+				return nil, "", changedBinding()
+			}
+		}
 	}
 	c.committing = false
 	if c.parent == nil || c.parent.Err() != nil || ctx.Err() != nil {
 		return nil, "", unavailable()
 	}
 	current, e := c.load()
-	if e != nil || current.Pending == nil || *current.Pending != *p || current.SessionID != b.SessionID || current.PairOwner != b.PairOwner {
+	if e != nil || current.Pending == nil || *current.Pending != *p || current.SessionID != b.SessionID || current.PairOwner != b.PairOwner || !sameCloud(current.Cloud, b.Cloud) {
 		return nil, "", unavailable()
 	}
 	// As in finishDirect, take life before the token-store lock. The final
@@ -294,7 +342,7 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 	if !authorized {
 		// Drop the complete candidate in one private write. A failed write leaves
 		// an inert pending record for the next recovery pass.
-		if config.WritePrivate(c.root, bindingFile, Binding{}) == nil {
+		if c.writeBinding(Binding{}) == nil {
 			c.lastOwner, c.lastFailure = "", ""
 			c.notify()
 			if c.synchronizeIndex(Binding{}) != nil {
@@ -311,9 +359,9 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 	if e != nil {
 		return nil, "", e
 	}
-	if rejected || reply == nil && !time.Now().Before(p.Expires) {
+	if rejected || reply == nil && !time.Now().Before(p.Expires) && b.Cloud == nil {
 		c.stop()
-		if config.WritePrivate(c.root, bindingFile, Binding{}) != nil {
+		if c.writeBinding(Binding{}) != nil {
 			return nil, "", unavailable()
 		}
 		c.lastFailure = "pairing_commit_rejected"
