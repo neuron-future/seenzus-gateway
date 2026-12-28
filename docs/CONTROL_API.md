@@ -125,6 +125,12 @@ The message is meant for the user and says “Please do this on the device or in
 | Authorize integrations and configure seenzus | `seenzus_gateway_connect_integration`, `seenzus_gateway_configure_connector` |
 | Remove an integration (operator only) | `seenzus_gateway_remove_integration` |
 
+Start or resume setup with `seenzus_gateway_get_status` and `{"section":"all"}`. Verify the target, managed engine, ready pool and absence of recovery. Only `access_mode=configurable` permits configuration. Treat `read_only` or an absent or unknown value as read-only. Never infer permissions from tool discovery or test a write.
+
+The `setup_state` field can be `not_ready`, `unknown`, `choose`, `resume`, `independent` or `bound`. Ask once about independent use or connecting seenzus only for `choose` with no prior intent. Record independent use with `seenzus_gateway_configure_connector` action `dismiss` and recheck `connector.setup_choice`. Read-only users can make this choice on the authenticated loopback dashboard and return to the chat. Explicit binding remains available. Action `unbind` hands off to that dashboard or the operator’s trusted terminal (`seenzus-gateway unbind --target local`, an alias for `connector unbind`). MCP does not perform removal.
+
+If control times out or the result is unknown, inspect current state and timestamp before reporting. Never automatically resend. On `manual_action_required` relay the refusal and stop.
+
 The first nine tools are available by default, subject to credential permissions. Removal requires the gateway operator's credential, `--allow-destructive` and explicit user confirmation for the selected account.
 
 Open the dashboard with `seenzus-gateway ui --open`, or use `seenzus-gateway ui` to print its URL. For a personal installation with the default listener, opening the loopback address establishes an operator session after the browser posts to `/api/web/local-bootstrap`. This trusts users and processes on the gateway machine. Linux system units, Windows services and NAS installations disable this bootstrap. Run `seenzus-gateway ui` as the machine operator using the service data directory to issue a short-lived link. Keep the listener private. If you publish it through a reverse proxy, configure `SEENZUS_GATEWAY_PUBLIC_URL=https://gateway.example` so that even requests forwarded to loopback require credentials. Non-loopback listeners require TLS.
