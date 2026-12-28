@@ -65,12 +65,10 @@ func (m *Manager) xiaomiLogin(ctx context.Context, s *session, in Input) error {
 			return nil
 		}
 		values := object{"eula": true}
-		names := map[string]string{"eula": "boolean"}
 		if expected == "auth_config" {
 			values = object{"cloud_server": region, "integration_language": s.req.Language, "oauth_redirect_url": "http://homeassistant.local:8123", "network_detect_config": false}
-			names = map[string]string{"cloud_server": "select", "integration_language": "select", "oauth_redirect_url": "select", "network_detect_config": "boolean"}
 		}
-		if !s.schemaExact || !matchesXiaomi(s.view.Fields, names) || !allowedFields(s.view.Fields, values) {
+		if !s.schemaExact || !matchesXiaomiLogin(expected, s.view.Fields) || !allowedFields(s.view.Fields, values) {
 			return nil
 		}
 		if err = m.flow(flow.ExpectedSchema(ctx, s.schemaHash), s, values); err != nil {
@@ -79,6 +77,43 @@ func (m *Manager) xiaomiLogin(ctx context.Context, s *session, in Input) error {
 	}
 	return nil
 }
+
+func matchesXiaomiLogin(step string, fields []Field) bool {
+	switch step {
+	case "eula":
+		return matchesXiaomi(fields, map[string]string{"eula": "boolean"})
+	case "auth_config":
+		return matchesXiaomi(fields, map[string]string{"cloud_server": "select", "integration_language": "select", "oauth_redirect_url": "select", "network_detect_config": "boolean"})
+	}
+	return false
+}
+
+// The two folded forms carry protocol defaults, not operator input. In
+// particular "false" matches skip_confirm=False and "en" matches client_id.
+// Only recognize typed defaults on the consented, pre-OAuth login schema.
+func (s *session) xiaomiLoginDefault(fields []Field, f Field, value any) bool {
+	if !s.xiaomiConsent || s.req.Domain != "xiaomi_home" || s.req.Kind != "integration" || s.req.Operation != "connect" ||
+		s.oauthEpoch != 0 || s.remote == nil || s.remote.submitted || !s.schemaExact || !matchesXiaomiLogin(s.step, fields) ||
+		f.secret || !f.Required || f.Multiple || f.Default == nil || f.Default != value {
+		return false
+	}
+	prefix := "config.step." + s.step + "."
+	if s.privateRemoteText(prefix+"data."+f.Name, "") || s.privateRemoteText(prefix+"data_description."+f.Name, "") {
+		return false
+	}
+	switch f.Name {
+	case "eula", "network_detect_config":
+		return value == false
+	case "integration_language":
+		// HA selects the default from Xiaomi's supported UI languages.
+		switch value {
+		case "de", "en", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hans", "zh-Hant":
+			return true
+		}
+	}
+	return false
+}
+
 func matchesXiaomi(fs []Field, names map[string]string) bool {
 	if len(fs) != len(names) {
 		return false

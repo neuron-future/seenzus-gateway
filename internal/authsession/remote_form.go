@@ -541,7 +541,11 @@ func (s *session) rememberPresets(rows []object, view View) bool {
 			continue
 		}
 		row := rows[i]
-		for _, raw := range []any{row["default"], row["suggested_value"], mapAt(row["description"])["suggested_value"]} {
+		preset := row["default"]
+		if s.xiaomiLoginDefault(view.Fields, f, preset) {
+			preset = nil
+		}
+		for _, raw := range []any{preset, row["suggested_value"], mapAt(row["description"])["suggested_value"]} {
 			items, ok := raw.([]any)
 			if !ok {
 				items = []any{raw}
