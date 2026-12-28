@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -172,6 +173,11 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		}
 		s.commands[id] = attempt
 		s.mu.Unlock()
+		if s.binding.Cloud != nil {
+			ctx = engine.WithServiceGuard(ctx, func() bool {
+				return s.leaseLive(g) && s.active()
+			})
+		}
 		result, err := target.execute(ctx)
 		// Only the POST response can attribute an event. A later GET can
 		// confirm current state but may already reflect a physical switch.

@@ -1220,9 +1220,9 @@ try {
         localStorage.setItem(key, "en");
         window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
       });
-      await page.getByText(/The cloud source was not removed/).waitFor();
+      await page.getByText(/Cloud deletion was not synced/).waitFor();
       await click("Confirm local removal");
-      await page.getByText(/The cloud source was not removed/).waitFor();
+      await page.getByText(/Cloud deletion was not synced/).waitFor();
       await page.getByRole("button", { name: "Connect seenzus", exact: true }).waitFor();
       await click("Switch to Chinese");
       assert.ok(!paired);

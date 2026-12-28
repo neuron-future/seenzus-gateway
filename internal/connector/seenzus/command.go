@@ -106,6 +106,7 @@ func digest(v any) string {
 
 type response struct {
 	outcome
+	checkBinding      bool
 	states            []pool.Entity
 	stateGeneration   uint64
 	fullSnapshotReady bool
@@ -160,8 +161,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 			!generationID.MatchString(str(req.Body["operationId"])) {
 			return denied(409, "Binding unavailable")
 		}
-		c.wakeBinding(b)
-		return response{outcome: outcome{Status: 202}}
+		return response{outcome: outcome{Status: 202}, checkBinding: true}
 	}
 	if strings.HasPrefix(req.Path, gatewayPrefix) {
 		return c.manage(ctx, b, req)

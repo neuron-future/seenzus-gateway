@@ -34,6 +34,17 @@ func readRecordFile(root string) (bindingRecord, error) {
 	return rec, nil
 }
 
+// Require a durable directory entry before acting on any recovered intent.
+// A successful read alone cannot distinguish a durable rename from one
+// whose directory sync failed. This also covers restarts after that error.
+// Caller holds life across the read and barrier.
+func (c *Connector) syncBindingRecord() error {
+	if c.cloud.barrier != nil {
+		return c.cloud.barrier(c.root)
+	}
+	return config.SyncPrivate(c.root)
+}
+
 // Caller holds life. Always read the latest outbox before replacing Binding.
 func (c *Connector) writeBinding(b Binding) error {
 	rec, err := readRecordFile(c.root)
@@ -71,7 +82,7 @@ func PreserveCloudBinding(root, staging string) error {
 func (a unbindReceipt) validFor(g *cloudBinding) bool {
 	return g != nil && a.ID == g.ID && a.API == g.API && a.Operation != g.ID &&
 		generationID.MatchString(a.Operation) && (g.Operation == "" || a.Operation == g.Operation) &&
-		!a.Expires.IsZero() && bearerValue.MatchString(a.Proof) && a.Proof != g.Proof
+		(a.Proof == "" && a.Expires.IsZero() || !a.Expires.IsZero() && bearerValue.MatchString(a.Proof) && a.Proof != g.Proof)
 }
 
 func (c *Connector) stageReceipt(b Binding, ack unbindReceipt) error {
@@ -81,18 +92,24 @@ func (c *Connector) stageReceipt(b Binding, ack unbindReceipt) error {
 	}
 	b.Retiring = true
 	b.Cloud.Operation = ack.Operation
+	b.Cloud.NoAck = ack.Proof == ""
 	rec.Binding = b
-	rec.Receipts = append(rec.Receipts, ack)
+	if !b.Cloud.NoAck {
+		rec.Receipts = append(rec.Receipts, ack)
+	}
 	return config.WritePrivate(c.root, bindingFile, rec)
 }
 
 func (c *Connector) staged(b Binding) (bool, error) {
+	if b.Cloud.NoAck {
+		return true, nil
+	}
 	rec, err := readRecordFile(c.root)
 	if err != nil {
 		return false, err
 	}
 	for _, a := range rec.Receipts {
-		if a.Operation == b.Cloud.Operation && a.validFor(b.Cloud) {
+		if a.Proof != "" && a.Operation == b.Cloud.Operation && a.validFor(b.Cloud) {
 			return true, nil
 		}
 	}
@@ -104,6 +121,9 @@ func (c *Connector) staged(b Binding) (bool, error) {
 func (c *Connector) sendReceipts(ctx context.Context) {
 	c.life.Lock()
 	rec, err := readRecordFile(c.root)
+	if err == nil && len(rec.Receipts) != 0 {
+		err = c.syncBindingRecord()
+	}
 	c.life.Unlock()
 	if err != nil {
 		return

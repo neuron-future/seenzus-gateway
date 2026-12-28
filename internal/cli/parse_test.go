@@ -61,7 +61,7 @@ func TestConnectorForceUnbind(t *testing.T) {
 func TestCloudUnbindConfirmationAndLanguage(t *testing.T) {
 	for lang, want := range map[string][]string{
 		"zh-Hans": {"删除 seenzus 云端数据源", "委托已撤销", "云端数据源尚未同步删除，请稍后在 seenzus App 中手动移除"},
-		"en":      {"Remove this source", "delegation was revoked", "Remove it manually in the seenzus app later"},
+		"en":      {"Remove this source", "delegation was revoked", "Cloud deletion was not synced"},
 	} {
 		t.Run(lang, func(t *testing.T) {
 			root := t.TempDir()

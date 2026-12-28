@@ -11,6 +11,7 @@ import (
 // life protects the scheduler. Callbacks only enqueue a hint, never join
 // a worker, touch disk or choose an endpoint.
 type cloudSync struct {
+	barrier        func(string) error // optional fault injection for private directory sync
 	wake           chan string
 	ack            chan struct{}
 	busy           bool
@@ -116,6 +117,9 @@ func (c *Connector) requestCloudUnbind(ctx context.Context, b Binding, args obje
 // Only the initial request can send immediately. All ambiguous outcomes,
 // including a crash between persisting Request and sending, query first.
 func (c *Connector) syncCloud(ctx context.Context, b Binding, initial, force bool) (any, error) {
+	if c.syncBindingRecord() != nil {
+		return nil, unavailable()
+	}
 	c.cloud.busy = true
 	defer func() { c.cloud.busy = false }()
 	g := *b.Cloud

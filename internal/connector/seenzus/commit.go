@@ -247,6 +247,9 @@ func minTime(a, b time.Time) time.Time {
 // life is held on entry and exit. Re-read the private record before applying
 // any remote answer so a late response cannot overwrite restored state.
 func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, error) {
+	if c.syncBindingRecord() != nil {
+		return nil, "", unavailable()
+	}
 	p := b.Pending
 	c.committing = true
 	// The browser grants authority only for the lifetime of its claimed window.
@@ -289,6 +292,11 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 					// its result, even if the preparation window has closed.
 					reply, _ = c.attemptCommit(attempt, b, time.Now().Add(8*time.Second))
 				}
+			} else if verified.code == 401 && !time.Now().Before(p.Expires) {
+				// Prepared generations cannot authenticate binding-status.
+				// Only the original session ledger can distinguish an expired
+				// preparation from a committed request whose reply was lost.
+				reply, rejected = c.attemptCommit(attempt, b, time.Now().Add(8*time.Second))
 			}
 		}
 		c.life.Lock()
@@ -336,7 +344,9 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 		out, err = c.storeBinding(b, current)
 		return err
 	})
-	if browser && (!authorized || rejected || reply != nil && e == nil || !time.Now().Before(p.Expires)) {
+	// An ambiguous v1 ledger result must not invalidate a still-live
+	// administrator window just because the preparation lease expired.
+	if browser && (!authorized || rejected || reply != nil && e == nil || b.Cloud == nil && !time.Now().Before(p.Expires)) {
 		c.browserCommitID, c.browserWindow = "", nil
 	}
 	if !authorized {

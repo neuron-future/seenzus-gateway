@@ -855,6 +855,11 @@ func (c *Connector) sessionWithOptions(parent context.Context, b Binding, opts *
 						return
 					}
 					item.ack()
+					// Reconciliation may stop this session immediately. Wait
+					// for the QoS 1 result before waking the reconciler.
+					if r.checkBinding {
+						c.wakeBinding(b)
+					}
 					if r.fullSnapshotReady && r.Status == 200 {
 						r.fullSnapshot.capturedSeq = seq
 						r.fullSnapshot.hasSeq = true

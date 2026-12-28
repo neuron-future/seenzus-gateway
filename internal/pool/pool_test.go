@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 type fakeEngine struct {
@@ -337,6 +340,61 @@ func TestRefuseLiveRegistryDriftBeforeDispatch(t *testing.T) {
 			if err == nil || f.posts != 0 {
 				t.Fatal("dispatched after ownership or eligibility changed", which)
 			}
+		})
+	}
+}
+
+type delayedControlRead struct {
+	*fakeEngine
+	delay time.Duration
+	reads int
+}
+
+func (f *delayedControlRead) REST(ctx context.Context, method, path string, body any) (any, error) {
+	if method == "GET" {
+		f.reads++
+		time.Sleep(f.delay)
+	}
+	return f.fakeEngine.REST(ctx, method, path, body)
+}
+
+func TestServiceGuardAfterReservationAndRead(t *testing.T) {
+	for _, mode := range []string{"lock", "live read", "valid"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, f := fixturePool()
+				slow := &delayedControlRead{fakeEngine: f}
+				p.engine = slow
+				run, err := p.PrepareControl("switch", "turn_on", object{"entity_id": "switch.first"}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				release, err := p.lockTargets(t.Context(), []string{"switch.first"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "live read" {
+					slow.delay = 2 * time.Second
+				}
+				until := time.Now().Add(time.Second)
+				// Simulate a wall deadline while the context is still valid.
+				ctx := engine.WithServiceGuard(t.Context(), func() bool { return time.Now().Before(until) })
+				done := make(chan error, 1)
+				go func() { _, err := run(ctx); done <- err }()
+				synctest.Wait()
+				if mode == "lock" {
+					time.Sleep(2 * time.Second)
+				}
+				release()
+				err = <-done
+				if mode == "valid" {
+					if err != nil || f.posts != 1 {
+						t.Fatal("valid control rejected")
+					}
+				} else if err != context.Canceled || slow.reads != 1 || f.posts != 0 || ctx.Err() != nil {
+					t.Fatal("expired control reached service", err, slow.reads, f.posts)
+				}
+			})
 		})
 	}
 }

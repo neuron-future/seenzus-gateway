@@ -79,6 +79,22 @@ func (c *Client) credentials() (string, error) {
 	// Do not cache a disk read over a concurrently refreshed session.
 	return s.Token, nil
 }
+
+type serviceGuardKey struct{}
+
+// WithServiceGuard attaches a revocable precondition to a single control.
+// It may be checked repeatedly, including after blocking preparation work.
+func WithServiceGuard(ctx context.Context, live func() bool) context.Context {
+	return context.WithValue(ctx, serviceGuardKey{}, live)
+}
+
+func CheckServiceGuard(ctx context.Context) error {
+	if live, ok := ctx.Value(serviceGuardKey{}).(func() bool); ok && (live == nil || !live()) {
+		return context.Canceled
+	}
+	return ctx.Err()
+}
+
 func (c *Client) REST(ctx context.Context, method, path string, body any) (any, error) {
 	token, err := c.credentials()
 	if err != nil {
@@ -115,6 +131,13 @@ func (c *Client) request(ctx context.Context, method, path string, body any, tok
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	// Reading credentials and encoding the service request can outlive
+	// a lease even after the pool verified the target and its current state.
+	if method == http.MethodPost && strings.HasPrefix(path, "/api/services/") {
+		if err := CheckServiceGuard(ctx); err != nil {
+			return nil, err
+		}
 	}
 	res, err := c.http.Do(req)
 	if err != nil {

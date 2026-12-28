@@ -14,7 +14,7 @@ import (
 func unbind(ctx context.Context, root string, v invocation, in io.Reader, progress io.Writer, interactive bool) (control.Envelope, int) {
 	lang, _ := config.EngineLanguage(root)
 	zh := lang == "zh-Hans"
-	warning := "The cloud source was not removed. Remove it manually in the seenzus app later."
+	warning := "Cloud deletion was not synced. The source may still appear in seenzus. Check the app and remove it manually if needed."
 	if zh {
 		warning = "云端数据源尚未同步删除，请稍后在 seenzus App 中手动移除。"
 	}

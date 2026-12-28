@@ -9,14 +9,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/eclipse/paho.mqtt.golang/packets"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
@@ -431,6 +434,202 @@ func TestCloudExpiredCommitReplayAfterProof(t *testing.T) {
 	}
 }
 
+func TestCloudTerminalAfterReceiptWindow(t *testing.T) {
+	for _, mode := range []string{"absent", "expired", "restart", "malformed", "partial", "null", "wrong-state", "410"} {
+		t.Run(mode, func(t *testing.T) {
+			f := cloudTest(t, func(f *unbindFixture, action string, _ object) (int, object) {
+				if action != "binding-status" || mode == "restart" {
+					t.Error("unexpected callback")
+				}
+				out := f.result("unbound")
+				switch mode {
+				case "expired":
+					out["ackExpiresAt"] = time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
+				case "malformed":
+					out["ackExpiresAt"] = "invalid"
+				case "partial":
+					delete(out, "ackProof")
+				case "null":
+					out["ackExpiresAt"], out["ackProof"] = nil, nil
+				default:
+					delete(out, "ackProof")
+					delete(out, "ackExpiresAt")
+					if mode == "wrong-state" {
+						out["state"] = "active"
+					}
+					if mode == "410" {
+						return 410, out
+					}
+				}
+				return 200, out
+			})
+			if mode == "restart" {
+				out := f.result("superseded")
+				delete(out, "ackProof")
+				delete(out, "ackExpiresAt")
+				row, ok := (bindingAnswer{code: 200, body: out}).terminal(*f.b.Cloud)
+				if !ok || f.c.stageReceipt(f.b, row) != nil {
+					t.Fatal("missing durable terminal")
+				}
+				f.c = New(f.c.root, nil)
+			}
+			f.tick(t)
+			f.c.sendReceipts(t.Context())
+			rec, err := readRecordFile(f.c.root)
+			if err != nil || len(rec.Receipts) != 0 || f.acks.Load() != 0 {
+				t.Fatal("unexpected ACK")
+			}
+			if mode == "absent" || mode == "expired" || mode == "restart" {
+				checkUnbound(t, f.c)
+			} else if rec.Cloud == nil || rec.Retiring {
+				t.Fatal("cleared on incomplete authority")
+			}
+		})
+	}
+}
+
+func TestCloudExpiredPreparationLedger(t *testing.T) {
+	for _, mode := range []string{"abandoned", "committed", "unknown", "ordinary-410"} {
+		t.Run(mode, func(t *testing.T) {
+			var checks, commit atomic.Int32
+			token := uuid()
+			f := cloudTest(t, func(f *unbindFixture, action string, body object) (int, object) {
+				if action == "binding-status" {
+					checks.Add(1)
+					return 401, object{"ok": false, "error": "invalid_proof"}
+				}
+				if action != "commit" || checks.Load() != 1 || body["sessionId"] != "wps_candidate" || body["commitToken"] != token {
+					t.Error("unexpected replay")
+				}
+				commit.Add(1)
+				switch mode {
+				case "committed":
+					return 200, object{"ok": true, "state": "committed", "sessionId": "wps_candidate", "bindingId": f.b.Cloud.ID, "sourceId": "saved"}
+				case "abandoned":
+					return 410, object{"ok": false, "error": "pairing_commit_rejected", "state": "abandoned"}
+				case "ordinary-410":
+					return 410, object{"ok": false, "error": "result_expired"}
+				default:
+					return 404, object{"ok": false, "error": "pairing_commit_not_found"}
+				}
+			})
+			c := f.c
+			b := f.b
+			b.SourceID, b.PairOwner, b.SessionID = "", "local-admin", "wps_candidate"
+			b.Pending = &pendingCommit{Owner: b.PairOwner, API: b.Cloud.API, Expires: time.Now().Add(-time.Minute), Token: token}
+			if mode == "unknown" {
+				b.Pending.RequestID = fixtureHex(32)
+				c.browserCommitID, c.browserWindow = b.SessionID, t.Context()
+			}
+			if err := c.writeBinding(b); err != nil {
+				t.Fatal(err)
+			}
+			b, err := c.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.parent = t.Context()
+			c.life.Lock()
+			_, _, err = c.resumeCommit(t.Context(), b)
+			c.stop()
+			c.parent = nil
+			c.life.Unlock()
+			got, loadErr := c.load()
+			if loadErr != nil || commit.Load() != 1 {
+				t.Fatal("did not consult original ledger")
+			}
+			switch mode {
+			case "abandoned":
+				if err == nil || got != (Binding{}) {
+					t.Fatal("expired candidate stuck")
+				}
+				if _, err = c.Do(t.Context(), "bind", object{"manual": true, "broker": b.Broker, "bridge_id": "replacement"}); err != nil {
+					t.Fatal("cannot pair again", err)
+				}
+			case "committed":
+				if err != nil || got.Pending != nil || got.Cloud == nil || got.Cloud.ID != b.Cloud.ID || got.SourceID != "saved" {
+					t.Fatal("lost committed binding")
+				}
+			default:
+				if got.Pending == nil || got.Pending.Token != token || mode == "unknown" && c.browserWindow == nil {
+					t.Fatal("unknown outcome discarded")
+				}
+			}
+		})
+	}
+}
+
+func TestCloudVisibleButUnsyncedRecord(t *testing.T) {
+	for _, mode := range []string{"commit", "unbind", "ack"} {
+		t.Run(mode, func(t *testing.T) {
+			var requests atomic.Int32
+			f := cloudTest(t, func(f *unbindFixture, action string, body object) (int, object) {
+				requests.Add(1)
+				switch action {
+				case "commit":
+					return 200, object{"ok": true, "state": "committed", "sessionId": "wps_visible", "bindingId": f.b.Cloud.ID, "sourceId": "saved"}
+				case "binding-status":
+					return 200, object{"ok": true, "bindingId": f.b.Cloud.ID, "state": "active", "operationState": "not_accepted", "requestOperationId": body["operationId"]}
+				case "unbind":
+					return 200, f.result("unbound")
+				default:
+					return 200, f.result("cleared")
+				}
+			})
+			rec := bindingRecord{Binding: f.b}
+			switch mode {
+			case "commit":
+				rec.PairOwner, rec.SessionID = "local-admin", "wps_visible"
+				rec.Pending = &pendingCommit{Owner: rec.PairOwner, API: rec.Cloud.API, Expires: time.Now().Add(time.Minute), Token: uuid()}
+			case "unbind":
+				rec.Cloud.Request = uuid()
+			case "ack":
+				a, valid := (bindingAnswer{code: 200, body: f.result("unbound")}).terminal(*f.b.Cloud)
+				if !valid {
+					t.Fatal("invalid fixture")
+				}
+				rec = bindingRecord{Receipts: []unbindReceipt{a}}
+			}
+			// Recreate the visible post-rename state in a fresh connector.
+			// The publication directory remains unable to sync.
+			if err := config.WritePrivate(f.c.root, bindingFile, rec); err != nil {
+				t.Fatal(err)
+			}
+			c := New(f.c.root, pool.New(nil))
+			var barriers int
+			c.cloud.barrier = func(string) error { barriers++; return errors.New("sync failed") }
+			run := func() {
+				switch mode {
+				case "commit":
+					c.life.Lock()
+					c.parent = t.Context()
+					b, err := c.load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _, _ = c.resumeCommit(t.Context(), b)
+					c.stop()
+					c.life.Unlock()
+				case "unbind":
+					c.reconcile(t.Context(), "")
+				case "ack":
+					c.sendReceipts(t.Context())
+				}
+			}
+			run()
+			run()
+			if barriers < 2 || requests.Load() != 0 {
+				t.Fatal("network request escaped a failed sync barrier")
+			}
+			c.cloud.barrier = nil
+			run()
+			if requests.Load() == 0 || mode == "unbind" && f.calls.Load() != 1 || mode == "ack" && f.acks.Load() != 1 {
+				t.Fatal("did not recover after successful sync")
+			}
+		})
+	}
+}
+
 func TestCloudDeletionRecovery(t *testing.T) {
 	for _, mode := range []string{"startup", "staged", "expired", "superseded", "lost-response"} {
 		t.Run(mode, func(t *testing.T) {
@@ -516,14 +715,14 @@ func TestCloudHintAndStaleTerminal(t *testing.T) {
 		}
 		raw, _ := json.Marshal(object{"msgId": "hint", "method": "POST", "path": bindingChangedPath, "body": object{"type": "binding_changed", "bindingId": id, "operationId": f.op}})
 		_, got := c.handleCommand(t.Context(), f.b, incoming{id: "hint", payload: raw, retained: tc.retained})
-		if got.Status != tc.want || len(c.cloud.wake) != map[bool]int{true: 1}[tc.want == 202] {
+		if got.Status != tc.want || got.checkBinding != (tc.want == 202) || len(c.cloud.wake) != 0 {
 			t.Fatal("unexpected wake result", got.Status)
 		}
 	}
 	if b, _ := c.load(); b.Cloud == nil {
 		t.Fatal("hint alone removed binding")
 	}
-	c.reconcile(t.Context(), <-c.cloud.wake)
+	c.reconcile(t.Context(), f.b.Cloud.ID)
 	checkUnbound(t, c)
 	for _, key := range []string{"ok", "bindingId", "operationId", "sourceDetached", "credentialsRevoked", "ackExpiresAt", "ackProof"} {
 		out := f.result("unbound")
@@ -532,6 +731,52 @@ func TestCloudHintAndStaleTerminal(t *testing.T) {
 			t.Fatal("missing", key)
 		}
 	}
+}
+
+func TestCloudHintMQTTResultBeforeWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire, broker := net.Pipe()
+		defer wire.Close()
+		defer broker.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := &Connector{pool: &syncFixturePool{changed: make(chan struct{})}, cloud: cloudSync{wake: make(chan string, 1)}}
+		b := Binding{Broker: "wss://localhost/mqtt", TopicRoot: "fixture", BridgeID: "pipe", Cloud: &cloudBinding{ID: uuid()}}
+		opts := clientOptions(b).SetCustomOpenConnectionFn(func(*url.URL, mqtt.ClientOptions) (net.Conn, error) { return wire, nil })
+		go c.sessionWithOptions(ctx, b, opts, mqtt.NewClient)
+		serveStartup(t, broker)
+		synctest.Wait()
+		if len(c.cloud.wake) != 1 || <-c.cloud.wake != b.Cloud.ID {
+			t.Fatal("missing startup check")
+		}
+		msg := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+		msg.Qos, msg.MessageID, msg.TopicName = 1, 42, routes(b).path("command/hint")
+		msg.Payload, _ = json.Marshal(object{"method": "POST", "path": bindingChangedPath, "msgId": "hint", "body": object{"type": "binding_changed", "bindingId": b.Cloud.ID, "operationId": uuid()}})
+		if err := msg.Write(broker); err != nil {
+			t.Fatal(err)
+		}
+		packet, err := packets.ReadPacket(broker)
+		result, ok := packet.(*packets.PublishPacket)
+		var body object
+		if err != nil || !ok || result.TopicName != routes(b).path("result/hint") || result.Retain || result.Qos != 1 ||
+			json.Unmarshal(result.Payload, &body) != nil || body["msgId"] != "hint" || body["status"] != float64(202) || body["success"] != true {
+			t.Fatal("missing MQTT 202 result")
+		}
+		synctest.Wait()
+		if len(c.cloud.wake) != 0 {
+			t.Fatal("woke before result PUBACK")
+		}
+		ackPipe(t, broker, result)
+		packet, err = packets.ReadPacket(broker)
+		ack, ok := packet.(*packets.PubackPacket)
+		if err != nil || !ok || ack.MessageID != msg.MessageID {
+			t.Fatal("missing command PUBACK")
+		}
+		synctest.Wait()
+		if len(c.cloud.wake) != 1 || <-c.cloud.wake != b.Cloud.ID {
+			t.Fatal("missing post-result check")
+		}
+	})
 }
 
 func TestCloudDeferredCommitAndNegotiation(t *testing.T) {

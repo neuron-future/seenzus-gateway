@@ -1,6 +1,7 @@
 package seenzus
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 func TestGrantClockBounds(t *testing.T) {
@@ -61,6 +64,41 @@ func TestGrantClockBounds(t *testing.T) {
 			w := leaseWindow{remaining: 10 * time.Second}
 			if w.within(tc.mono, tc.wall) != tc.live || !tc.live && w.within(time.Second, time.Second) {
 				t.Fatal("unsafe clock accepted")
+			}
+		})
+	}
+}
+
+func TestGrantGuardAtDispatch(t *testing.T) {
+	for _, mode := range []string{"expired", "inactive", "valid"} {
+		t.Run(mode, func(t *testing.T) {
+			client := newLocalClient(t)
+			client.binding.Cloud = &cloudBinding{ID: uuid()}
+			g := client.grants[str(client.body["grantId"])]
+			g.window = &leaseWindow{anchor: time.Now(), remaining: time.Minute}
+			var checked bool
+			for action, target := range g.targets {
+				run := target.execute
+				target.execute = func(ctx context.Context) (any, error) {
+					// This happens after the connector's last pre-execution check.
+					checked = true
+					switch mode {
+					case "expired":
+						g.window.anchor = g.window.anchor.Add(-time.Minute)
+					case "inactive":
+						client.connector.pending.Store(true)
+					}
+					if err := engine.CheckServiceGuard(ctx); err != nil {
+						return nil, err
+					}
+					return run(ctx)
+				}
+				g.targets[action] = target
+			}
+			client.send(client.controlRequest())
+			if !checked || mode == "valid" && client.pool.calls.Load() != 1 ||
+				mode != "valid" && client.pool.calls.Load() != 0 || mode == "expired" && len(client.grants) != 0 {
+				t.Fatal("guard missing at dispatch")
 			}
 		})
 	}
