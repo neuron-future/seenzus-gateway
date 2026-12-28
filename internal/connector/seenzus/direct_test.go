@@ -201,7 +201,7 @@ func TestDirectExpiryCancelAndNoInterface(t *testing.T) {
 		t.Fatal("cancelled listener stayed open")
 	}
 	issued = lanTicket(t, c, ctx)
-	if _, e = c.Do(ctx, "unbind", nil); e != nil {
+	if _, e = c.Do(ctx, "unbind", object{"yes": true}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = submitClaim(t, issued, "/api/pair/claim", testPayload(issued["claim_token"])); e == nil {

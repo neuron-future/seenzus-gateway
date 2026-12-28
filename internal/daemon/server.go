@@ -355,7 +355,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 	case "connector":
 		if cmd.Action == "unbind" {
 			// Validate has checked the command envelope. Only pass connector options.
-			options := map[string]any{"force": control.Bool(args, "force")}
+			options := map[string]any{"force": control.Bool(args, "force"), "yes": control.Bool(args, "yes")}
 			for _, key := range []string{"bridge_id", "binding_id"} {
 				if id, ok := args[key]; ok {
 					options[key] = id

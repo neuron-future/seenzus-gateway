@@ -89,6 +89,9 @@ func parse(argv []string, in io.Reader) (invocation, error) {
 	pos = pos[1:]
 	switch action {
 	case "unbind":
+		if v.target != "local" {
+			return v, usage("The unbind shortcut requires --target local.")
+		}
 		group = "connector"
 	case "gateway", "update", "agent", "device", "integration", "service", "connector", "target", "backup", "mcp", "auth":
 		group = action

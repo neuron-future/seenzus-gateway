@@ -485,7 +485,7 @@ func TestV2RealBroker(t *testing.T) {
 		if !ok || len(rows) != 1 || obj(rows[0])["state"] != value {
 			t.Fatal("readback")
 		}
-		if _, err = c.Do(ctx, "unbind", nil); err != nil {
+		if _, err = c.Do(ctx, "unbind", object{"yes": true}); err != nil {
 			t.Fatal(err)
 		}
 		next("catalog", "deviceCount", nil)

@@ -376,6 +376,9 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 			return c.requestCloudUnbind(ctx, b, args)
 		}
 		force := control.Bool(args, "force")
+		if !force && !control.Bool(args, "yes") {
+			return nil, config.NewError(3, "confirmation_required", "Confirm removal of the legacy binding before unbinding.")
+		}
 		// Pin the cleanup scope before stopping publishers. A retry must
 		// never widen a local-only retirement back to broker cleanup.
 		if b.Broker != "" && (!b.Retiring || force && !b.RetireLocalOnly) {

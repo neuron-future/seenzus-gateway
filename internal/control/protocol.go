@@ -121,7 +121,7 @@ var bindingID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func ValidUnbindOption(key string, value any) bool {
 	switch key {
-	case "force":
+	case "force", "yes":
 		_, ok := value.(bool)
 		return ok
 	case "bridge_id":
@@ -141,7 +141,7 @@ func (cmd Command) Validate(args map[string]any) error {
 			if key == "kind" && value == "seenzus" || ValidUnbindOption(key, value) {
 				continue
 			}
-			if _, ok := value.(bool); !ok || (key != "yes" && key != "dry_run") {
+			if _, ok := value.(bool); !ok || key != "dry_run" {
 				return config.NewError(2, "invalid_request", "Invalid connector unbind arguments.")
 			}
 		}

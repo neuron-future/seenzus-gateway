@@ -15,7 +15,7 @@ import (
 )
 
 func TestUnbindAliasUsesConnectorChecks(t *testing.T) {
-	for _, flags := range []string{"--target local", "--dry-run", "--target local --force --yes"} {
+	for _, flags := range []string{"--target local", "--target local --dry-run", "--target local --force --yes"} {
 		cmd := "unbind " + flags
 		alias, err := parse(strings.Fields(cmd), nil)
 		canonical, wantErr := parse(strings.Fields("connector "+cmd), nil)
@@ -23,8 +23,10 @@ func TestUnbindAliasUsesConnectorChecks(t *testing.T) {
 			t.Fatal(cmd, err, wantErr)
 		}
 	}
-	if _, err := parse(strings.Fields("device unbind"), nil); err == nil {
-		t.Fatal("unexpected alias outside top level")
+	for _, bad := range []string{"device unbind", "unbind", "unbind --yes", "unbind --dry-run", "unbind --target remote --yes"} {
+		if _, err := parse(strings.Fields(bad), nil); err == nil {
+			t.Fatal("unsafe shortcut", bad)
+		}
 	}
 }
 
@@ -124,6 +126,39 @@ func TestCLIControlResponseLost(t *testing.T) {
 				t.Fatal(res.Error)
 			}
 		})
+	}
+}
+
+func TestLegacyUnbindRequiresConsent(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/connector/status" {
+			io.WriteString(w, `{"ok":true,"data":{"bound":true,"bridge_id":"fixture"}}`)
+			return
+		}
+		var args map[string]any
+		if r.URL.Path != "/v1/connector/unbind" || json.NewDecoder(r.Body).Decode(&args) != nil || args["yes"] != true || args["bridge_id"] != "fixture" {
+			t.Error("missing confirmation")
+		}
+		writes.Add(1)
+		io.WriteString(w, `{"ok":true,"data":{"bound":false}}`)
+	}))
+	defer server.Close()
+	if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for i, cmd := range []string{"unbind --target local", "connector unbind --target local", "unbind --target local --yes"} {
+		v, err := parse(strings.Fields(cmd), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, exit := execute(t.Context(), v, strings.NewReader(""), io.Discard, i == 1)
+		if i < 2 && (exit != 3 || res.Error.Code != "confirmation_required" || writes.Load() != 0) || i == 2 && (exit != 0 || writes.Load() != 1) {
+			t.Fatal(cmd, res.Error, writes.Load())
+		}
 	}
 }
 
