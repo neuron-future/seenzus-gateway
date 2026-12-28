@@ -330,10 +330,8 @@ func commandResult(v any, e error, deviceWrite bool) Object {
 	var obj Object
 	if e != nil {
 		env, exit := control.Result(nil, e)
-		// Preserve the original error. A dropped reply does not establish
-		// whether the device acted, so never suggest retrying the write.
-		if deviceWrite && (exit == 4 || env.Error.Code == "operation_failed") {
-			env.Error.Suggestion = control.UnconfirmedControl
+		if deviceWrite {
+			env.ProtectDeviceWrite(exit)
 		}
 		obj = Object{"error": env.Error}
 	} else {

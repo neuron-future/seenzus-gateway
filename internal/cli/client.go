@@ -80,6 +80,14 @@ func remoteEndpoint(root, requested string, t config.Targets) (endpoint, error) 
 }
 
 func (ep endpoint) request(ctx context.Context, cmd control.Command, args map[string]any, ro bool) (control.Envelope, int) {
+	result, exit := ep.sendRequest(ctx, cmd, args, ro)
+	if cmd.DeviceWrite(args) {
+		result.ProtectDeviceWrite(exit)
+	}
+	return result, exit
+}
+
+func (ep endpoint) sendRequest(ctx context.Context, cmd control.Command, args map[string]any, ro bool) (control.Envelope, int) {
 	b, e := json.Marshal(args)
 	if e != nil {
 		return control.Failure(2, "json", "Invalid request data.")

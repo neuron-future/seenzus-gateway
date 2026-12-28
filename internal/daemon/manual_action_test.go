@@ -21,9 +21,10 @@ import (
 
 // deviceEngine answers the engine API for a few devices and applies commands.
 type deviceEngine struct {
-	mu     sync.Mutex
-	states map[string]string
-	posts  []string
+	mu        sync.Mutex
+	states    map[string]string
+	posts     []string
+	loseReply bool
 }
 
 func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +77,9 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.states[id] = next
 			}
 		}
+		if e.loseReply {
+			panic(http.ErrAbortHandler)
+		}
 	} else if id, ok := strings.CutPrefix(r.URL.Path, "/api/states/"); ok {
 		out = wire{"entity_id": id, "state": e.states[id], "attributes": wire{"friendly_name": id}}
 	} else if r.URL.Path == "/api/states" {
@@ -127,6 +131,27 @@ func deviceFixture(t *testing.T, fake *deviceEngine) (*Server, config.Auth) {
 		case <-changed:
 		case <-time.After(time.Until(until)):
 			t.Fatal("device pool never became ready")
+		}
+	}
+}
+
+func TestControlResponseLost(t *testing.T) {
+	fake := &deviceEngine{states: map[string]string{"switch.lamp": "off"}, loseReply: true}
+	s, a := deviceFixture(t, fake)
+	web := webReader(t, s, a.Admin)
+	for i, route := range []string{"http", "mcp", "web"} {
+		args := map[string]any{"id": "lamp", "service": "switch.turn_on"}
+		r := entryReq(localOrigin, "/v1/device/call", args, false)
+		if route == "mcp" {
+			r = entryReq(localOrigin, "/mcp", map[string]any{"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": map[string]any{"name": "seenzus_gateway_control_device", "arguments": args}}, false)
+		}
+		r.Header.Set("Authorization", "Bearer "+a.Admin)
+		if route == "web" {
+			r = web("command", map[string]any{"group": "device", "action": "call", "args": args})
+		}
+		body := entryResponse(s, r).Body.String()
+		if !strings.Contains(body, "engine_unavailable") || !strings.Contains(body, "Never automatically retry") || strings.Contains(body, "retry when") || strings.Count(fake.sent(), "switch/turn_on") != i+1 {
+			t.Fatal(route, body, fake.sent())
 		}
 	}
 }

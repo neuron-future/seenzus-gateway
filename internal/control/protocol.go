@@ -26,6 +26,26 @@ type Envelope struct {
 
 const UnconfirmedControl = "The action may already have taken effect. Read the current device state and timestamp first. Never automatically retry or resend the command."
 
+// ProtectDeviceWrite applies only to an actual device call, including
+// transport failures and replies from an older daemon. Preserve the code.
+func (env *Envelope) ProtectDeviceWrite(exit int) {
+	if env.Error == nil || env.Error.Code == pool.ManualCode {
+		return
+	}
+	switch env.Error.Code {
+	case "engine_unavailable", "unavailable", "timeout", "readback_timeout", "control_outcome_unknown", "outcome_unknown", "operation_failed":
+		env.Error.Suggestion = UnconfirmedControl
+	default:
+		if exit == 4 {
+			env.Error.Suggestion = UnconfirmedControl
+		}
+	}
+}
+
+func (cmd Command) DeviceWrite(args map[string]any) bool {
+	return cmd.Group == "device" && cmd.Action == "call" && !Bool(args, "dry_run")
+}
+
 func Failure(exit int, code, message string) (Envelope, int) {
 	suggestion := map[int]string{1: "Run seenzus-gateway doctor to inspect local service health.", 2: "Consult seenzus-gateway --help --json for valid inputs.", 3: "Complete the requested confirmation or authorization.", 4: "Check the target and retry when the gateway is ready."}[exit]
 	switch code {

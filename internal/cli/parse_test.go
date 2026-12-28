@@ -81,6 +81,52 @@ func TestInstallOptionsAndReadyProbe(t *testing.T) {
 	}
 }
 
+func TestCLIControlResponseLost(t *testing.T) {
+	for _, code := range []string{"engine_unavailable", "timeout", "unavailable", "readback_timeout", "manual_action_required"} {
+		t.Run(code, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("SEENZUS_GATEWAY_HOME", root)
+			t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/device/call" {
+					t.Error("wrong request", r.URL.Path)
+				}
+				calls.Add(1)
+				if code == "unavailable" {
+					panic(http.ErrAbortHandler)
+				}
+				exit, advice := "4", "Check the target and retry when the gateway is ready."
+				if code == "manual_action_required" {
+					exit, advice = "3", "Do not retry or use another command."
+				}
+				w.Header().Set("X-seenzus-gateway-Exit", exit)
+				w.WriteHeader(503)
+				json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"code": code, "message": "fixture", "suggestion": advice}})
+			}))
+			defer server.Close()
+			if err := config.Init(root, config.Settings{Listen: server.Listener.Addr().String(), EnginePort: 2, BrokerPort: 3}); err != nil {
+				t.Fatal(err)
+			}
+			v, err := parse(strings.Fields("device call lamp switch.turn_on --target local --json"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, exit := execute(t.Context(), v, strings.NewReader(""), io.Discard, false)
+			if calls.Load() != 1 || res.Error == nil || res.Error.Code != code || strings.Contains(res.Error.Suggestion, "retry when") {
+				t.Fatal(calls.Load(), res.Error)
+			}
+			if code == "manual_action_required" {
+				if exit != 3 || !strings.Contains(res.Error.Suggestion, "Do not retry") {
+					t.Fatal(res.Error)
+				}
+			} else if exit != 4 || !strings.Contains(res.Error.Suggestion, "Never automatically retry") {
+				t.Fatal(res.Error)
+			}
+		})
+	}
+}
+
 func TestConnectorForceUnbind(t *testing.T) {
 	for _, argv := range []string{"connector status --force", "connector bind seenzus --force", "connector unbind --force=true", "connector unbind --stdin", "connector unbind --manual"} {
 		if _, err := parse(strings.Fields(argv), strings.NewReader(`{"force":true}`)); err == nil {

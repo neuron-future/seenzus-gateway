@@ -394,7 +394,11 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		fail(w, 2, 404, "route", "Unknown web operation.")
 		return
 	}
-	webResult(w, value, err)
+	res, exit := control.Result(value, err)
+	if (control.Command{Group: req.Group, Action: req.Action}).DeviceWrite(req.Args) {
+		res.ProtectDeviceWrite(exit)
+	}
+	writeWebResult(w, res, exit)
 }
 func webCommand(group, action string) bool {
 	switch group {

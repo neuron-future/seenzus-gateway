@@ -18,6 +18,8 @@ func TestDeviceFailureGuidance(t *testing.T) {
 		{"readback_timeout", config.NewError(4, "readback_timeout", "not confirmed"), control.UnconfirmedControl},
 		{"control_outcome_unknown", config.NewError(4, "control_outcome_unknown", "unknown"), control.UnconfirmedControl},
 		{"timeout", context.DeadlineExceeded, control.UnconfirmedControl},
+		{"engine_unavailable", config.NewError(4, "engine_unavailable", "no response"), control.UnconfirmedControl},
+		{"unavailable", config.NewError(4, "unavailable", "no response"), control.UnconfirmedControl},
 		{"manual_action_required", config.NewError(3, "manual_action_required", "use the original app"), "Do not retry or use another command"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
@@ -32,7 +34,7 @@ func TestDeviceFailureGuidance(t *testing.T) {
 			if calls != 1 || r["isError"] != true || problem["code"] != tc.code || !strings.Contains(advice, tc.advice) || strings.Contains(advice, "retry when") {
 				t.Fatal(calls, problem)
 			}
-			if tc.code != "timeout" {
+			if tc.code == "manual_action_required" || tc.code == "readback_timeout" || tc.code == "control_outcome_unknown" {
 				env, _ := control.Result(nil, tc.failure)
 				if !strings.Contains(env.Error.Suggestion, tc.advice) {
 					t.Fatal(env.Error)

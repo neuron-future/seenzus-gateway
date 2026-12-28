@@ -613,6 +613,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.audit.record("cli", cmd.Group, cmd.Action, e)
 	}
 	res, n := control.Result(data, e)
+	if cmd.DeviceWrite(args) {
+		res.ProtectDeviceWrite(n)
+	}
 	if note := s.searchNote(group, action, args, e); note != "" {
 		res.Warnings = []string{note}
 	}
