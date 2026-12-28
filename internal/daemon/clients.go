@@ -349,6 +349,17 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		if (req.Group == "update" || req.Group == "connector" || req.Group == "gateway") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}
+		localAdmin := s.scope(p) == access.Admin && s.loopbackSocket(r, false)
+		if req.Group == "connector" && req.Action == "dismiss" {
+			if !localAdmin {
+				err = forbidden()
+				break
+			}
+			if len(req.Args) != 0 {
+				err = invalidArgs()
+				break
+			}
+		}
 		directBind := req.Group == "connector" && req.Action == "bind" && req.Args["operation"] != "wait" && (req.Args["mode"] == "lan" || req.Args["mode"] == "relay")
 		if !directBind && !webCommand(req.Group, req.Action) {
 			err = invalidArgs()
@@ -362,6 +373,13 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			ctx = seenzus.WithLocalBindingID(ctx)
 		}
 		value, err = s.clientCall(ctx, p, base, "web", req.Group, req.Action, req.Args)
+		if err == nil && localAdmin && req.Group == "gateway" && req.Action == "status" {
+			result, _ := value.(map[string]any)
+			if connector, ok := result["connector"].(map[string]any); ok {
+				connector["can_dismiss"] = connector["bound"] == false && connector["pairing_pending"] == false &&
+					connector["pending_commit"] == false && connector["pending_cleanup"] == false
+			}
+		}
 	default:
 		fail(w, 2, 404, "route", "Unknown web operation.")
 		return
@@ -381,7 +399,7 @@ func webCommand(group, action string) bool {
 	case "service":
 		return action == "list" || action == "enable" || action == "disable" || action == "logs"
 	case "connector":
-		return action == "status" || action == "unbind"
+		return action == "status" || action == "unbind" || action == "dismiss"
 	case "backup":
 		return action == "list" || action == "create" || action == "restore"
 	}

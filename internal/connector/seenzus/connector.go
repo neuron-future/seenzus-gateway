@@ -258,8 +258,21 @@ func (p *catalogProgress) snapshot() (int64, bool) {
 func (c *Connector) status(b Binding) object {
 	connected := c.connected.Load()
 	count, ready := c.synced.snapshot()
-	cfg, _ := config.Load(c.root)
-	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": count, "catalog_ready": connected && ready, "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": connected, "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
+	cfg, cfgErr := config.Load(c.root)
+	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": count, "catalog_ready": connected && ready, "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": cfgErr == nil && b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": connected, "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
+	// A recorded refusal suppresses suggestions, never an explicit future bind.
+	switch {
+	case b.Broker != "" || b.Pending != nil:
+		result["setup_choice"] = "seenzus"
+	case cfgErr != nil:
+		result["setup_choice"] = "unknown"
+	case cfg.SeenzusTip == TipDeclined:
+		result["setup_choice"] = "independent"
+	case cfg.SeenzusTip == "":
+		result["setup_choice"] = "undecided"
+	default:
+		result["setup_choice"] = "prompted"
+	}
 	if ts := c.lastHeartbeat.Load(); b.Broker != "" && ts > 0 {
 		result["heartbeat_seconds"] = int64(time.Since(time.Unix(ts, 0)).Seconds())
 	}
@@ -334,6 +347,7 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 	switch action {
 	case "status":
 		result := c.status(b)
+		result["pairing_pending"] = c.pairing != nil && time.Now().Before(c.pairing.expires)
 		if ctx.Value(localBindingIDKey{}) == true && b.Broker != "" && b.Pending == nil {
 			// Upgrade a legacy binding once under life. Never expose an ID
 			// that a restart or another status reader cannot recover.

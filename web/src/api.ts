@@ -54,6 +54,8 @@ export type Audit = {
   principal?: string;
 };
 export type Connector = {
+  can_dismiss?: boolean;
+  setup_choice?: string;
   catalog_ready?: boolean;
   machine_name?: string;
   bound?: boolean;

@@ -82,6 +82,7 @@ let autoLogin = false,
   validTicket = null,
   bootstrapCount = 0,
   ticketCount = 0,
+  independent = false,
   paired = false,
   cleanupPending = false,
   bridgeID = "bridge-fixture",
@@ -261,6 +262,8 @@ const handleRequest = async (req, res) => {
           pool: { ready: true },
           connector: {
             bound: paired,
+            can_dismiss: !paired,
+            setup_choice: independent ? "independent" : "undecided",
             pending_cleanup: cleanupPending,
             unbind_supported: !!cloudMode,
             force_allowed: cloudMode === "unbind_offline" && cleanupPending,
@@ -280,6 +283,11 @@ const handleRequest = async (req, res) => {
           services,
           audit: [{ time: now, group: "device", action: "call", ok: true }],
         });
+      if (group === "connector" && action === "dismiss") {
+        assert.deepEqual(args, {});
+        independent = true;
+        return ok(res, { setup_choice: "independent" });
+      }
       if (group === "connector" && action === "unbind") {
         assert.equal(scope, "admin");
         unbindCalls++;
@@ -960,6 +968,10 @@ try {
       );
       checks.push("service logs and confirmed disable");
       await click("seenzus 与 Agent 接入");
+      await click("独立使用 Gateway");
+      await page.getByText("已选择独立使用 Gateway", { exact: false }).waitFor();
+      assert.equal(generation, 0);
+      checks.push("independent choice persists without pairing and leaves explicit connect available");
       await click("连接 seenzus");
       const panel = page.locator(".pair-card");
       const pasteFallback = panel.locator("details.paste-fallback");

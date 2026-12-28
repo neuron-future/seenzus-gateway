@@ -395,6 +395,26 @@ export function AccessPanel({
               </button>
             ))}
         </div>}
+        {admin && connector?.can_dismiss && !connector.bound && !pairing && (
+          connector.setup_choice === "independent" ? (
+            <p>{tr("已选择独立使用 Gateway，仍可随时连接 seenzus。", "Using Gateway independently. You can still connect seenzus later.")}</p>
+          ) : (
+            <button class="btn" disabled={busy} onClick={async () => {
+              setBusy(true);
+              setError("");
+              try {
+                await command("connector", "dismiss", {});
+                refresh();
+              } catch (e) {
+                setError(message(e));
+              } finally {
+                setBusy(false);
+              }
+            }}>
+              {tr("独立使用 Gateway", "Use Gateway independently")}
+            </button>
+          )
+        )}
         {connector && pairing && !connector.bound && admin && (
           <PairPanel
             machineName={connector.machine_name}

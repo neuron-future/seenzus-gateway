@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
@@ -185,6 +186,30 @@ func pairingRead(cmd control.Command, args map[string]any, result any) bool {
 	return false
 }
 
+// Only a known, empty, healthy installation is eligible for the first question.
+func setupState(result map[string]any, hasSession bool) string {
+	engine, _ := result["engine"].(map[string]any)
+	devices, _ := result["pool"].(map[string]any)
+	connector, _ := result["connector"].(map[string]any)
+	entries, listed := result["integrations"].([]map[string]any)
+	switch {
+	case result["runtime_recovery_pending"] != false || engine["managed"] != true || devices["ready"] != true:
+		return "not_ready"
+	case connector["pending_commit"] == true || connector["pending_cleanup"] == true || connector["pairing_pending"] == true || hasSession:
+		return "resume"
+	case connector["bound"] == true:
+		return "bound"
+	case connector["setup_choice"] == "independent":
+		return "independent"
+	case result["integrations_available"] != true || !listed:
+		return "unknown"
+	case len(entries) == 0 && connector["setup_choice"] == "undecided" && connector["bound"] == false:
+		return "choose"
+	default:
+		return "resume"
+	}
+}
+
 func (s *Server) clientCall(ctx context.Context, p principal, base, source, group, action string, args map[string]any) (any, error) {
 	if group == "update" && source == "mcp" {
 		return nil, forbidden()
@@ -194,6 +219,13 @@ func (s *Server) clientCall(ctx context.Context, p principal, base, source, grou
 		if err == nil && source == "mcp" {
 			// Only advertise availability, never relay update links, notes or commands.
 			result := data.(map[string]any)
+			result["access_mode"] = "read_only"
+			if p.id != "" && s.scope(p) == access.Admin {
+				result["access_mode"] = "configurable"
+			}
+			if section := control.Str(args, "section"); section == "" || section == "all" {
+				result["setup_state"] = setupState(result, s.sessions != nil && s.sessions.HasSession(p.id))
+			}
 			if update, ok := result["update"].(map[string]any); ok {
 				state := control.Str(update, "state")
 				result["update"] = map[string]any{

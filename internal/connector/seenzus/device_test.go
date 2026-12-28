@@ -176,6 +176,15 @@ func TestDevicePoll(t *testing.T) {
 					c.ClosePairing()
 				}
 				waitDevice(t, c, "idle")
+				if mode == "cancel" {
+					if _, err := c.Do(t.Context(), "dismiss", nil); err != nil {
+						t.Fatal(err)
+					}
+					status, err := c.Do(t.Context(), "status", nil)
+					if err != nil || obj(status)["pairing_pending"] != false || obj(status)["bound"] != false || obj(status)["setup_choice"] != "independent" {
+						t.Fatal("cancel must leave independent setup available", err)
+					}
+				}
 			case "expiry":
 				waitDevice(t, c, "idle")
 			default:
