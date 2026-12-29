@@ -168,6 +168,7 @@ if [ -n "$client" ]; then
 fi
 if [ -z "$dry" ]; then
     printf 'seenzus-gateway ready at http://127.0.0.1:9792/\n'
+    printf 'For a local password, run seenzus-gateway owner-code in a trusted terminal using the installed data directory. Check the gateway name and LAN URL with seenzus-gateway status --target local.\n'
     if [ -n "$client" ]; then printf 'MCP and skill installed for %s. Restart the client.\n' "$client"; fi
     printf 'Uninstall with scripts/uninstall.sh --yes --scope %s and the same --client selection.\n' "$scope"
 fi

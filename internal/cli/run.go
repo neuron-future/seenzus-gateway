@@ -69,6 +69,20 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 	if v.help {
 		return control.Result(schema(), nil)
 	}
+	if v.cmd.Action == "owner-code" {
+		if !interactive {
+			return control.Failure(3, "terminal_required", "Use a trusted interactive terminal on the gateway host.")
+		}
+		root, err := config.Home()
+		if err != nil || config.ValidateSystemData(root) != nil {
+			return control.Failure(4, "owner_unavailable", "Check the gateway data directory.")
+		}
+		code, err := config.IssueOwnerCode(root)
+		if err != nil {
+			return control.Result(nil, err)
+		}
+		return control.Result(map[string]string{"owner_setup_code": code, "valid_for": "5 minutes, once", "data": root}, nil)
+	}
 	if v.cmd.Group == "agent" || v.cmd.Group == "" && (v.cmd.Action == "install" || v.cmd.Action == "uninstall") {
 		return runLocal(ctx, v)
 	}

@@ -3,11 +3,40 @@ package config
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 )
+
+// LANListen accepts one canonical interface address, never a wildcard or a
+// DNS name. A future managed DNS provider must supply its own verified origin.
+func LANListen(value string) (netip.AddrPort, error) {
+	addr, err := netip.ParseAddrPort(value)
+	if err != nil || addr.String() != value || addr.Port() == 0 || !addr.Addr().IsPrivate() || addr.Addr().Zone() != "" || addr.Addr().Is4In6() {
+		return netip.AddrPort{}, NewError(2, "lan_address", "Select a private interface IP and port.")
+	}
+	return addr, nil
+}
+
+func (s Settings) DisplayName() string {
+	if s.MachineName != "" {
+		return s.MachineName
+	}
+	if name, err := os.Hostname(); err == nil && name != "" {
+		return name
+	}
+	return "seenzus-gateway"
+}
+
+func (s Settings) ControlURL() string {
+	scheme := "http"
+	if os.Getenv("SEENZUS_GATEWAY_TLS_CERT") != "" {
+		scheme = "https"
+	}
+	return scheme + "://" + s.Listen
+}
 
 func Loopback(host string) bool {
 	ip := net.ParseIP(host)

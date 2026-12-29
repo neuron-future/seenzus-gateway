@@ -33,11 +33,13 @@ type Settings struct {
 	EngineImage string         `json:"engine_image,omitempty"`
 	Language    string         `json:"language,omitempty"`
 	MachineName string         `json:"machine_name,omitempty"`
-	Listen      string         `json:"listen"`
-	EnginePort  int            `json:"engine_port"`
-	BrokerPort  int            `json:"broker_port"`
-	Connectors  []string       `json:"connectors"`
-	Desired     bool           `json:"desired_running"`
+	// UI hint only. Both fresh and legacy roots require the same host approval.
+	OwnerSetup bool     `json:"owner_setup,omitempty"`
+	Listen     string   `json:"listen"`
+	EnginePort int      `json:"engine_port"`
+	BrokerPort int      `json:"broker_port"`
+	Connectors []string `json:"connectors"`
+	Desired    bool     `json:"desired_running"`
 	// Only a local edit of config.json sets this. No API, agent, remote
 	// command or restored backup can.
 	OfferDeferred bool `json:"offer_deferred_integrations,omitempty"`
@@ -275,6 +277,10 @@ func Init(root string, defaults Settings) error {
 			return e
 		}
 		for _, v := range entries {
+			// An operator may pre-stage the optional LAN policy, never an owner.
+			if v.Name() == "web-lan.json" && v.Type().IsRegular() {
+				continue
+			}
 			// The standalone Compose stack mounts only the engine's subdirectory
 			// into the control volume before the first gateway initialization.
 			if ExternalEngine(abs) && v.Name() == "engine" && v.IsDir() {
@@ -303,6 +309,7 @@ func Init(root string, defaults Settings) error {
 		}
 		if errors.Is(e, os.ErrNotExist) {
 			defaults.InstallID = "seenzus-gateway-" + rand.Text()
+			defaults.OwnerSetup = true
 			if defaults.Language == "" {
 				defaults.Language = defaultLanguage()
 			} else if lang, ok := NormalizeLanguage(defaults.Language); ok {

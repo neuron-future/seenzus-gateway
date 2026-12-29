@@ -277,6 +277,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		}
 	} else if err = p.install(ctx, old, installed, report); err != nil {
 		return nil, err
+	} else if cfg, e := config.Load(p.data); e == nil {
+		report["gateway_name"], report["dashboard_url"] = cfg.DisplayName(), cfg.ControlURL()
+		report["dashboard_status"] = "seenzus-gateway status --target local"
 	}
 	return report, nil
 }
