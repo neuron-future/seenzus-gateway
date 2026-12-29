@@ -1,11 +1,13 @@
 package config
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,7 +28,25 @@ type ownerRecord struct {
 	Salt, Verifier []byte
 	Challenge      []byte
 	Until          time.Time
-	Preinstalled   bool `json:",omitempty"`
+	Preinstalled   bool   `json:",omitempty"`
+	SeedChecksum   []byte `json:",omitempty"`
+}
+
+// Detect damage in transit, including a changed but still well-formed digest.
+// The trusted installer and protected directory establish provenance.
+func offlineSeed(digest []byte) ownerRecord {
+	sum := sha256.Sum256(digest)
+	return ownerRecord{Challenge: digest, Preinstalled: true, SeedChecksum: sum[:]}
+}
+
+func validOfflineSeed(data []byte) bool {
+	var o ownerRecord
+	if json.Unmarshal(data, &o) != nil || len(o.Challenge) != sha256.Size {
+		return false
+	}
+	// Only accept the exact, unused record emitted by PrepareOwner.
+	expected, err := json.MarshalIndent(offlineSeed(o.Challenge), "", "  ")
+	return err == nil && bytes.Equal(data, append(expected, '\n'))
 }
 
 func newApproval() (string, []byte) {
@@ -44,7 +64,7 @@ func PrepareOwner(dir string) (string, error) {
 		return "", NewError(2, "owner_directory", "Specify a new absolute directory under a protected parent.")
 	}
 	code, digest := newApproval()
-	record := ownerRecord{Challenge: digest, Preinstalled: true}
+	record := offlineSeed(digest)
 	if atomicJSON(filepath.Join(dir, ownerFile), record) != nil {
 		return "", ownerUnavailable()
 	}
@@ -60,12 +80,18 @@ func provisionOwner(root string, activate bool) (string, error) {
 		return "", nil
 	}
 	var o ownerRecord
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 4096 || load(path, &o) != nil ||
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 4096 {
+		return "", ownerUnavailable()
+	}
+	data, err := ReadManagedFile(path)
+	if err != nil || json.Unmarshal(data, &o) != nil ||
+		(o.Install == "" && !validOfflineSeed(data)) ||
 		!o.Preinstalled || o.Until.IsZero() != (o.Install == "") || o.Scheme != "" ||
 		len(o.Challenge) != sha256.Size || len(o.Salt) != 0 || len(o.Verifier) != 0 {
 		return "", ownerUnavailable()
 	}
 	if activate && o.Until.IsZero() {
+		o.SeedChecksum = nil
 		o.Install = "seenzus-gateway-" + rand.Text()
 		o.Until = time.Now().UTC().Add(24 * time.Hour)
 		if err := atomicJSON(path, o); err != nil {

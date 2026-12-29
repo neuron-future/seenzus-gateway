@@ -150,6 +150,28 @@ func TestOwnerPrestage(t *testing.T) {
 	}
 }
 
+func TestOwnerOfflineSeedIntegrity(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "headless")
+	if _, err := PrepareOwner(root); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ownerFile)
+	var seed ownerRecord
+	if err := load(path, &seed); err != nil {
+		t.Fatal(err)
+	}
+	seed.Challenge[0] ^= 1
+	if err := atomicJSON(path, seed); err != nil {
+		t.Fatal(err)
+	}
+	if Init(root, Settings{}) == nil {
+		t.Fatal("activated a modified approval")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "config.json")); !os.IsNotExist(err) {
+		t.Fatal("published settings before validation")
+	}
+}
+
 func TestOwnerOfflineWindow(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "headless")
 	code, err := PrepareOwner(root)

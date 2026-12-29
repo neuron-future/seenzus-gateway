@@ -67,18 +67,28 @@ sleep() { exit 2; }
 exec 3>&1
 if true; then
 """ + tail
-        for url in ("http://127.0.0.1:19445", "https://[::1]:9901", "http://localhost:17000",
-                    "http://outside.invalid:9792"):
+        cases = {
+            "http://127.0.0.1:19445": "http://127.0.0.1:19445",
+            "https://[::1]:9901": "https://[::1]:9901",
+            "http://localhost:17000": "http://localhost:17000",
+            "http://LOCALHOST:18443": "http://localhost:18443",
+            "http://LocalHost:19445": "http://localhost:19445",
+            "https://[0:0:0:0:0:0:0:1]:19446": "https://[::1]:19446",
+            "http://[0000:0000:0000:0000:0000:0000:0000:0001]:19447": "http://[::1]:19447",
+        }
+        for url in (*cases, "http://outside.invalid:9792", "http://localhost.invalid:9792",
+                    "http://192.168.1.2:9792", "https://[::2]:19446", "https://[0:0:0:0:0:0:1:1]:19446",
+                    "http://127.0.0.256:99", "http://localhost:0", "http://localhost:65536"):
             run = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
                                  env=dict(os.environ, FIXTURE_URL=url, SEENZUS_GATEWAY_LISTEN="127.0.0.1:5555"),
                                  text=True, capture_output=True, timeout=10)
-            if "outside" in url:
+            if url not in cases:
                 self.assertNotEqual(run.returncode, 0)
                 self.assertNotIn("probe=", run.stdout)
             else:
                 self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn("probe=" + url + "/", run.stdout)
-                self.assertIn("ready at " + url + "/", run.stdout)
+                self.assertIn("probe=" + cases[url] + "/", run.stdout)
+                self.assertIn("ready at " + cases[url] + "/", run.stdout)
 
     def test_resolvers(self):
         root = Path(__file__).resolve().parent

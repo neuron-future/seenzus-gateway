@@ -156,7 +156,21 @@ else
         exit "$result"
     }
     printf '%s\n' "$report"
-    dashboard=$(printf '%s\n' "$report" | sed -nE 's@^.*"dashboard_url":"(https?://(127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|localhost|\[::1\]):[0-9]{1,5})".*$@\1/@p')
+    # New binaries canonicalize loopback hosts. Accept older reports with
+    # mixed-case localhost or an expanded IPv6 loopback, never arbitrary URLs.
+    dashboard=$(printf '%s\n' "$report" |
+        sed -nE 's@^.*"dashboard_url":"(https?://)(127(\.[0-9]{1,3}){3}|[a-zA-Z]+|\[(::|(0{1,4}:){7})0{0,3}1\]):([0-9]{1,5})".*$@\1 \2 \6@p' |
+        LC_ALL=C awk '
+            $3 > 0 && $3 <= 65535 {
+                host = tolower($2)
+                if (host ~ /^\[/) host = "[::1]"
+                else if (host ~ /^127\./) {
+                    split(host, octet, /[.]/)
+                    for (i = 2; i <= 4; i++)
+                        if (octet[i] > 255 || octet[i] ~ /^0[0-9]/) next
+                } else if (host != "localhost") next
+                print $1 host ":" $3 "/"
+            }')
     [ -n "$dashboard" ] || fail "Installation finished without a loopback dashboard URL. Check local status before registering clients."
     if [ "$scope" = system ]; then export SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway; fi
     ready=

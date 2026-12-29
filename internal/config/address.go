@@ -35,7 +35,16 @@ func (s Settings) ControlURL() string {
 	if os.Getenv("SEENZUS_GATEWAY_TLS_CERT") != "" {
 		scheme = "https"
 	}
-	return scheme + "://" + s.Listen
+	endpoint := s.Listen
+	if host, port, err := net.SplitHostPort(endpoint); err == nil && Loopback(host) {
+		if ip := net.ParseIP(host); ip != nil {
+			host = ip.String()
+		} else {
+			host = "localhost"
+		}
+		endpoint = net.JoinHostPort(host, port)
+	}
+	return scheme + "://" + endpoint
 }
 
 func Loopback(host string) bool {
