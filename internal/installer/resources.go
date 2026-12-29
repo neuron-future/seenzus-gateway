@@ -72,9 +72,15 @@ func (p plan) systemdUnit() string {
 		target = "multi-user.target"
 		systemEnvironment = "Environment=SEENZUS_GATEWAY_EXTERNAL_ENGINE=0\nEnvironment=PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
 	}
+	after, privileges := "network-online.target docker.service", "NoNewPrivileges=yes"
+	if p.Scope == "user" && p.backend == "podman" {
+		// The rootless runtime needs the host's subordinate ID mapping
+		// helpers. no-new-privileges is applied to the container itself.
+		after, privileges = "network-online.target", ""
+	}
 	return fmt.Sprintf(`[Unit]
 Description=seenzus-gateway
-After=network-online.target docker.service
+After=%s
 Wants=network-online.target
 StartLimitIntervalSec=0
 
@@ -84,12 +90,12 @@ ExecStart=%s daemon
 Environment=%s
 %sRestart=on-failure
 RestartSec=5
-NoNewPrivileges=yes
+%s
 UMask=0077
 
 [Install]
 WantedBy=%s
-`, systemdQuote(p.binary), systemdQuote("SEENZUS_GATEWAY_HOME="+p.data), systemEnvironment, target)
+`, after, systemdQuote(p.binary), systemdQuote("SEENZUS_GATEWAY_HOME="+p.data), systemEnvironment, privileges, target)
 }
 
 const launchLabel = "ai.seenzus.gateway"
@@ -203,7 +209,7 @@ func pathEdit(raw, dir string, remove bool) (string, bool) {
 	return raw + dir, true
 }
 
-func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
+func (p plan) pathAccess() (func() (pathValue, error), func(pathValue) error) {
 	read, write := systemPath, setSystemPath
 	if p.Sandbox != "" {
 		path := filepath.Join(p.Sandbox, "path.txt")
@@ -221,6 +227,10 @@ func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
 			return atomicFile(path, []byte(v.text), 0600)
 		}
 	}
+	return read, write
+}
+func (p plan) editPath(r *receipt, remove bool) error {
+	read, write := p.pathAccess()
 	previous, err := read()
 	if err != nil {
 		return err
@@ -233,14 +243,14 @@ func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
 	if !remove {
 		r.AddedPath = true
 		r.PathWasMissing = previous.missing
+		changes := p.tx.state.Changes
+		changes.Path = &fingerprints{Before: digest([]byte(previous.text)), After: digest([]byte(text))}
+		changes.MissingPath = previous.missing
+		if err = p.tx.save(); err != nil {
+			return err
+		}
 	}
 	next.text = text
 	next.missing = remove && r.PathWasMissing && text == ""
-	if err = write(next); err != nil {
-		return err
-	}
-	if undo != nil {
-		*undo = append(*undo, func() error { return write(previous) })
-	}
-	return nil
+	return write(next)
 }

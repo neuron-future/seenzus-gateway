@@ -73,7 +73,7 @@ func PrepareOwner(dir string) (string, error) {
 
 // Only Init's fresh-root branch can activate offline provisioning. Persist the
 // deadline before publishing config.json so a retry never extends the window.
-func provisionOwner(root string, activate bool) (string, error) {
+func provisionOwner(root, installID string) (string, error) {
 	path := filepath.Join(root, ownerFile)
 	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -90,9 +90,9 @@ func provisionOwner(root string, activate bool) (string, error) {
 		len(o.Challenge) != sha256.Size || len(o.Salt) != 0 || len(o.Verifier) != 0 {
 		return "", ownerUnavailable()
 	}
-	if activate && o.Until.IsZero() {
+	if installID != "" && o.Until.IsZero() {
 		o.SeedChecksum = nil
-		o.Install = "seenzus-gateway-" + rand.Text()
+		o.Install = installID
 		o.Until = time.Now().UTC().Add(24 * time.Hour)
 		if err := atomicJSON(path, o); err != nil {
 			return "", ownerUnavailable()

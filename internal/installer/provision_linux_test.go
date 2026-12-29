@@ -13,10 +13,19 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
-// Only the test executable in the empty chroot acts as systemd.
+// Only the test executable in the empty chroot acts as systemd and Docker.
 func init() {
+	if os.Args[0] == "/usr/bin/docker" && os.Getenv("GATEWAY_TEST_CHROOT") == "1" {
+		// The fresh installation has no running project services.
+		if os.Args[1] == "ps" {
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
 	if os.Args[0] == "/usr/bin/systemctl" && os.Getenv("GATEWAY_TEST_CHROOT") == "1" {
-		if os.Args[1] == "show" {
+		if os.Args[1] == "show" && os.Args[2] == "--property=ActiveState,UnitFileState" {
+			fmt.Println("ActiveState=inactive\nUnitFileState=disabled")
+		} else if os.Args[1] == "show" {
 			fmt.Println("LoadState=loaded\nFragmentPath=/etc/systemd/system/seenzus-gateway.service\nDropInPaths=")
 		}
 		os.Exit(0)
@@ -48,6 +57,7 @@ func TestSystemProvisionedInstall(t *testing.T) {
 		must(os.WriteFile(root+"/probe", binary, 0755))
 		must(os.Symlink("/probe", root+"/proc/self/exe"))
 		must(os.Link(root+"/probe", root+"/usr/bin/systemctl"))
+		must(os.Link(root+"/probe", root+"/usr/bin/docker"))
 		must(os.WriteFile(root+"/dev/null", nil, 0600))
 		cmd := exec.CommandContext(t.Context(), "/probe", "-test.run=^TestSystemProvisionedInstall$", "-test.v")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Chroot: root}

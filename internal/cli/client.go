@@ -7,7 +7,6 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,19 +33,8 @@ func resolve(root, requested string, readonly bool) (endpoint, error) {
 		if e != nil {
 			return endpoint{}, e
 		}
-		host, port, e := net.SplitHostPort(s.Listen)
+		address, e := config.LocalURL(s.Listen)
 		if e != nil {
-			return endpoint{}, e
-		}
-		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-			host = "127.0.0.1"
-		}
-		scheme := "http"
-		if os.Getenv("SEENZUS_GATEWAY_TLS_CERT") != "" {
-			scheme = "https"
-		}
-		address := scheme + "://" + net.JoinHostPort(host, port)
-		if e = config.ValidateURL(address); e != nil {
 			return endpoint{}, e
 		}
 		var a config.Auth

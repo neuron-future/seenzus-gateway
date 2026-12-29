@@ -172,6 +172,25 @@ func TestOwnerOfflineSeedIntegrity(t *testing.T) {
 	}
 }
 
+func TestOwnerInstallReservation(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "headless")
+	if _, err := PrepareOwner(root); err != nil {
+		t.Fatal(err)
+	}
+	const reservation = "seenzus-gateway-reserved"
+	cfg := Settings{Listen: "127.0.0.1:12000", EnginePort: 2, BrokerPort: 3}
+	if err := InitInstall(root, cfg, reservation); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(root)
+	if err != nil || s.InstallID != reservation || !s.OwnerSetup || s.Initializing {
+		t.Fatal("first installation lost its reservation or owner setup")
+	}
+	if claimed, pending, err := OwnerState(root); err != nil || claimed || !pending {
+		t.Fatal("approval not bound to installation")
+	}
+}
+
 func TestOwnerOfflineWindow(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "headless")
 	code, err := PrepareOwner(root)

@@ -3,12 +3,79 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/url"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/agentcfg"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/installer"
 )
+
+// InstallPackage is the in-process entry for trusted graphical and unattended
+// installers. No package location or launch hook is exposed over HTTP or MCP.
+func InstallPackage(ctx context.Context, opts installer.Options, desktop bool) (any, error) {
+	return installPackage(ctx, opts, desktop, installer.Run, waitLocalDoctor, openBrowser)
+}
+
+func installPackage(ctx context.Context, opts installer.Options, desktop bool, run func(context.Context, installer.Options) (any, error), doctor installer.Doctor, open func(string) error) (any, error) {
+	if opts.Uninstall || opts.Sandbox != "" && engine.ReleaseRuntime == "" {
+		return nil, usage("Expected a local install.")
+	}
+	// Marked sandboxes use the same doctor and post-commit callback, but
+	// report the local destination instead of opening a host application.
+	var destination string
+	if opts.Sandbox != "" {
+		open = func(target string) error { destination = target; return nil }
+	}
+	opts.Doctor = doctor
+	opts.ResumeWeb = open
+	opts.OpenWeb = nil
+	if desktop {
+		opts.OpenWeb = open
+	}
+	result, err := run(ctx, opts)
+	if report, ok := result.(map[string]any); err == nil && ok && destination != "" {
+		report["sandbox_web"] = destination
+	}
+	return result, err
+}
+
+func waitLocalDoctor(ctx context.Context, root string) (any, error) {
+	cfg, err := config.Load(root)
+	if err != nil {
+		return nil, err
+	}
+	ep, err := resolve(root, "local", true)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(ep.url)
+	if err != nil || !config.Loopback(u.Hostname()) {
+		return nil, usage("Expected a loopback control endpoint.")
+	}
+	cmd, ok := control.Lookup("", "doctor")
+	if !ok {
+		return nil, errors.New("missing doctor command")
+	}
+	for {
+		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+		res, code := ep.request(probe, cmd, map[string]any{}, true)
+		cancel()
+		if code == 0 && installer.ReadyFor(res.Data, cfg) {
+			return res.Data, nil
+		}
+		if code != 0 && code != 4 {
+			return nil, errors.New("local doctor rejected the request")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 // These actions are deliberately absent from the HTTP and MCP registries.
 var localCommands = []control.Command{
@@ -50,6 +117,7 @@ func parseLocal(v *invocation, opts map[string]string, pos []string) error {
 		allowed["mode"] = true
 		allowed["scope"] = true
 		allowed["purge-data"] = v.cmd.Action == "uninstall"
+		allowed["open"] = v.cmd.Action == "install" && (opts["sandbox"] == "" || engine.ReleaseRuntime != "")
 	}
 	for k, val := range opts {
 		if !allowed[k] || val == "" {
@@ -74,7 +142,14 @@ func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
 	if v.cmd.Group == "agent" {
 		return control.Result(agentcfg.Run(ctx, agentcfg.Options{Client: control.Str(a, "client"), Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, ReadOnly: v.readOnly}))
 	}
-	data, err := installer.Run(ctx, installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")})
+	opts := installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")}
+	var data any
+	var err error
+	if !remove && (engine.ReleaseRuntime != "" || control.Bool(a, "open")) {
+		data, err = InstallPackage(ctx, opts, control.Bool(a, "open"))
+	} else {
+		data, err = installer.Run(ctx, opts)
+	}
 	res, exit := control.Result(data, err)
 	var missing *engine.MissingImage
 	if dry && errors.As(err, &missing) {

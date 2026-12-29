@@ -23,7 +23,8 @@ import (
 // launching any engine. Only the disposable executable gets a receipt.
 func TestPackageStartupRollback034(t *testing.T) {
 	if root := os.Getenv("SEENZUS_GATEWAY_TEST_PACKAGE_ROOT"); root != "" {
-		if !managedStartup(root) || updater.HasPending(root) || !deploy.PendingFullRefresh(filepath.Join(root, "deploy")) {
+		cfg, err := config.Load(root)
+		if err != nil || updater.HasPending(root) || !fatalStartup(root, cfg, false) || !deploy.PendingFullRefresh(filepath.Join(root, "deploy")) {
 			t.Fatal("expected a managed package upgrade without OTA")
 		}
 		var fault *config.Fault

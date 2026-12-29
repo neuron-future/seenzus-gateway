@@ -1,5 +1,6 @@
 # Embedded in the Windows binary. Only fixed operations and two SHA-256
-# content digests identify the allowed change. No profile or caller-supplied path.
+# content digests identify the allowed change. The write lease is a kernel
+# object name only. No profile or caller-supplied path.
 $ErrorActionPreference = 'Stop'
 $PSModuleAutoLoadingPreference = 'None'
 $path = [IO.Path]::Combine([Environment]::SystemDirectory, 'drivers\etc\hosts')
@@ -54,10 +55,26 @@ try {
             if ((Digest $buf) -ne $proof) { exit 4 }
         } catch { exit 4 } finally { $client.Dispose() }
     }
-    Check-Location
-    if ((Digest ([IO.File]::ReadAllBytes($path))) -ne $before) { exit 4 }
-    if (!$remove -and $clock.ElapsedMilliseconds -gt 10000) { exit 4 }
-    [IO.File]::Replace($tmp, $path, [NullString]::Value, $false)
+    if ($lease -cnotmatch '^[0-9a-f]{32}$') { exit 4 }
+    $base = 'Global\SeenzusGatewayHosts-' + $lease
+    $locked = $false
+    $mutex = $grant = $null
+    try {
+        try {
+            $mutex = [Threading.Mutex]::OpenExisting($base + '-lock')
+            $grant = [Threading.EventWaitHandle]::OpenExisting($base + '-grant')
+            $locked = $mutex.WaitOne(10000)
+            if (!$locked -or !$grant.WaitOne(0)) { exit 4 }
+        } catch { exit 4 }
+        Check-Location
+        if ((Digest ([IO.File]::ReadAllBytes($path))) -ne $before) { exit 4 }
+        if (!$remove -and $clock.ElapsedMilliseconds -gt 10000) { exit 4 }
+        [IO.File]::Replace($tmp, $path, [NullString]::Value, $false)
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        if ($grant) { $grant.Dispose() }
+        if ($mutex) { $mutex.Dispose() }
+    }
 } finally {
     [IO.File]::Delete($tmp)
 }

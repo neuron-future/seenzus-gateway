@@ -2,8 +2,8 @@
 package installer
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,15 +27,25 @@ import (
 type Options struct {
 	Uninstall, DryRun, Yes, PurgeData, NoHosts bool
 	Mode, Scope, Sandbox                       string
+	Distribution                               *Distribution
+	Doctor                                     Doctor
+	OpenWeb                                    func(string) error
+	ResumeWeb                                  func(string) error
+	sandboxRuntime                             engine.Runtime
 }
 
 type plan struct {
 	Options
+	tx                                  *transaction
+	backend                             string
 	binary, data, unit, launcher, state string
 	sid, wscript                        string
 }
 
 type receipt struct {
+	InitializingID                                                string `json:",omitempty"`
+	Backend                                                       string `json:",omitempty"`
+	Installing                                                    bool   `json:",omitempty"`
 	InstalledEngine                                               string `json:",omitempty"`
 	RollbackImage                                                 string `json:",omitempty"`
 	Binary, Data, Mode, Scope, SHA256, UnitSHA256, LauncherSHA256 string
@@ -49,6 +59,15 @@ func bad(message string) error { return config.NewError(2, "installer_options", 
 
 func prepare(opts Options) (plan, error) {
 	p := plan{Options: opts}
+	if opts.Uninstall && (opts.Distribution != nil || opts.OpenWeb != nil || opts.Doctor != nil) ||
+		(opts.OpenWeb != nil || opts.Distribution != nil) && opts.Doctor == nil {
+		return p, bad("Runtime and desktop setup require installation with a local doctor.")
+	}
+	if opts.Distribution != nil {
+		if err := opts.Distribution.Artifact.validate(); err != nil {
+			return p, err
+		}
+	}
 	if p.Scope == "" {
 		p.Scope = "user"
 	}
@@ -181,7 +200,118 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.Mode == "service" {
 		report["autostart"] = "SeenzusGateway"
 	}
-	if !p.Uninstall && engine.ReleaseEngine != "" {
+	// A stopped retained container or a provisional receipt may be the
+	// result of the interrupted trial itself. Replay under the install lock
+	// before deriving the backend, retention identity or live image checks.
+	if !p.DryRun {
+		if !p.Yes {
+			return nil, config.NewError(3, "confirmation_required", "Review --dry-run and pass --yes to apply changes.")
+		}
+		// Check ancestors before even creating bin or opening the receipt lock.
+		// Revalidate under the lock below before consuming existing state.
+		if p.Mode == "service" {
+			if err = config.ValidateSystemData(p.data); err != nil {
+				return nil, err
+			}
+		}
+		if p.Uninstall && !p.PurgeData {
+			if _, err = os.Stat(filepath.Dir(p.binary)); errors.Is(err, os.ErrNotExist) && !p.PurgeData {
+				return report, nil
+			}
+		} else if err = os.MkdirAll(filepath.Dir(p.binary), 0755); err != nil {
+			return nil, err
+		}
+		lock := flock.New(p.state + ".lock")
+		locked, err := lock.TryLock()
+		if err != nil || !locked {
+			return nil, config.NewError(4, "install_busy", "Cannot lock this installation. Check permissions and concurrent installs.")
+		}
+		// Keep the empty lock file so a concurrent installer cannot acquire a
+		// different inode between Unlock and Remove.
+		defer lock.Unlock()
+		if p.Scope == "system" {
+			validate := config.ValidateSystemData
+			if !p.Uninstall && p.Mode == "systemd" {
+				validate = config.ValidateSystemInstall
+				for _, path := range []string{p.binary, p.unit, p.state} {
+					if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
+						validate = config.ValidateSystemData
+						break
+					}
+				}
+			}
+			if err = validate(p.data); err != nil {
+				return nil, err
+			}
+		}
+		// Recovery must precede loading the receipt: an interrupted install may
+		// have published a provisional or final receipt for an uncommitted host.
+		if err = p.selectPackage(); err != nil {
+			return nil, err
+		}
+		if err = p.recoverInstall(ctx); err != nil {
+			return nil, err
+		}
+
+	} else if state, e := p.checkpoint(); e != nil {
+		return nil, e
+	} else if state.Host != nil || state.Changes != nil {
+		return nil, bad("Resume the interrupted installation before previewing another operation.")
+	} else if err = p.selectPackage(); err != nil {
+		return nil, err
+	}
+	cfg, loadErr := config.Load(p.data)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		return nil, loadErr
+	}
+	p.backend = cfg.Backend
+	if p.Distribution != nil {
+		if !p.Uninstall && !p.DryRun {
+			state, e := p.checkpoint()
+			if e != nil {
+				return nil, e
+			}
+			if state.Phase == "reboot" && state.Pending == p.Distribution.Artifact.SHA256 && state.Backend == p.Distribution.Backend {
+				if !state.OpenWeb {
+					p.OpenWeb = nil
+				} else if p.OpenWeb == nil {
+					if p.ResumeWeb == nil {
+						return nil, bad("Resume the original desktop installer.")
+					}
+					p.OpenWeb = p.ResumeWeb
+				}
+				if native, ok := p.Distribution.Platform.(*nativePlatform); ok {
+					native.plan.OpenWeb = p.OpenWeb
+				}
+			}
+		}
+		if loadErr == nil && engine.IsDocker(cfg.Backend) && !engine.IsDocker(p.Distribution.Backend) {
+			state, e := p.checkpoint()
+			if e != nil || state.Identity != cfg.InstallID || state.Backend != p.Distribution.Backend || state.Pending != p.Distribution.Artifact.SHA256 {
+				return nil, bad("Keep the existing Docker installation and its original runtime.")
+			}
+		}
+		p.backend = p.Distribution.Backend
+	}
+	if p.Distribution != nil {
+		report["runtime_sha256"] = p.Distribution.Artifact.SHA256
+	}
+	report["runtime_backend"] = p.backend
+	if p.backend == "" {
+		report["runtime_backend"] = "docker"
+	}
+	if !engine.IsDocker(p.backend) {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			cfg, err = installDefaults()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, err = engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort), p.backend); err != nil {
+			return nil, err
+		}
+	}
+	if !p.Uninstall && engine.IsDocker(p.backend) && engine.ReleaseEngine != "" {
 		if ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE"); p.Mode == "service" && ref != "" && ref != engine.ReleaseEngine {
 			return nil, errors.New("service engine conflicts with release")
 		}
@@ -229,46 +359,6 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.DryRun {
 		return report, nil
 	}
-	if !p.Yes {
-		return nil, config.NewError(3, "confirmation_required", "Review --dry-run and pass --yes to apply changes.")
-	}
-	// Check ancestors before even creating bin or opening the receipt lock.
-	// Revalidate under the lock below before consuming existing state.
-	if p.Mode == "service" {
-		if err = config.ValidateSystemData(p.data); err != nil {
-			return nil, err
-		}
-	}
-	if p.Uninstall && !p.PurgeData {
-		if _, err = os.Stat(filepath.Dir(p.binary)); errors.Is(err, os.ErrNotExist) && !p.PurgeData {
-			return report, nil
-		}
-	} else if err = os.MkdirAll(filepath.Dir(p.binary), 0755); err != nil {
-		return nil, err
-	}
-	lock := flock.New(p.state + ".lock")
-	locked, err := lock.TryLock()
-	if err != nil || !locked {
-		return nil, config.NewError(4, "install_busy", "Cannot lock this installation. Check permissions and concurrent installs.")
-	}
-	// Keep the empty lock file so a concurrent installer cannot acquire a
-	// different inode between Unlock and Remove.
-	defer lock.Unlock()
-	if p.Scope == "system" {
-		validate := config.ValidateSystemData
-		if !p.Uninstall && p.Mode == "systemd" {
-			validate = config.ValidateSystemInstall
-			for _, path := range []string{p.binary, p.unit, p.state} {
-				if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
-					validate = config.ValidateSystemData
-					break
-				}
-			}
-		}
-		if err = validate(p.data); err != nil {
-			return nil, err
-		}
-	}
 	if p.Mode != "service" && updater.HasPending(p.data) {
 		if _, installed, loadErr := p.load(); loadErr != nil || !installed {
 			return nil, bad("Invalid pending installation.")
@@ -281,15 +371,37 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Uninstall {
-		if err = p.uninstall(ctx, old, installed, report); err != nil {
-			return nil, err
+	if p.Distribution == nil {
+		latest, e := config.Load(p.data)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return nil, e
 		}
-	} else if err = p.install(ctx, old, installed, report); err != nil {
+		if latest.Backend != p.backend {
+			return nil, bad("Runtime changed during installation.")
+		}
+	}
+	if installed && old.Installing && p.Uninstall {
+		return nil, bad("Finish the interrupted installation before removing it.")
+	}
+	if p.Uninstall {
+		err = p.provision(ctx, func(*transaction) error { return p.uninstall(ctx, old, installed, report) })
+	} else {
+		err = p.install(ctx, old, installed, report)
+	}
+	if err != nil {
 		return nil, err
-	} else if cfg, e := config.Load(p.data); e == nil {
+	}
+	if p.Uninstall {
+		return report, nil
+	}
+	if cfg, e := config.Load(p.data); e == nil {
 		report["gateway_name"], report["dashboard_url"] = cfg.DisplayName(), cfg.ControlURL()
 		report["dashboard_status"] = "seenzus-gateway status --target local"
+	}
+	if p.OpenWeb != nil {
+		if err = p.openLocal(); err != nil {
+			return report, err
+		}
 	}
 	return report, nil
 }
@@ -322,63 +434,44 @@ func atomicFile(name string, data []byte, mode os.FileMode) error {
 	return os.Rename(f.Name(), name)
 }
 
-type changes []func() error
-
-func (c *changes) replace(name string, data []byte, mode os.FileMode, expected string) error {
-	old, err := config.ReadManagedFile(name)
-	if err == nil {
-		if expected == "" || digest(old) != expected {
-			return bad("An existing file is unmanaged or has changed: " + name)
-		}
-		if bytes.Equal(old, data) {
-			return nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := atomicFile(name, data, mode); err != nil {
-		return err
-	}
-	*c = append(*c, func() error {
-		if old == nil {
-			return os.Remove(name)
-		}
-		return atomicFile(name, old, mode)
-	})
-	return nil
-}
-
-func (p plan) initData(c *changes) error {
+func installDefaults() (config.Settings, error) {
 	defaults, err := config.Defaults()
 	if err != nil {
-		return err
+		return defaults, err
 	}
 	if defaults.EnginePort == 8123 {
 		defaults.EnginePort = 18123
 	}
-	defaults.Desired = true
-	existing, err := config.Load(p.data)
-	fresh := errors.Is(err, os.ErrNotExist)
-	if !fresh && err != nil {
+	defaults.Desired = false
+	return defaults, nil
+}
+
+func (p plan) initData(reservation string) error {
+	defaults, err := installDefaults()
+	if err != nil {
 		return err
 	}
-	if err = config.Init(p.data, defaults); err != nil {
+	if err = config.InitInstall(p.data, defaults, reservation); err != nil {
 		return err
 	}
-	if fresh {
-		if err = atomicFile(p.stamp(), []byte(digest([]byte(p.data+"\n"+p.binary))), 0600); err != nil {
-			return err
+	if reservation != "" {
+		cfg, e := config.Load(p.data)
+		if e != nil || cfg.InstallID != reservation || cfg.Initializing {
+			return bad("Installation reservation changed.")
 		}
-	} else if !existing.Desired {
-		if err = config.Update(p.data, func(s *config.Settings) { s.Desired = true }); err != nil {
-			return err
-		}
-		*c = append(*c, func() error { return config.Update(p.data, func(s *config.Settings) { s.Desired = false }) })
+		return atomicFile(p.stamp(), []byte(digest([]byte(p.data+"\n"+p.binary))), 0600)
 	}
 	return nil
 }
 
-func (p plan) install(ctx context.Context, old receipt, installed bool, report map[string]any) (err error) {
+func (p plan) install(ctx context.Context, old receipt, installed bool, report map[string]any) error {
+	return p.provision(ctx, func(tx *transaction) error {
+		p.tx = tx
+		return p.applyInstall(ctx, old, installed, report)
+	})
+}
+
+func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, report map[string]any) error {
 	source, err := os.Executable()
 	if err != nil {
 		return err
@@ -388,112 +481,200 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		return err
 	}
 	r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest(binary), AddedPath: old.AddedPath, PathWasMissing: old.PathWasMissing, Hosts: old.Hosts}
-	if engine.ReleaseEngine != "" {
+	if engine.IsDocker(p.backend) && engine.ReleaseEngine != "" {
 		r.RollbackImage = os.Getenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID")
 		if r.RollbackImage != "" {
 			r.InstalledEngine = engine.ReleaseEngine
 		}
 	}
-	var undo changes
-	defer func() {
-		if err != nil {
-			for i := len(undo) - 1; i >= 0; i-- {
-				if e := undo[i](); e != nil {
-					err = errors.Join(err, e)
-				}
-			}
-		}
-	}()
 	if installed && old.SHA256 != r.SHA256 {
 		return bad("Uninstall the previous binary without --purge-data before installing another version.")
 	}
 	if old.Deactivated {
 		return bad("Finish the previous uninstall before reinstalling.")
 	}
-	if err = undo.replace(p.binary, binary, 0755, old.SHA256); err != nil {
+	if p.launcher != "" {
+		r.LauncherSHA256 = digest([]byte(launcherScript))
+	}
+	if p.unit != "" {
+		r.UnitSHA256 = digest(p.unitBytes())
+	}
+	// Reserve only absent targets. An interrupted first install may replay
+	// the same package, but never adopt a pre-existing or modified file.
+	if !installed {
+		for _, path := range []string{p.binary, p.launcher, p.unit} {
+			if path != "" {
+				if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
+					return bad("Installation target is already occupied: " + path)
+				}
+			}
+		}
+		r.Installing = true
+		r.Backend = p.backend
+		if _, e := config.Load(p.data); errors.Is(e, os.ErrNotExist) {
+			r.InitializingID = "seenzus-gateway-" + rand.Text()
+		} else if e != nil {
+			return e
+		}
+		intent, _ := json.Marshal(r)
+		if err = p.replace("receipt", intent, 0600, ""); err != nil {
+			return err
+		}
+	} else if old.Installing {
+		if old.Backend != p.backend || old.UnitSHA256 != r.UnitSHA256 || old.LauncherSHA256 != r.LauncherSHA256 || old.InstalledEngine != r.InstalledEngine || old.RollbackImage != r.RollbackImage {
+			return bad("Resume using the original installer and runtime.")
+		}
+		r.Installing = true
+		r.InitializingID, r.Backend = old.InitializingID, old.Backend
+	}
+	if err = p.replace("binary", binary, 0755, old.SHA256); err != nil {
 		return err
 	}
 	if p.launcher != "" {
-		r.LauncherSHA256 = digest([]byte(launcherScript))
-		if err = undo.replace(p.launcher, []byte(launcherScript), 0600, old.LauncherSHA256); err != nil {
+		if err = p.replace("launcher", []byte(launcherScript), 0600, old.LauncherSHA256); err != nil {
 			return err
 		}
 	}
 	if p.unit != "" {
 		unit := p.unitBytes()
-		r.UnitSHA256 = digest(unit)
-		if err = undo.replace(p.unit, unit, 0644, old.UnitSHA256); err != nil {
+		if err = p.replace("unit", unit, 0644, old.UnitSHA256); err != nil {
 			return err
 		}
 	}
-	if err = p.initData(&undo); err != nil {
+	if installed && r.InitializingID == "" {
+		if _, e := config.Load(p.data); e != nil {
+			return bad("Restore the installed gateway configuration.")
+		}
+	}
+	if err = p.initData(r.InitializingID); err != nil {
 		return err
 	}
+	expected, err := config.Load(p.data)
+	if err != nil {
+		return err
+	}
+	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation}
+	host, e := p.hostState(ctx)
+	if e != nil {
+		return e
+	}
+	if host.Registered && !installed && p.Mode != "systemd" {
+		return bad("Installation registration already exists.")
+	}
+	prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
+	if p.tx.switchRuntime == nil {
+		backend, e := p.hostRuntime(expected)
+		if e != nil {
+			return e
+		}
+		if backend != nil {
+			prior.Engine, e = engine.CaptureRuntime(ctx, backend)
+			if e != nil {
+				return e
+			}
+			prior.EnginePort, prior.BrokerPort = expected.EnginePort, expected.BrokerPort
+		}
+	}
+	journal := p.tx.state
+	if expected.InstallID == "" || journal.Identity != "" && expected.InstallID != journal.Identity {
+		return bad("Gateway changed before activation.")
+	}
+	journal.Identity, journal.Host, journal.Phase = expected.InstallID, &prior, "activating"
+	if p.tx.switchRuntime != nil {
+		journal.Phase = "trial"
+	}
+	if err = p.tx.save(); err != nil {
+		return err
+	}
+	if p.tx.switchRuntime != nil {
+		if err = p.tx.switchRuntime(prior); err != nil {
+			return err
+		}
+		expected.Backend, expected.Generation = p.backend, rand.Text()
+		if !engine.IsDocker(p.backend) && (p.Sandbox == "" || p.backend != engine.NativeBackend(runtime.GOOS)) {
+			backend, e := engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), expected.EnginePort, expected.BrokerPort), p.backend)
+			if e != nil {
+				return e
+			}
+			if err = backend.Preflight(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	matched := false
+	if err = config.Update(p.data, func(s *config.Settings) {
+		if s.InstallID == expected.InstallID && s.Backend == prior.Backend && s.Generation == prior.Generation {
+			matched = true
+			s.Desired, s.Backend, s.Generation = true, expected.Backend, expected.Generation
+		}
+	}); err != nil {
+		return err
+	}
+	if !matched {
+		return bad("Gateway changed before activation.")
+	}
+	if p.Sandbox == "" && p.Mode != "service" && p.Distribution == nil {
+		report["checks"] = p.checks(ctx)
+	}
+	if err = p.startHost(ctx, installed); err != nil {
+		return err
+	}
+	if p.Mode == "service" && engine.IsDocker(p.backend) {
+		report["checks"] = map[string]bool{"docker": true, "compose": true}
+	}
+	if p.Doctor != nil {
+		if err = p.ready(ctx, expected); err != nil {
+			return err
+		}
+		cfg, e := config.Load(p.data)
+		if e != nil || cfg.InstallID != expected.InstallID || cfg.Generation != expected.Generation || cfg.Backend != expected.Backend {
+			return bad("Gateway changed during activation.")
+		}
+	}
 	if p.Mode == "task" {
-		if err = p.editPath(&r, false, &undo); err != nil {
+		if err = p.editPath(&r, false); err != nil {
 			return err
 		}
 	}
+	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {
+		result, e := hostmap.ApplyGuarded(ctx, p.Sandbox, false, func(before, after, lease string) error {
+			journal.Changes.HostsLease = lease
+			journal.Changes.Hosts = &fingerprints{Before: before, After: after}
+			return p.tx.save()
+		})
+		report["hosts"] = result
+		if e != nil {
+			if journal.Changes.Hosts != nil {
+				return e
+			}
+			report["hosts_warning"] = e.Error()
+		} else if result == "added" {
+			r.Hosts = true
+		}
+	}
+	r.Installing, r.InitializingID, r.Backend = false, "", p.backend
 	state, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	previous := ""
-	if installed {
-		bytes, readErr := config.ReadManagedFile(p.state)
-		if readErr != nil {
-			return readErr
-		}
-		previous = digest(bytes)
-	}
-	if err = undo.replace(p.state, state, 0600, previous); err != nil {
+	previous, err := config.ReadManagedFile(p.state)
+	if err != nil {
 		return err
 	}
-	if p.Sandbox == "" {
-		if p.Mode != "service" {
-			report["checks"] = p.checks(ctx)
-		}
-		if err = p.activate(ctx, installed); err != nil {
-			return err
-		}
-		if p.Mode == "service" {
-			report["checks"] = map[string]bool{"docker": true, "compose": true}
-		}
-	}
-	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {
-		result, e := hostmap.Apply(ctx, p.Sandbox, false)
-		report["hosts"] = result
-		if e != nil {
-			report["hosts_warning"] = e.Error()
-		} else if result == "added" && !r.Hosts {
-			// A pre-existing mapping may belong to another installation.
-			// Claim only a line actually added by this operation.
-			r.Hosts = true
-			owned, _ := json.Marshal(r)
-			if e = atomicFile(p.state, owned, 0600); e != nil {
-				_, rollback := hostmap.Apply(ctx, p.Sandbox, true)
-				report["hosts_warning"] = errors.Join(e, rollback).Error()
-			}
-		}
-	}
-	return nil
+	return p.replace("receipt", state, 0600, digest(previous))
 }
 
 func (p plan) checks(ctx context.Context) map[string]bool {
 	checks := map[string]bool{}
-	if docker, err := engine.DockerPath(); err == nil {
-		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		check, e := engine.DockerCommand(probe, docker, "version", "--format", "{{.Server.Version}}")
-		if e != nil {
-			checks["docker"] = false
-			return checks
-		}
-		config.HideWindow(check)
-		checks["docker"] = check.Run() == nil
-	} else {
-		checks["docker"] = false
+	cfg, err := config.Load(p.data)
+	if err != nil {
+		return checks
 	}
+	backend, err := engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort), cfg.Backend)
+	if err != nil {
+		return checks
+	}
+	checks[backend.Info().Backend] = backend.Preflight(ctx) == nil
 	if p.Mode == "systemd" {
 		_, err := exec.LookPath("avahi-publish-address")
 		checks["avahi"] = err == nil
@@ -556,7 +737,7 @@ func (p plan) uninstall(ctx context.Context, r receipt, installed bool, report m
 			}
 		}
 		if p.Mode == "task" && r.AddedPath {
-			if err := p.editPath(&r, true, nil); err != nil {
+			if err := p.editPath(&r, true); err != nil {
 				return err
 			}
 		}
@@ -620,10 +801,14 @@ func (p plan) down(ctx context.Context) error {
 	if idle {
 		defer lock.Unlock()
 		engineClient := engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort)
-		if _, err = os.Stat(filepath.Join(p.data, "deploy", "compose.base.yml")); errors.Is(err, os.ErrNotExist) {
+		backend, err := engine.ResolveRuntime(engineClient, cfg.Backend)
+		if err != nil {
+			return err
+		}
+		if _, err = os.Stat(filepath.Join(p.data, "deploy", "compose.base.yml")); engine.IsDocker(cfg.Backend) && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return engineClient.Down(ctx)
+		return backend.Stop(ctx)
 	}
 	exe, err := os.Executable()
 	if err != nil {

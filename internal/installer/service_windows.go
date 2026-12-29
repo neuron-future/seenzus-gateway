@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -62,11 +63,28 @@ func (p plan) verifyService(service *mgr.Service) error {
 	}
 	return nil
 }
+
+// Only a confirmed missing service permits creation on replay. The caller
+// validates even a successfully opened handle before changing the service.
+func acquireService(installed bool, open, create func() (*mgr.Service, error)) (*mgr.Service, bool, error) {
+	if installed {
+		service, err := open()
+		if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return service, false, err
+		}
+	}
+	s, err := create()
+	return s, err == nil, err
+}
+
 func (p plan) startService(installed bool) error {
 	if err := engine.CheckAdminExecutable(p.binary); err != nil {
 		return err
 	}
 	ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE")
+	if !engine.IsDocker(p.backend) {
+		ref = ""
+	}
 	if ref != "" && !serviceImage.MatchString(ref) {
 		return errors.New("expected a digest-pinned service engine")
 	}
@@ -75,23 +93,21 @@ func (p plan) startService(installed bool) error {
 		return err
 	}
 	defer m.Disconnect()
-	var service *mgr.Service
-	if installed {
-		service, err = m.OpenService(serviceName)
-	} else {
-		service, err = m.CreateService(serviceName, p.binary, mgr.Config{
+	service, created, err := acquireService(installed, func() (*mgr.Service, error) { return m.OpenService(serviceName) }, func() (*mgr.Service, error) {
+		return m.CreateService(serviceName, p.binary, mgr.Config{
 			ServiceStartName: serviceAccount,
-			DisplayName:      "seenzus-gateway", Description: "Local seenzus-gateway for a system Docker engine",
+			DisplayName:      "seenzus-gateway", Description: "Local seenzus-gateway",
 			StartType: mgr.StartAutomatic, DelayedAutoStart: true, ErrorControl: mgr.ErrorNormal,
 		}, serviceArg)
-	}
+	})
 	if err != nil {
 		return err
 	}
 	defer service.Close()
-	if err = p.verifyService(service); err == nil {
-		err = p.protectServiceData()
+	if err = p.verifyService(service); err != nil {
+		return err
 	}
+	err = p.protectServiceData()
 	if err == nil {
 		err = service.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: 5 * time.Second}}, 86400)
 	}
@@ -126,13 +142,14 @@ func (p plan) startService(installed bool) error {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	if err != nil && !installed {
+	if err != nil && created {
 		_ = service.Delete()
 	}
 	return err
 }
 
-func (p plan) removeService(ctx context.Context) error {
+func (p plan) removeService(ctx context.Context) error { return p.stopService(ctx, true) }
+func (p plan) stopService(ctx context.Context, remove bool) error {
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
@@ -157,6 +174,9 @@ func (p plan) removeService(ctx context.Context) error {
 			return e
 		}
 		if state.State == svc.Stopped {
+			if !remove {
+				return nil
+			}
 			return service.Delete()
 		}
 		if state.State == svc.Running {
@@ -245,7 +265,11 @@ func (h serviceHandler) Execute(args []string, requests <-chan svc.ChangeRequest
 	}
 	probe, stop := context.WithTimeout(ctx, 5*time.Minute)
 	defer stop()
-	if prepareServiceEngine(probe, h.data, args) != nil {
+	cfg, err := config.Load(h.data)
+	if err != nil {
+		return true, 1
+	}
+	if engine.IsDocker(cfg.Backend) && prepareServiceEngine(probe, h.data, args) != nil {
 		return true, 1
 	}
 	stop()
@@ -287,4 +311,73 @@ func ServiceMain() (bool, error) {
 		return true, err
 	}
 	return true, svc.Run(serviceName, serviceHandler{data: filepath.Join(root, "seenzus-gateway", "data")})
+}
+
+func (p plan) queryHost(ctx context.Context) (hostState, error) {
+	if p.Mode == "task" {
+		if err := p.checkTask(ctx); errors.Is(err, errTaskMissing) {
+			return hostState{}, nil
+		} else if err != nil {
+			return hostState{}, err
+		}
+		// Use the same scheduler account and task identifier as checkTask.
+		cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(p.wscript), "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); $s.GetFolder('\').GetTask($env:SEENZUS_GATEWAY_TASK_NAME).State`)
+		cmd.Env = append(os.Environ(), "SEENZUS_GATEWAY_TASK_NAME="+strings.TrimPrefix(p.taskName(), `\`), "PSModuleAnalysisCachePath=NUL")
+		config.HideWindow(cmd)
+		out, err := cmd.Output()
+		if err != nil {
+			return hostState{}, err
+		}
+		state := strings.TrimSpace(string(out))
+		if state != "3" && state != "4" {
+			return hostState{}, errors.New("task is disabled or transitioning")
+		}
+		return hostState{Registered: true, Enabled: true, Running: state == "4"}, nil
+	}
+	m, err := mgr.Connect()
+	if err != nil {
+		return hostState{}, err
+	}
+	defer m.Disconnect()
+	service, err := m.OpenService(serviceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return hostState{}, nil
+	}
+	if err != nil {
+		return hostState{}, err
+	}
+	defer service.Close()
+	if err = p.verifyService(service); err != nil {
+		return hostState{}, err
+	}
+	state, err := service.Query()
+	if err != nil {
+		return hostState{}, err
+	}
+	if state.State != svc.Running && state.State != svc.Stopped {
+		return hostState{}, errors.New("service is transitioning")
+	}
+	return hostState{Registered: true, Enabled: true, Running: state.State == svc.Running}, nil
+}
+
+func (p plan) pauseHost(ctx context.Context, cur hostState, remove bool) error {
+	if p.Mode == "service" {
+		return p.stopService(ctx, remove)
+	}
+	if cur.Running {
+		if err := p.down(ctx); err != nil {
+			return err
+		}
+	}
+	if remove {
+		return p.deactivate(ctx)
+	}
+	return nil
+}
+
+func (p plan) resumeHost(ctx context.Context, prior hostState) error {
+	if prior.Running {
+		return p.activate(ctx, true)
+	}
+	return nil
 }

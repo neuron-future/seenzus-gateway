@@ -7,7 +7,7 @@ VERSION = "2026.12.2"
 TARGET = f"/config/deps/ha-{VERSION}-py314"
 ENTRY = "usr/local/bin/seenzus-gateway-engine-entry"
 # Installed appliances have no source checkout. Update together with engine/entrypoint.sh.
-ENTRY_SHA256 = "b334132a29b192f7f7f43216bccad9a42639e9bd683233e7ae44a90adf4969d6"
+ENTRY_SHA256 = "a419119234a579f045877797a88e44fb48581f9ff68ec14411f91cf7f027835a"
 UV = "etc/uv/uv.toml"
 SITE = "opt/venv/lib/python3.14/site-packages/"
 DIST = f"homeassistant-{VERSION}.dist-info"

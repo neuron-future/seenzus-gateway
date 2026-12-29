@@ -231,6 +231,7 @@ jobs:
           /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py scripts/test_anonymous_engine.py
           npm --prefix web ci
           npm --prefix web run build
+          /usr/bin/python3 -B -m unittest scripts/test_platform_runtimes.py scripts/test_native_artifacts.py
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
@@ -263,19 +264,35 @@ jobs:
         name: Sign and verify all four binaries against the approved pin and OCI index
         shell: bash
         env:
+          RUNTIME_MANIFEST_SHA256: ${{ vars.SEENZUS_GATEWAY_RUNTIME_MANIFEST_SHA256 }}
           SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64: ${{ secrets.SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64 }}
         run: |
           set +x
           set -euo pipefail
           export -n SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
+          native_args=()
+          manifest=release/platform-runtimes.json
+          if [[ -n "$RUNTIME_MANIFEST_SHA256" || -e "$manifest" || -L "$manifest" ]]; then
+            [[ "$RUNTIME_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            git ls-files --error-unmatch -- "$manifest" >/dev/null
+            native_args=(--runtime-manifest "$manifest" --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256")
+          fi
           printf '%s' "$SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64" | base64 -d |
-            /usr/bin/python3 -B scripts/release.py --tag "$GITHUB_REF_NAME" --engine-image "$ENGINE_REF" \
+            /usr/bin/python3 -B scripts/release.py "${native_args[@]}" --tag "$GITHUB_REF_NAME" --engine-image "$ENGINE_REF" \
               --engine-packages "$RUNNER_TEMP/sources/engine-debian-packages.tsv" --proof-dir "$RUNNER_TEMP/proofs" \
               --ota-sign-stdin --ota-base-url https://neuron-future.github.io/seenzus-gateway-releases/ota --ota-channel stable
           unset SEENZUS_GATEWAY_OTA_SIGNING_KEY_B64
           /usr/bin/python3 -B scripts/check_compliance.py
           (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
           /usr/bin/python3 -B scripts/ota_pages.py "$GITHUB_REF_NAME" --expected-public-key "$OTA_PUBLIC_KEY_HEX"
+      - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true' && vars.SEENZUS_GATEWAY_RUNTIME_MANIFEST_SHA256 != ''
+        name: Preserve verified native installers separately from Docker and stable OTA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: seenzus-gateway-native-${{ github.ref_name }}-${{ github.run_attempt }}
+          path: output/m3/native/
+          if-no-files-found: error
+          compression-level: 0
       - if: steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'
         name: Verify the control image pin on both architectures
         run: |
