@@ -93,7 +93,7 @@ func TestArtifactSourcesAndCache(t *testing.T) {
 	for _, source := range []string{"http://wrong.invalid/a", "https://wrong.invalid/a?x", "https://wrong.invalid/../a", "file:///tmp/blob", "https://wrong.invalid/a#b"} {
 		b := a
 		b.Sources = []string{source}
-		if b.validate() == nil {
+		if b.Validate() == nil {
 			t.Fatal("invalid source")
 		}
 	}
@@ -179,7 +179,7 @@ func TestProvisionRebootAndDesktop(t *testing.T) {
 	if _, err = Run(t.Context(), p.Options); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(opened, []string{"http://127.0.0.1:19011/"}) || !slices.Equal(f.events, []string{"disarm", "trial"}) {
+	if !slices.Equal(opened, []string{"http://127.0.0.1:19011/"}) || !slices.Equal(f.events, []string{"trial", "disarm"}) {
 		t.Fatal(opened, f.events)
 	}
 	p.OpenWeb = nil

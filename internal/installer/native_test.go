@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -234,11 +235,100 @@ func TestNativeRepairAfterReboot(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.requirement = Available
+	p.Doctor = func(context.Context, string) (any, error) { return nil, context.DeadlineExceeded }
+	if _, err = Run(t.Context(), p.Options); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("expected a failed repair", err)
+	}
+	if state, e := p.checkpoint(); e != nil || state.Phase != "reboot" || state.Pending != state.Active || state.Pending == "" {
+		t.Fatal("repair lost its retry after rollback", state.Phase, e)
+	}
+	p.Doctor = doctorReady
 	if _, err = Run(t.Context(), p.Options); err != nil {
 		t.Fatal(err)
 	}
 	after, err := config.Load(p.data)
 	if err != nil || after.InstallID != before.InstallID || after.Generation != before.Generation || strings.Join(f.events, ",") != "arm,enable,disarm" {
 		t.Fatal("unexpected retrial", f.events, err)
+	}
+}
+
+type desktopRetry struct{ attempts int }
+
+func (*desktopRetry) ArmResume(context.Context) error { return errors.ErrUnsupported }
+func (*desktopRetry) ConfirmEnable() bool             { return false }
+func (r *desktopRetry) DisarmResume(context.Context) error {
+	r.attempts++
+	if r.attempts == 1 {
+		return errors.New("retry login cleanup")
+	}
+	return nil
+}
+
+// Exercise the real linked selector, adapter, verified cache and GUI handoff.
+// The sandbox marker prevents host operations or VM startup.
+func TestDesktopNativePackage(t *testing.T) {
+	p := sandbox(t)
+	p.NoHosts, p.Doctor = true, doctorReady
+	t.Setenv("SEENZUS_GATEWAY_LISTEN", "127.0.0.1:19546")
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	old, pin, size, urls := engine.ReleaseRuntime, engine.ReleaseEngine, ReleaseRuntimeSize, ReleaseRuntimeURL
+	defer func() {
+		engine.ReleaseRuntime, engine.ReleaseEngine, ReleaseRuntimeSize, ReleaseRuntimeURL = old, pin, size, urls
+	}()
+	payload := runtimeArchive(t, "bin/podman", "bin/limactl", "base.img")
+	if runtime.GOOS == "linux" {
+		payload = runtimeArchive(t, "bin/podman")
+	}
+	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	engine.ReleaseRuntime, ReleaseRuntimeSize, ReleaseRuntimeURL = digest(payload), strconv.Itoa(len(payload)), ""
+	sidecar := filepath.Join(p.Sandbox, "runtime.bin")
+	p.Gateway = &EmbeddedGateway{Bytes: []byte("cli"), SHA256: digest([]byte("cli")), OfflinePath: sidecar}
+	var opened []string
+	p.OpenWeb = func(url string) error { opened = append(opened, url); return nil }
+	writeFixture(t, sidecar, "bad")
+	if _, err := Run(t.Context(), p.Options); !errors.Is(err, ErrIntegrity) || len(opened) != 0 {
+		t.Fatal("accepted corrupt sidecar", err)
+	}
+	absent(t, p.binary)
+	writeFixture(t, sidecar, string(payload))
+	hook := new(desktopRetry)
+	if runtime.GOOS == "windows" {
+		// Simulate a GUI-owned checkpoint after WSL enablement. A normal
+		// CLI invocation must not take over this transaction.
+		state, e := p.checkpoint()
+		if e != nil {
+			t.Fatal(e)
+		}
+		state.Phase, state.Pending, state.Backend = "reboot", engine.ReleaseRuntime, "wsl2"
+		state.OpenWeb, state.DesktopResume = true, true
+		if e = p.saveCheckpoint(&state); e != nil {
+			t.Fatal(e)
+		}
+		agent := p
+		agent.Gateway, agent.OpenWeb = nil, nil
+		ReleaseRuntimeURL = "https://example.invalid/runtime.tar"
+		if agent.selectPackage() == nil {
+			t.Fatal("CLI took over desktop resume")
+		}
+		ReleaseRuntimeURL = ""
+		p.Gateway.Resume, p.ResumeOnly = hook, true
+	}
+	result, err := Run(t.Context(), p.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := result.(map[string]any)
+	state, err := p.checkpoint()
+	if err != nil || state.Phase != "ready" || state.Active != engine.ReleaseRuntime || report["runtime_backend"] != engine.NativeBackend(runtime.GOOS) ||
+		report["runtime_sha256"] != engine.ReleaseRuntime || readFixture(t, p.binary) != "cli" || len(opened) != 1 || opened[0] != "http://127.0.0.1:19546/" {
+		t.Fatal("native desktop handoff", state.Phase, opened, err)
+	}
+	if runtime.GOOS == "windows" {
+		if hook.attempts != 1 || state.DesktopResume || state.OpenWeb {
+			t.Fatal("native adapter lost GUI cleanup")
+		}
+		if _, err = Run(t.Context(), p.Options); err != nil || hook.attempts != 2 || len(opened) != 1 {
+			t.Fatal("leftover login should only disarm", err)
+		}
 	}
 }

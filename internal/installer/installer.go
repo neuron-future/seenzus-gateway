@@ -31,7 +31,26 @@ type Options struct {
 	Doctor                                     Doctor
 	OpenWeb                                    func(string) error
 	ResumeWeb                                  func(string) error
-	sandboxRuntime                             engine.Runtime
+	// Desktop packages embed the normal console/daemon executable. Never
+	// install the graphical launcher itself or accept a caller-supplied path.
+	Gateway        *EmbeddedGateway
+	ResumeOnly     bool
+	sandboxRuntime engine.Runtime
+}
+
+type EmbeddedGateway struct {
+	Bytes  []byte
+	SHA256 string
+	// Only the graphical launcher supplies an offline sidecar or owns a
+	// persistent Windows login entry. The native adapter still owns setup.
+	OfflinePath string
+	Resume      DesktopResume
+}
+
+type DesktopResume interface {
+	ArmResume(context.Context) error
+	DisarmResume(context.Context) error
+	ConfirmEnable() bool
 }
 
 type plan struct {
@@ -59,12 +78,24 @@ func bad(message string) error { return config.NewError(2, "installer_options", 
 
 func prepare(opts Options) (plan, error) {
 	p := plan{Options: opts}
+	if opts.ResumeOnly {
+		hasPlatform := opts.Distribution != nil && opts.Distribution.Platform != nil
+		if opts.DryRun || opts.Gateway == nil || (!hasPlatform && opts.Gateway.Resume == nil) {
+			return p, bad("Expected a pending desktop deployment.")
+		}
+	}
+	if g := opts.Gateway; g != nil {
+		if opts.Uninstall || opts.OpenWeb == nil || opts.Scope == "system" || opts.Mode == "service" ||
+			len(g.Bytes) == 0 || digest(g.Bytes) != g.SHA256 {
+			return p, ErrIntegrity
+		}
+	}
 	if opts.Uninstall && (opts.Distribution != nil || opts.OpenWeb != nil || opts.Doctor != nil) ||
 		(opts.OpenWeb != nil || opts.Distribution != nil) && opts.Doctor == nil {
 		return p, bad("Runtime and desktop setup require installation with a local doctor.")
 	}
 	if opts.Distribution != nil {
-		if err := opts.Distribution.Artifact.validate(); err != nil {
+		if err := opts.Distribution.Artifact.Validate(); err != nil {
 			return p, err
 		}
 	}
@@ -94,6 +125,9 @@ func prepare(opts Options) (plan, error) {
 		}
 	} else if err := systemPlan(&p); err != nil {
 		return p, err
+	}
+	if p.Gateway != nil && (p.Scope != "user" || (p.Mode != "task" && p.Mode != "launchd")) {
+		return p, bad("Desktop setup requires user login startup.")
 	}
 	p.state = p.binary + ".install.json"
 	for _, name := range []string{"config.json", ".daemon.lock", ".settings.lock", "private/daemon.json", "deploy/compose.base.yml", "deploy/compose.machine.yml", "deploy/engine_guard.py"} {
@@ -229,6 +263,34 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		// Keep the empty lock file so a concurrent installer cannot acquire a
 		// different inode between Unlock and Remove.
 		defer lock.Unlock()
+		if p.ResumeOnly {
+			state, err := p.checkpoint()
+			if err != nil {
+				return nil, err
+			}
+			if state.Phase == "ready" || state.Phase == "idle" {
+				// Commit or cancellation already completed. A stale login
+				// entry only retries cleanup, never activation or Web launch.
+				var cleanup error
+				if p.Gateway.Resume != nil {
+					cleanup = p.Gateway.Resume.DisarmResume(ctx)
+				} else {
+					cleanup = p.Distribution.Platform.DisarmResume(ctx)
+				}
+				if cleanup != nil {
+					report["resume_cleanup_pending"] = true
+				}
+				return report, nil
+			}
+			if state.Phase != "reboot" && !state.ResumeArmed {
+				return nil, bad("No matching restart pending for this package.")
+			}
+			// Linked native packages check the pending digest, backend and
+			// entry point in selectPackage below, before recovery.
+			if d := p.Distribution; d != nil && (state.Pending != d.Artifact.SHA256 || state.Backend != d.Backend) {
+				return nil, bad("No matching restart pending for this package.")
+			}
+		}
 		if p.Scope == "system" {
 			validate := config.ValidateSystemData
 			if !p.Uninstall && p.Mode == "systemd" {
@@ -248,6 +310,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		// have published a provisional or final receipt for an uncommitted host.
 		if err = p.selectPackage(); err != nil {
 			return nil, err
+		}
+		if p.ResumeOnly && p.Distribution == nil {
+			return nil, bad("Missing runtime for pending restart.")
 		}
 		if err = p.recoverInstall(ctx); err != nil {
 			return nil, err
@@ -351,7 +416,13 @@ func Run(ctx context.Context, opts Options) (any, error) {
 				}
 			}
 		}
-		if err := engine.VerifyInstallEngine(ctx, p.data, os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE"), p.Mode == "service" || p.Scope == "system", prior); err != nil {
+		selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
+		// Finder and Explorer launch the signed-in user's package directly,
+		// without the CLI wrapper that normally supplies the selected image.
+		if p.Gateway != nil && selected == "" {
+			selected = engine.ReleaseEngine
+		}
+		if err := engine.VerifyInstallEngine(ctx, p.data, selected, p.Mode == "service" || p.Scope == "system", prior); err != nil {
 			return nil, err
 		}
 		report["engine_image"] = engine.ReleaseEngine
@@ -360,6 +431,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		return report, nil
 	}
 	if p.Mode != "service" && updater.HasPending(p.data) {
+		if p.Gateway != nil {
+			return nil, bad("Complete the pending update before desktop setup.")
+		}
 		if _, installed, loadErr := p.load(); loadErr != nil || !installed {
 			return nil, bad("Invalid pending installation.")
 		}
@@ -399,7 +473,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		report["dashboard_status"] = "seenzus-gateway status --target local"
 	}
 	if p.OpenWeb != nil {
-		if err = p.openLocal(); err != nil {
+		if err = p.openLocal(report); err != nil {
 			return report, err
 		}
 	}
@@ -465,6 +539,29 @@ func (p plan) initData(reservation string) error {
 }
 
 func (p plan) install(ctx context.Context, old receipt, installed bool, report map[string]any) error {
+	if p.Gateway != nil && installed && (old.SHA256 != p.Gateway.SHA256 || old.Deactivated) {
+		return bad("Use the original gateway package or the supported update path.")
+	}
+	// A compatibility package does not provision an engine. Check its
+	// existing runtime before reserving a new identity or changing files.
+	if p.Gateway != nil && p.Distribution == nil {
+		cfg, err := config.Load(p.data)
+		if errors.Is(err, os.ErrNotExist) {
+			cfg, err = installDefaults()
+		}
+		if err != nil {
+			return err
+		}
+		backend, err := p.hostRuntime(cfg)
+		if err != nil {
+			return err
+		}
+		if backend != nil {
+			if err := backend.Preflight(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	return p.provision(ctx, func(tx *transaction) error {
 		p.tx = tx
 		return p.applyInstall(ctx, old, installed, report)
@@ -472,13 +569,22 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 }
 
 func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, report map[string]any) error {
-	source, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	binary, err := os.ReadFile(source)
-	if err != nil {
-		return err
+	var binary []byte
+	var err error
+	if g := p.Gateway; g != nil {
+		binary = g.Bytes
+		if digest(binary) != g.SHA256 {
+			return ErrIntegrity
+		}
+	} else {
+		source, e := os.Executable()
+		if e != nil {
+			return e
+		}
+		binary, err = os.ReadFile(source)
+		if err != nil {
+			return err
+		}
 	}
 	r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest(binary), AddedPath: old.AddedPath, PathWasMissing: old.PathWasMissing, Hosts: old.Hosts}
 	if engine.IsDocker(p.backend) && engine.ReleaseEngine != "" {

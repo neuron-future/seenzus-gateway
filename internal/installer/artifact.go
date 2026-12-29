@@ -24,6 +24,9 @@ type Artifact struct {
 	SHA256  string
 	Size    int64
 	Sources []string
+	// Optional fixed sidecar supplied by the trusted package. Offline
+	// installs never fall back to the network, even on a digest mismatch.
+	OfflinePath string
 }
 
 var ErrIntegrity = engine.ErrRuntimeIntegrity
@@ -33,9 +36,13 @@ func validDigest(s string) bool {
 	return e == nil && len(sum) == sha256.Size && hex.EncodeToString(sum) == s
 }
 
-func (a Artifact) validate() error {
-	if !validDigest(a.SHA256) || a.Size <= 0 || a.Size > 32<<30 || len(a.Sources) == 0 {
+// Validate checks trusted package metadata without touching the network or disk.
+func (a Artifact) Validate() error {
+	if !validDigest(a.SHA256) || a.Size <= 0 || a.Size > 32<<30 || (len(a.Sources) == 0) != (a.OfflinePath != "") {
 		return bad("Invalid runtime package metadata.")
+	}
+	if a.OfflinePath != "" && (!filepath.IsAbs(a.OfflinePath) || filepath.Clean(a.OfflinePath) != a.OfflinePath || strings.HasPrefix(a.OfflinePath, `\\`)) {
+		return bad("Invalid offline package path.")
 	}
 	for _, src := range a.Sources {
 		if !config.PublicBaseURL(src) {
@@ -181,7 +188,7 @@ func (a Artifact) open(root *os.Root) (*verifiedReader, error) {
 }
 
 func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTripper) (*verifiedReader, error) {
-	if err := a.validate(); err != nil {
+	if err := a.Validate(); err != nil {
 		return nil, err
 	}
 	root, err := cacheRoot(dir)
@@ -191,6 +198,30 @@ func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTri
 	defer root.Close()
 	if f, e := a.open(root); !errors.Is(e, os.ErrNotExist) && !errors.Is(e, ErrIntegrity) {
 		return f, e
+	}
+	if a.OfflinePath != "" {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := checkPath(a.OfflinePath); err != nil {
+			return nil, err
+		}
+		st, err := os.Lstat(a.OfflinePath)
+		if err != nil || !st.Mode().IsRegular() || st.Size() != a.Size {
+			return nil, ErrIntegrity
+		}
+		f, err := os.Open(a.OfflinePath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if current, err := f.Stat(); err != nil || !os.SameFile(st, current) {
+			return nil, ErrIntegrity
+		}
+		if err := a.store(root, f); err != nil {
+			return nil, err
+		}
+		return a.open(root)
 	}
 	if transport == nil {
 		direct := &http.Transport{Proxy: nil, DisableCompression: true, ResponseHeaderTimeout: 30 * time.Second}

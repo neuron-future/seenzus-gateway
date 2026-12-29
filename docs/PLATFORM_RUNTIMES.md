@@ -58,7 +58,7 @@ systemd=true
 
 **不支持预先导出固定盘或额外用户共享的聚合 virtiofs。** 发行版的 `[automount] enabled=false` 无法限制宿主预导出。即使只绑定了引擎目录，聚合根仍可暴露其他数据。发现额外导出或无法核实聚合范围时，启动检查返回 `runtime_wsl_aggregate_unsupported`，认证状态的 `runtime.diagnostic` 说明原因。不会自动放宽隔离、改用整盘挂载或修改宿主配置。
 
-Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
+Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，原生 CLI 包使用当前用户 RunOnce 续装。[图形桌面包](DESKTOP_INSTALLER.md) 复用同一原生后端，改由图形入口管理带归属校验的当前用户 Run 项。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
 
 ## 诊断与验收
 

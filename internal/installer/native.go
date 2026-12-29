@@ -23,6 +23,20 @@ import (
 // trusted package builder. Ordinary Docker ZIPs have no runtime payload.
 var ReleaseRuntimeSize, ReleaseRuntimeURL string
 
+// LinkedArtifact uses the same immutable release fields in the launcher
+// and the installed gateway. Offline builds never acquire a network source.
+func LinkedArtifact(offlinePath string) (Artifact, error) {
+	size, err := strconv.ParseInt(ReleaseRuntimeSize, 10, 64)
+	if err != nil || !config.ValidEngineImage(engine.ReleaseEngine) || !strings.HasPrefix(engine.ReleaseEngine, config.EngineRepository+"@sha256:") {
+		return Artifact{}, bad("Incomplete native runtime release.")
+	}
+	a := Artifact{SHA256: engine.ReleaseRuntime, Size: size, OfflinePath: offlinePath}
+	if ReleaseRuntimeURL != "" {
+		a.Sources = strings.Split(ReleaseRuntimeURL, ",")
+	}
+	return a, a.Validate()
+}
+
 func (p *plan) selectPackage() error {
 	if p.Distribution != nil || p.Uninstall || p.Scope != "user" || engine.ReleaseRuntime == "" {
 		return nil
@@ -37,6 +51,9 @@ func (p *plan) selectPackage() error {
 		return e
 	}
 	if state.Pending != "" {
+		if (state.Phase == "reboot" || state.ResumeArmed) && state.DesktopResume != (p.Gateway != nil && p.Gateway.Resume != nil) {
+			return bad("Resume with the original installer entry point.")
+		}
 		if state.Pending != engine.ReleaseRuntime || state.Backend != backend {
 			return bad("Resume the original runtime package.")
 		}
@@ -55,12 +72,15 @@ func (p *plan) selectPackage() error {
 			}
 		}
 	}
-	size, err := strconv.ParseInt(ReleaseRuntimeSize, 10, 64)
-	if err != nil || backend == "" || p.Doctor == nil || !config.ValidEngineImage(engine.ReleaseEngine) || !strings.HasPrefix(engine.ReleaseEngine, config.EngineRepository+"@sha256:") {
+	if backend == "" || p.Doctor == nil {
 		return bad("Incomplete native runtime release.")
 	}
-	a := Artifact{SHA256: engine.ReleaseRuntime, Size: size, Sources: strings.Split(ReleaseRuntimeURL, ",")}
-	if err = a.validate(); err != nil {
+	var offline string
+	if p.Gateway != nil {
+		offline = p.Gateway.OfflinePath
+	}
+	a, err := LinkedArtifact(offline)
+	if err != nil {
 		return err
 	}
 	p.Distribution = &Distribution{Backend: backend, Artifact: a, Platform: &nativePlatform{plan: *p}}
