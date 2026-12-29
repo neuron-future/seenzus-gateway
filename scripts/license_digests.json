@@ -10,6 +10,7 @@
   "Preact (MIT) / preact 10.26.9": "ecc934075c786ff5a83b109f49b32b1efb57cd99410e194e15b01dc144dc7fd5",
   "Unicode License v3 (Unicode-3.0) / Unicode 17 CaseFolding.txt / https://www.unicode.org/license.txt": "8fa201617d2c10c64205a88903dfac046417e6b95748e36b492026fbc38c5b94",
   "Vite 6.4.3 module preload helper (MIT)": "2adaba77251a1b1f9def19c3a79e91bda053f61678c32f847123e8fcf11e1ac8",
+  "aiofiles 25.1.0 (Apache-2.0)": "035d9b53f27bbc17393ec2ffac723f7bee4f946b76d01447dfd938b690318de3",
   "github.com/eclipse/paho.mqtt.golang v1.5.2 (EPL-2.0 / EDL-1.0) / https://github.com/eclipse/paho.mqtt.golang/tree/v1.5.2": "6f94005788be0628312a0a161e0efed16a71d270f45539d23118e6081ebfdc69",
   "github.com/godbus/dbus/v5 v5.2.2 (BSD-2-Clause)": "e12c81531f3c1821fc36e5f79dbae484c398355de2b4f063cb33e11362ac6913",
   "github.com/gofrs/flock v0.13.2 (BSD-3-Clause)": "cef3188dc38a445906734229da05fd381f21c4f8f985bd4c1e35363c61a68017",
@@ -21,5 +22,8 @@
   "golang.org/x/sync v0.19.0 (BSD-3-Clause)": "22975ebe413674bc619428a26e53412013dccffa69e2f27100dbd8d946fde287",
   "golang.org/x/sys v0.51.0 (BSD-3-Clause)": "22975ebe413674bc619428a26e53412013dccffa69e2f27100dbd8d946fde287",
   "golang.org/x/term v0.49.0 (BSD-3-Clause)": "22975ebe413674bc619428a26e53412013dccffa69e2f27100dbd8d946fde287",
+  "pycryptodome 4.8.1 (BSD-2-Clause AND Unlicense AND MIT)": "b8b044d0e0da53b0b4ba2c90fc44cd39870b5069c779661bca40e3b257ac733d",
+  "pycryptodome 4.8.1 / src/mldsa-native (Apache-2.0 OR ISC OR MIT)": "b9f3ba74c186d318f63214fbf05c5d6c9d3db1198812cece5f790959b67d50d8",
+  "pycryptodome 4.8.1 / src/mlkem-native (Apache-2.0 OR ISC OR MIT)": "74a098f2b584e4dbf8bfce17de2b52ed8ba5c157fbf03c97b141f9ff60a972f5",
   "qrcode-generator 1.4.4 (MIT) / https://github.com/kazuhikoarase/qrcode-generator/blob/master/LICENSE": "5c851cc51ed6ff53e4b3b0cbaf99c8c14aac934b8b59e5d5d212fc2efc78c9fe"
 }

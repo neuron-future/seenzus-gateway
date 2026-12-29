@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/sha256"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,14 @@ import (
 // before recovery, setup, or evaluation of any existing Compose templates.
 func ValidateSystemData(root string) error {
 	return validateSystemData(root, validateSystemTree)
+}
+
+// ValidateSystemInstall is only for the first system install under the
+// receipt lock. Daemon starts, uninstalls and restores never take this path.
+func ValidateSystemInstall(root string) error {
+	return validateSystemData(root, func(abs string) error {
+		return restoreView{firstInstall: true}.validate(abs, filepath.WalkDir)
+	})
 }
 
 // ValidateSystemRestore checks the post-swap layout without moving any files.
@@ -169,8 +178,9 @@ func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error
 }
 
 type restoreView struct {
-	stage   string
-	managed []string
+	firstInstall bool
+	stage        string
+	managed      []string
 }
 
 // Retry a fresh enumeration, never turn a missed check into an admission.
@@ -269,6 +279,16 @@ func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDir
 	if err != nil || len(entries) == 0 {
 		return err
 	}
+	if v.firstInstall && slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == ownerFile }) {
+		if _, e := os.Lstat(filepath.Join(root, "config.json")); errors.Is(e, os.ErrNotExist) {
+			return validateOfflineInstall(root, info, entries)
+		}
+		// A retained or reviewed installation must have an already bound
+		// owner record. A raw seed cannot ride along with an old stamp.
+		if _, e := readOwner(root); e != nil {
+			return e
+		}
+	}
 	stamp, _ := os.ReadFile(filepath.Join(root, ".seenzus-gateway-installed-data"))
 	if string(stamp) == fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\n/usr/local/bin/seenzus-gateway"))) {
 		return nil
@@ -279,4 +299,52 @@ func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDir
 		return nil
 	}
 	return errors.New("unmanaged system data: migrate offline into a new root-only directory and review its configuration, credentials and deploy templates before explicit approval")
+}
+
+// The walk above has already rejected mount crossings and unsafe ownership.
+// No lock, stamp, review marker or runtime directory belongs in a seed.
+func validateOfflineInstall(root string, info fs.FileInfo, entries []fs.DirEntry) error {
+	invalid := errors.New("invalid offline provisioning: use a new private directory with the original owner approval and optional LAN settings")
+	if info.Mode() != os.ModeDir|0700 || len(entries) > 2 {
+		return invalid
+	}
+	owner := false
+	for _, entry := range entries {
+		fi, err := entry.Info()
+		if err != nil || !systemOwner(fi) || fi.Mode() != 0600 || fi.Size() > 8192 {
+			return invalid
+		}
+		if entry.Name() != ownerFile && entry.Name() != "web-lan.json" {
+			return invalid
+		}
+		data, err := ReadManagedFile(filepath.Join(root, entry.Name()))
+		if err != nil {
+			return invalid
+		}
+		if entry.Name() == ownerFile {
+			owner = len(data) <= 4096 && validOfflineSeed(data)
+			continue
+		}
+		var lan struct {
+			Listen      string `json:"listen"`
+			Certificate string `json:"certificate"`
+			Key         string `json:"key"`
+		}
+		if json.Unmarshal(data, &lan, json.RejectUnknownMembers(true)) != nil || lan.Certificate == lan.Key {
+			return invalid
+		}
+		if _, err := LANListen(lan.Listen); err != nil {
+			return invalid
+		}
+		for _, path := range []string{lan.Certificate, lan.Key} {
+			if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") ||
+				path == "/" || path == root || strings.HasPrefix(path, root+"/") {
+				return invalid
+			}
+		}
+	}
+	if !owner {
+		return invalid
+	}
+	return nil
 }

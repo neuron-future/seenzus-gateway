@@ -6,6 +6,8 @@
 
 ## Build and start / 构建与启动
 
+Dashboard regression tests use Go, Node.js 22.13+ with built-in `node:sqlite` and desktop Chromium with the profile certificate manager. Set `SEENZUS_GATEWAY_CHROMIUM` to the browser executable. Run `npm --prefix web ci`, `npm --prefix web run build` and `npm --prefix web test`. The LAN suite uses a temporary browser profile and a loopback proxy for three synthetic HTTPS origins. It leaves system trust unchanged. The profile database format is browser-version dependent. Chromium 151 has been tested.
+
 Run from the repository root with Go 1.27 and Docker Compose. On Windows, build with `-o seenzus-gateway.exe` and invoke `.\seenzus-gateway.exe`. Choose an empty data directory for the first start.
 
 ```sh

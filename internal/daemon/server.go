@@ -38,6 +38,9 @@ import (
 type Server struct {
 	root, templates, listen string
 	publicURL, callbackURL  string
+	lanOrigin, lanState     string
+	instance                atomic.Value // install ID, also read by concurrent icon requests
+	ownerLimiter            ownerLimiter
 	allowDestructive        bool
 	agents                  *access.Store
 	sessions                *authsession.Manager
@@ -79,10 +82,15 @@ func (s *Server) reset() error {
 		if err = config.EnsureInstallID(s.root); err != nil {
 			return err
 		}
-		settings, err = config.Load(s.root)
-		if err != nil {
+		if settings, err = config.Load(s.root); err != nil {
 			return err
 		}
+	}
+	if previous := s.instance.Swap(settings.InstallID); previous != nil && previous != settings.InstallID {
+		s.browsers.mu.Lock()
+		clear(s.browsers.sessions)
+		clear(s.browsers.tickets)
+		s.browsers.mu.Unlock()
 	}
 	if s.sessions != nil {
 		s.waiter.Store(nil)
@@ -201,6 +209,9 @@ func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 }
 
 func (s *Server) restartIntegrationEngine(ctx context.Context) error {
+	if err := s.client.RefreshDiscovery(); err != nil {
+		return config.NewError(4, "activation_pending", "Integration not activated. Check the managed discovery helper before retrying.")
+	}
 	if err := s.runtime.Restart(ctx); err != nil {
 		return err
 	}
@@ -253,7 +264,7 @@ func (s *Server) info(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}, nil
+	return map[string]any{"dashboard": s.dashboardInfo(), "engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}, nil
 }
 
 func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[string]any) (any, error) {
@@ -663,6 +674,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // back a suggestion that the user has seen or declined.
 func keepOperatorChoices(restored *config.Settings, current config.Settings) {
 	restored.Backend, restored.Generation, restored.Initializing, restored.DaemonInitID = current.Backend, current.Generation, false, ""
+	restored.OwnerSetup = current.OwnerSetup
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
 	restored.OfferDeferred = current.OfferDeferred
 	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
@@ -765,6 +777,7 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 	// Pin the launch settings before recovery. Later resets in the same
 	// process must never adopt an installer's newly published generation.
 	s.bootIdentity, s.bootGeneration, s.bootBackend = cfg.InstallID, cfg.Generation, cfg.Backend
+	s.instance.Store(cfg.InstallID)
 	s.allowDestructive = allowDestructive && !readOnly
 	if e = s.configurePublicURL(); e != nil {
 		return e
@@ -813,9 +826,18 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 	}
 	defer listener.Close()
 	srv := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return ctx }}
-	done := make(chan error, 2)
+	done := make(chan error, 3)
+	var lanServer *http.Server
+	lan := s.lanListener()
+	if lan != nil {
+		defer lan.Close()
+		lanServer = &http.Server{Handler: http.HandlerFunc(s.serveLAN), ReadHeaderTimeout: srv.ReadHeaderTimeout, ReadTimeout: srv.ReadTimeout, IdleTimeout: srv.IdleTimeout, MaxHeaderBytes: srv.MaxHeaderBytes, BaseContext: srv.BaseContext}
+	}
 	// Acquire before serving so a queued startup cannot overtake a later down or restore.
 	s.gate.Lock()
+	if lanServer != nil {
+		go func() { done <- lanServer.Serve(lan) }()
+	}
 	go func() {
 		if cert != "" {
 			done <- srv.ServeTLS(listener, cert, key)
@@ -878,6 +900,9 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 	shutdown, end := context.WithTimeout(context.Background(), 30*time.Second)
 	defer end()
 	_ = srv.Shutdown(shutdown)
+	if lanServer != nil {
+		_ = lanServer.Shutdown(shutdown)
+	}
 	s.gate.Lock()
 	s.sessions.Close()
 	s.stopWorkers()

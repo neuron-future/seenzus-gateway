@@ -36,6 +36,10 @@ class OfflineRequirements(unittest.TestCase):
                      "met": ["PyMetno==0.14.0"]}
         output = self.extract(manifests)
         pins = (ROOT / "engine/constraints-2026.12.2.txt").read_text().splitlines()
+        for name in ("aiofiles", "pycryptodome"):
+            self.assertIn(name, output)
+            self.assertEqual(sum(line.startswith(name + "==") for line in pins), 1)
+        self.assertNotIn("lupa", output)
         for requirement, in manifests.values():
             self.assertEqual(output.count(requirement), 1)
             self.assertEqual(pins.count(requirement), 1)

@@ -186,6 +186,9 @@ try {
     if ($plan.hosts_warning) { Write-Warning $plan.hosts_warning }
     Write-Host "已安装 $($plan.binary)，启动方式 $($plan.mode)，hosts 处理结果 $($plan.hosts)。"
     $dashboard = 'http://127.0.0.1:9792/'
+    if ($plan.dashboard_url -match '^https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$') {
+        $dashboard = $plan.dashboard_url + '/'
+    }
     $ready = $false
     $deadline = [DateTime]::UtcNow.AddMinutes(8)
     $oldData = $env:SEENZUS_GATEWAY_HOME
@@ -215,7 +218,8 @@ try {
         if ($LASTEXITCODE) { throw '网关已启动，Agent 注册失败。' }
         Write-Host "已为 $Client 注册 MCP 和 seenzus-gateway 技能。请重启对应客户端。"
     }
-    Write-Host "seenzus-gateway 已就绪。仪表盘 $dashboard"
+    Write-Host "网关 $($plan.gateway_name) 已就绪。仪表盘 $dashboard"
+    Write-Host "在网关主机的交互终端选择数据目录 $($plan.data)，运行 seenzus-gateway owner-code 设置本地密码。运行 seenzus-gateway status --target local 查看局域网入口。"
     Write-Host '卸载请使用同一目录中的 uninstall.ps1 -Yes，并沿用安装时的 -Mode 和 -Client。默认保留数据。'
 } finally {
     $env:SEENZUS_GATEWAY_CURRENT_PACKAGE = $oldCurrentPackage

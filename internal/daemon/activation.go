@@ -27,6 +27,23 @@ func flowAvailable(ctx context.Context, client discoveryClient, domain string) b
 	return false
 }
 
+func flowImported(ctx context.Context, client discoveryClient, domain string, afterRestart bool) bool {
+	command := "seenzus_loader/discover"
+	timeout := 15 * time.Second
+	if afterRestart {
+		command = "seenzus_loader/verify_flow"
+		timeout = 55 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	reply, err := client.WS(ctx, command, map[string]any{"domain": domain})
+	// A legacy or missing helper cannot prove that importing the flow worked.
+	// The handler list alone only proves that a manifest was discovered.
+	result, _ := reply.(map[string]any)
+	return err == nil && result["domain"] == domain && result["ready"] == true &&
+		result["flow_imported"] == true && flowAvailable(ctx, client, domain)
+}
+
 func activatePublished(ctx context.Context, a catalog.Activation, client discoveryClient, restart func(context.Context) error) error {
 	if a.FirstInstall && a.ConfigFlow {
 		if a.Verify != nil {
@@ -34,12 +51,7 @@ func activatePublished(ctx context.Context, a catalog.Activation, client discove
 				return err
 			}
 		}
-		probe, cancel := context.WithTimeout(ctx, 15*time.Second)
-		reply, err := client.WS(probe, "seenzus_loader/discover", map[string]any{"domain": a.Domain})
-		result, _ := reply.(map[string]any)
-		ready := err == nil && result["ready"] == true && result["domain"] == a.Domain && flowAvailable(probe, client, a.Domain)
-		cancel()
-		if ready {
+		if flowImported(ctx, client, a.Domain, false) {
 			return nil
 		}
 	}
@@ -51,8 +63,13 @@ func activatePublished(ctx context.Context, a catalog.Activation, client discove
 	if err := restart(ctx); err != nil {
 		return err
 	}
-	if a.ConfigFlow && !flowAvailable(ctx, client, a.Domain) {
-		return config.NewError(4, "activation_pending", "The installed configuration flow is still unavailable after engine restart.")
+	if a.ConfigFlow && a.Verify != nil {
+		if err := a.Verify(ctx); err != nil {
+			return err
+		}
+	}
+	if a.ConfigFlow && !flowImported(ctx, client, a.Domain, true) {
+		return config.NewError(4, "activation_pending", "Integration not activated. Could not verify configuration flow import and registration after restart. Check the discovery helper and integration dependencies before retrying.")
 	}
 	return nil
 }

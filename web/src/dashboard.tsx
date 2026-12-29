@@ -46,8 +46,10 @@ import { Back, Brand, Dot, LangToggle, Notice, Switch, Theme } from "./ui";
 export function Dashboard({
   scope,
   logout,
+  gatewayName,
 }: {
   scope: Scope;
+  gatewayName?: string;
   logout?: () => void;
 }) {
   const [selection, setSelection] = useState(
@@ -88,8 +90,12 @@ export function Dashboard({
       return { ...a, managed_by_service: managed ? owner : undefined };
     }),
     conn = status?.connector,
+    identity = status?.dashboard?.name || gatewayName,
     account = accounts.find((a) => "account:" + a.entry_id === selection),
     svc = services.find((s) => "service:" + s.name === selection);
+  useLayoutEffect(() => {
+    if (identity) document.title = identity + " · " + location.host;
+  });
   useLayoutEffect(() => {
     // The new daemon has a fresh session store. Don't let a status 401
     // unmount the dashboard before the unauthenticated restart check finishes.
@@ -278,6 +284,7 @@ export function Dashboard({
             <Brand />
           </a>
           <div class="side-top">
+            {identity && <div class="gateway-id"><strong>{identity}</strong><code>{location.host}</code></div>}
             <button
               aria-current={selection === "all" ? "page" : undefined}
               class={tabs("all")}

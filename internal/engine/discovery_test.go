@@ -1,12 +1,90 @@
 package engine
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 )
+
+func TestRefreshDiscovery(t *testing.T) {
+	legacy, err := os.ReadFile("testdata/seenzus_loader_v034.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy = bytes.ReplaceAll(legacy, []byte("\r\n"), []byte("\n"))
+	current, err := discovery.ReadFile("seenzus_loader/__init__.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []string{"startup", "restart CRLF", "operator script", "operator manifest", "extra file", "missing script"} {
+		t.Run(tc, func(t *testing.T) {
+			root := t.TempDir()
+			if err := prepareEngineConfig(root, func() (string, error) { return "api:", nil }); err != nil {
+				t.Fatal(err)
+			}
+			helper := filepath.Join(root, "engine", "custom_components", "seenzus_loader")
+			script := filepath.Join(helper, "__init__.py")
+			write := func(path string, data []byte) {
+				t.Helper()
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			yaml := filepath.Join(root, "engine", "configuration.yaml")
+			custom := []byte("# local settings\napi:\nhistory:\nseenzus_loader:\n")
+			write(yaml, custom)
+			want := legacy
+			write(script, legacy)
+			switch tc {
+			case "startup":
+				want = current
+			case "restart CRLF":
+				write(script, bytes.ReplaceAll(legacy, []byte("\n"), []byte("\r\n")))
+				want = current
+			case "operator script":
+				want = bytes.Repeat([]byte("#"), len(legacy))
+				write(script, want)
+			case "operator manifest":
+				write(filepath.Join(helper, "manifest.json"), []byte("{}"))
+			case "extra file":
+				write(filepath.Join(helper, "local.py"), []byte("# user"))
+			case "missing script":
+				if err := os.Remove(script); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := New(root, root, 2, 3)
+			for range 2 {
+				var err error
+				if tc == "startup" {
+					err = prepareEngineConfig(root, func() (string, error) {
+						t.Fatal("requested template for existing configuration")
+						return "", nil
+					})
+				} else {
+					err = c.RefreshDiscovery()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if data, err := os.ReadFile(yaml); err != nil || !bytes.Equal(data, custom) {
+				t.Fatal("changed configuration", err)
+			}
+			got, err := os.ReadFile(script)
+			if tc == "missing script" {
+				if !os.IsNotExist(err) {
+					t.Fatal("recreated missing helper")
+				}
+			} else if err != nil || !bytes.Equal(got, want) {
+				t.Fatal("wrong discovery module", err)
+			}
+		})
+	}
+}
 
 func TestProvisionDiscovery(t *testing.T) {
 	root := t.TempDir()
@@ -87,6 +165,9 @@ func TestPrepareEngineRejectsLinkedDirectory(t *testing.T) {
 			})
 			if err == nil {
 				t.Fatal("accepted linked directory")
+			}
+			if err := New(root, root, 2, 3).RefreshDiscovery(); err == nil {
+				t.Fatal("refreshed through linked directory")
 			}
 			if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 				t.Fatal("wrote into link target", err)

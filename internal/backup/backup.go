@@ -80,7 +80,16 @@ func (m *Manager) Do(ctx context.Context, action string, args map[string]any) (a
 		if yes, _ := args["yes"].(bool); !dry && !yes {
 			return nil, config.NewError(2, "confirmation_required", "restore replaces gateway data; use --yes to confirm")
 		}
-		return m.restore(ctx, id, dry)
+		if dry {
+			return m.restore(ctx, id, true)
+		}
+		var result any
+		err := config.WithOwnerLock(m.root, func() error {
+			var e error
+			result, e = m.restore(ctx, id, false)
+			return e
+		})
+		return result, err
 	default:
 		return nil, config.NewError(2, "invalid_action", "unknown backup action")
 	}

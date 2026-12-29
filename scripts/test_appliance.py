@@ -647,6 +647,28 @@ class BootTests(Fixture):
 
 
 class LinuxTests(Fixture):
+    def test_headless_install_only_admits_protected_preparation(self):
+        data = self.root / "new-device"
+        data.mkdir()
+        owner = data / "local-owner.json"
+        policy = data / "web-lan.json"
+        policy.write_text("{}")
+        owner.write_text(json.dumps({"Preinstalled": True, "Challenge": "fixture"}))
+        with patch.multiple(linux, EXE=self.root / "missing-exe", UNIT=self.root / "missing-unit",
+                            DATA=data, protected=Mock(return_value=Mock(st_mode=0o600, st_size=64))):
+            self.assertIsNone(self.host.installed_binary())
+            linux.protected.return_value.st_mode = 0o644
+            with self.assertRaises(ValueError):
+                self.host.installed_binary()
+            linux.protected.return_value.st_mode = 0o600
+            owner.write_text(json.dumps({"Install": "existing", "Verifier": "fixture"}))
+            with self.assertRaises(ValueError):
+                self.host.installed_binary()
+            owner.write_text(json.dumps({"Preinstalled": True, "Challenge": "fixture"}))
+            (data / "config.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                self.host.installed_binary()
+
     def setUp(self):
         super().setUp()
         self.execute = Mock()

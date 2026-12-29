@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "test": "node tests/fixture.mjs",
+    "test": "node tests/fixture.mjs && node tests/owner.mjs",
     "build": "tsc --noEmit && vite build && node scripts/size.mjs"
   },
   "dependencies": {

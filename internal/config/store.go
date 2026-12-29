@@ -37,11 +37,13 @@ type Settings struct {
 	EngineImage  string         `json:"engine_image,omitempty"`
 	Language     string         `json:"language,omitempty"`
 	MachineName  string         `json:"machine_name,omitempty"`
-	Listen       string         `json:"listen"`
-	EnginePort   int            `json:"engine_port"`
-	BrokerPort   int            `json:"broker_port"`
-	Connectors   []string       `json:"connectors"`
-	Desired      bool           `json:"desired_running"`
+	// UI hint only. Both fresh and legacy roots require the same host approval.
+	OwnerSetup bool     `json:"owner_setup,omitempty"`
+	Listen     string   `json:"listen"`
+	EnginePort int      `json:"engine_port"`
+	BrokerPort int      `json:"broker_port"`
+	Connectors []string `json:"connectors"`
+	Desired    bool     `json:"desired_running"`
 	// Only a local edit of config.json sets this. No API, agent, remote
 	// command or restored backup can.
 	OfferDeferred bool `json:"offer_deferred_integrations,omitempty"`
@@ -308,6 +310,16 @@ func initialize(root string, defaults Settings, reservation string, direct bool)
 			return e
 		}
 		for _, v := range entries {
+			// A trusted installer can provide one pending approval, never a password.
+			if v.Name() == ownerFile {
+				if _, err := provisionOwner(abs, ""); err != nil {
+					return err
+				}
+				continue
+			}
+			if v.Name() == "web-lan.json" && v.Type().IsRegular() {
+				continue
+			}
 			// The standalone Compose stack mounts only the engine's subdirectory
 			// into the control volume before the first gateway initialization.
 			if ExternalEngine(abs) && v.Name() == "engine" && v.IsDir() {
@@ -349,6 +361,7 @@ func initialize(root string, defaults Settings, reservation string, direct bool)
 			} else {
 				return errors.New("missing first-install reservation")
 			}
+			defaults.OwnerSetup = true
 			if defaults.Language == "" {
 				defaults.Language = defaultLanguage()
 			} else if lang, ok := NormalizeLanguage(defaults.Language); ok {
@@ -367,6 +380,18 @@ func initialize(root string, defaults Settings, reservation string, direct bool)
 			}
 			if e = validateUpdates(defaults); e != nil {
 				return e
+			}
+			id, err := provisionOwner(abs, defaults.InstallID)
+			if err != nil {
+				return err
+			}
+			if id != "" && id != defaults.InstallID {
+				// A direct boot can resume a seed activated before config.json
+				// was published. An installer must match its own receipt.
+				if !direct {
+					return errors.New("owner approval belongs to a different installation")
+				}
+				defaults.InstallID, defaults.DaemonInitID = id, id
 			}
 			e = atomicJSON(filepath.Join(abs, "config.json"), defaults)
 		}
