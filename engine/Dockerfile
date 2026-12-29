@@ -15,6 +15,7 @@ RUN --mount=type=cache,target=/root/.cache/uv python -m venv /opt/venv \
 COPY engine/extract_base_reqs.py engine/prepare_image.py /build/
 RUN --mount=type=cache,target=/root/.cache/uv python /build/extract_base_reqs.py \
     && uv pip install --constraint "/build/constraints-${HA_VERSION}.txt" -r /tmp/base-reqs.txt \
+    && python -c "import aiofiles, aiohttp, ifaddr, requests, voluptuous; from Crypto.Cipher import AES; from Crypto.Util import Padding, strxor; from Crypto.Random import get_random_bytes" \
     && python /build/prepare_image.py \
     && uv pip uninstall pip \
     && find /opt/venv -type d -name __pycache__ -prune -exec rm -rf {} + \

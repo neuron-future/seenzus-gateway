@@ -9,6 +9,15 @@ permissions:
   contents: read
 
 jobs:
+  community-flow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build -f engine/Dockerfile -t seenzus-gateway-engine:ci .
+      - run: python3 -B scripts/check_midea_engine.py seenzus-gateway-engine:ci
+
   test:
     strategy:
       fail-fast: false

@@ -26,6 +26,13 @@ JSON runtime packages and corresponding source distributions:
   https://pypi.org/project/orjson/3.13.0/#files
 The upstream compatibility package redirects orjson imports to meteorjson.
 
+Additional Python runtime dependencies (licenses retained in each wheel's
+.dist-info/licenses directory under /opt/venv/lib/python3.14/site-packages):
+  aiofiles 25.1.0 (Apache-2.0)
+  https://pypi.org/project/aiofiles/25.1.0/#files
+  pycryptodome 4.8.1 (BSD-2-Clause AND Unlicense AND MIT)
+  https://pypi.org/project/pycryptodome/4.8.1/#files
+
 See THIRD_PARTY_NOTICES.txt for the complete bundled dependency notices.
 
 Network distribution of corresponding source (GPLv3 section 6(d))

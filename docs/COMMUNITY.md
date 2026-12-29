@@ -47,9 +47,9 @@ seenzus-gateway integration install fixture_light
 
 ## 何时重启
 
-新建的受管配置随 Go 程序安装 `seenzus_loader`。它只向 HA 管理员提供按域重扫的 WebSocket 命令。新域声明 `config_flow` 时，网关在原子发布后请求刷新自定义集成缓存及该域翻译，并用 `GET /api/config/config_entries/flow_handlers` 核实可见性。不会为探测额外创建配置流。发现成功不保证第三方依赖可安装、配置流代码无误或云端登录成功。
+新建的受管配置随 Go 程序安装 `seenzus_loader`。它只向 HA 管理员提供按域重扫的 WebSocket 命令。新域声明 `config_flow` 时，网关在原子发布后刷新 Python 导入缓存，核对包路径，重扫自定义集成及该域翻译。引擎按正常流程处理声明依赖，导入配置表单并核对注册。网关还用 `GET /api/config/config_entries/flow_handlers` 核实可见性。不会为探测额外创建配置流。导入通过仍不保证后续表单处理或云端登录成功。
 
-没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后仍需验证可见性。激活失败保留安装记录和 pending 标记。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
+没有配置流、已加载、有旧配置条目、缺少辅助组件、探测失败或恢复 pending 均走受控引擎重启，等待重新连接和设备池同步。声明配置流的包重启后再次核对文件、导入和可见性。只返回清单的旧助手不能免重启。仅在完整重启后引擎明确不识别 `verify_flow` 命令时，兼容旧版仅复核表单可见性。激活失败保留安装记录和 pending 标记。相同版本重复安装不会再次激活，不同版本和非托管目录拒绝覆盖。
 
 网关保留既有 `engine/configuration.yaml`。旧受管实例可在获准的维护窗口由有开发仓权限的管理员核对同版本源码，将 `internal/engine/seenzus_loader` 下的两个文件放入空的 `engine/custom_components/seenzus_loader/`，在 YAML 顶层添加 `seenzus_loader:` 并重启一次。避免覆盖同名内容。外部引擎仍由其管理员控制重启，网关不接管其生命周期。
 
@@ -61,6 +61,8 @@ docker run --rm --pull never --network none --read-only --tmpfs /tmp \
   --mount "type=bind,src=$PWD/engine/verify_discovery.py,dst=/check.py,readonly" \
   --entrypoint python seenzus-gateway-engine:2026.12.2 /check.py
 ```
+
+运行 `python -B scripts/check_midea_engine.py seenzus-gateway-engine:2026.12.2` 可复现 Linux CI 的美的门禁。脚本在宿主机下载并校验审核版 ZIP 与声明依赖 `lupa` 的测试轮子，在只读、断网的非特权容器内测试空配置、首次安装和真实登录表单。目录包和测试轮子都不随镜像分发。未声明的 `aiofiles` 和 `Crypto` 分别由镜像中的 `aiofiles` 和 `pycryptodome` 提供。测试不提交账号或接触设备。
 
 ## 待激活安装的离线恢复
 
