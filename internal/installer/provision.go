@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -53,8 +52,9 @@ type Doctor func(ctx context.Context, root string) (any, error)
 
 type checkpoint struct {
 	Scope, Identity, Active, Pending, Phase string
-	Host                                    *hostState `json:",omitempty"`
-	Backend                                 string     `json:",omitempty"`
+	Host                                    *hostState   `json:",omitempty"`
+	Changes                                 *hostChanges `json:",omitempty"`
+	Backend                                 string       `json:",omitempty"`
 }
 
 const checkpointName = "deployment.json"
@@ -75,8 +75,22 @@ func (p plan) checkpoint() (checkpoint, error) {
 	if err != nil {
 		return state, err
 	}
-	valid := state.Phase == "ready" && state.Pending == "" && state.Active != "" && state.Identity != "" ||
-		(state.Phase == "preparing" || state.Phase == "reboot" || state.Phase == "trial") && state.Pending != ""
+	clean := state.Host == nil && state.Changes == nil
+	valid := false
+	switch state.Phase {
+	case "idle":
+		valid = clean && state.Pending == "" && state.Active == ""
+	case "ready":
+		valid = clean && state.Pending == "" && state.Identity != ""
+	case "preparing", "reboot":
+		valid = clean && state.Pending != ""
+	case "staging", "reverting":
+		valid = state.Host == nil && state.Changes != nil
+	case "activating":
+		valid = state.Host != nil && state.Identity != "" && state.Pending == "" && state.Changes != nil
+	case "trial":
+		valid = state.Host != nil && state.Pending != "" && state.Identity != ""
+	}
 	if state.Scope != scope || !valid || (state.Active != "" && !validDigest(state.Active)) || (state.Pending != "" && !validDigest(state.Pending)) {
 		return state, bad("Invalid runtime checkpoint for this installation.")
 	}
@@ -92,15 +106,32 @@ func (p plan) checkpoint() (checkpoint, error) {
 // provision runs under the same per-installation lock as install/uninstall.
 // Only ready deployments become active. A crash during a trial always
 // restores the prior deployment before retrying, even if the cache was lost.
-func (p plan) provision(ctx context.Context, apply func(*trial) error) error {
+func (p plan) provision(ctx context.Context, apply func(*transaction) error) error {
 	state, err := p.checkpoint()
 	if err != nil {
 		return err
+	}
+	if state.Host != nil || state.Changes != nil {
+		return bad("Recover the interrupted host transaction first.")
+	}
+	// Preparing has neither an armed resume hook nor uncommitted host
+	// changes. A download failure cannot hold an existing deployment hostage.
+	if state.Phase == "preparing" {
+		state.Phase, state.Pending, state.Backend = "ready", "", ""
+		if state.Active == "" {
+			state.Phase, state.Identity = "idle", ""
+		}
+		if err = p.saveCheckpoint(&state); err != nil {
+			return err
+		}
 	}
 	bundle := p.Distribution
 	if bundle == nil {
 		if state.Pending != "" {
 			return bad("Resume the pending runtime installation first.")
+		}
+		if !p.Uninstall {
+			return p.transact(ctx, state, nil, apply)
 		}
 		if err = apply(nil); err != nil {
 			return err
@@ -129,23 +160,6 @@ func (p plan) provision(ctx context.Context, apply func(*trial) error) error {
 		return config.WritePrivate(dir, checkpointName, state)
 	}
 	platform := bundle.Platform
-	restore := func() error {
-		if state.Host == nil {
-			return bad("Missing prior host snapshot.")
-		}
-		if e := p.restoreHost(ctx, state.Identity, *state.Host, func(recovery context.Context) error {
-			return platform.Restore(recovery, p.data, state.Active)
-		}); e != nil {
-			return e
-		}
-		state.Host = nil
-		return save("preparing")
-	}
-	if state.Phase == "trial" {
-		if err = restore(); err != nil {
-			return err
-		}
-	}
 	requirement, err := platform.Preflight(ctx)
 	if err != nil {
 		return err
@@ -161,17 +175,13 @@ func (p plan) provision(ctx context.Context, apply func(*trial) error) error {
 			return bad("Restore the original gateway authorization before runtime setup.")
 		}
 		if state.Active == target && state.Pending == "" && requirement == Available && cfg.Backend == bundle.Backend && cfg.Generation != "" {
-			return apply(nil)
+			return p.transact(ctx, state, nil, apply)
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
 	state.Pending, state.Backend = target, bundle.Backend
-	if state.Phase != "reboot" {
-		if err = save("preparing"); err != nil {
-			return err
-		}
-	}
+	// Until staging succeeds no side effects require package affinity.
 	file, err := bundle.Artifact.stage(ctx, dir, bundle.transport)
 	if err != nil {
 		return err
@@ -208,48 +218,20 @@ func (p plan) provision(ctx context.Context, apply func(*trial) error) error {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Validate the host receipt, files and root before touching any live
-	// deployment. A new gateway now has an identity to pin across restarts.
-	attempt := &trial{}
-	attempt.begin = func(prior hostState) error {
-		cfg, e := config.Load(p.data)
-		if e != nil || cfg.InstallID == "" || state.Identity != "" && state.Identity != cfg.InstallID {
-			return bad("Gateway identity changed before runtime trial.")
-		}
-		state.Identity, state.Host = cfg.InstallID, &prior
-		if e = save("trial"); e != nil {
-			return e
-		}
-		attempt.restore = restore
+	return p.transact(ctx, state, func(prior hostState) error {
 		if prior.Running {
-			if e = p.pause(ctx, false); e != nil {
+			if e := p.pause(ctx, false); e != nil {
 				return e
 			}
 		}
-		if e = platform.Trial(ctx, p.data, file, target); e != nil {
+		if e := platform.Trial(ctx, p.data, file, target); e != nil {
 			return e
 		}
 		if !file.complete() {
 			return ErrIntegrity
 		}
 		return nil
-	}
-	if err = apply(attempt); err != nil {
-		return err
-	}
-	state.Host = nil
-	state.Active, state.Pending = target, ""
-	if err = save("ready"); err != nil {
-		// A failed directory sync can leave the new record visible. Never
-		// revert the runtime behind an already published active pointer.
-		onDisk, readErr := p.checkpoint()
-		if readErr == nil && onDisk.Phase == "trial" {
-			state = onDisk
-			return errors.Join(err, restore())
-		}
-		return errors.Join(err, readErr)
-	}
-	return nil
+	}, apply)
 }
 
 func (p plan) ready(ctx context.Context, expected config.Settings) error {

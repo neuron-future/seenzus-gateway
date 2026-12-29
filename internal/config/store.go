@@ -31,6 +31,7 @@ type Settings struct {
 	Backend      string         `json:"runtime_backend,omitempty"`
 	Generation   string         `json:"runtime_generation,omitempty"`
 	Initializing bool           `json:"initializing,omitempty"`
+	DaemonInitID string         `json:"daemon_init_id,omitempty"`
 	InstallID    string         `json:"install_id"`
 	Update       UpdateSettings `json:"update"`
 	EngineImage  string         `json:"engine_image,omitempty"`
@@ -235,12 +236,27 @@ type Auth struct {
 }
 
 func Init(root string, defaults Settings) error {
-	return InitInstall(root, defaults, "")
+	return initialize(root, defaults, "", true)
 }
 
 // InitInstall can finish a partially published first install only when the
 // installer holds the matching reservation. Completed roots never re-key.
 func InitInstall(root string, defaults Settings, reservation string) error {
+	return initialize(root, defaults, reservation, false)
+}
+
+// A direct daemon/Compose first boot publishes its own reservation together
+// with settings. It cannot finish an installer's interrupted transaction.
+func initialize(root string, defaults Settings, reservation string, direct bool) error {
+	owns := func(s Settings) bool {
+		if !s.Initializing || s.InstallID == "" {
+			return false
+		}
+		if direct {
+			return s.DaemonInitID == s.InstallID
+		}
+		return s.DaemonInitID == "" && reservation == s.InstallID
+	}
 	// Refuse broad or already populated directories before applying owner-only permissions.
 	abs, e := filepath.Abs(root)
 	if e != nil {
@@ -257,7 +273,7 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 		return NewError(4, "restore_pending", "Gateway restore is in progress.")
 	}
 	if existing, err := Load(abs); err == nil {
-		if existing.Initializing && (reservation == "" || reservation != existing.InstallID) {
+		if existing.Initializing && !owns(existing) {
 			return errors.New("resume the original gateway installation")
 		}
 		var auth Auth
@@ -267,8 +283,8 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 			}
 			if existing.Initializing || existing.Language == "" || existing.InstallID == "" {
 				return Update(abs, func(s *Settings) {
-					if s.InstallID == reservation {
-						s.Initializing = false
+					if owns(*s) {
+						s.Initializing, s.DaemonInitID = false, ""
 					}
 					if s.InstallID == "" {
 						s.InstallID = "seenzus-gateway-" + rand.Text()
@@ -281,6 +297,8 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
+		} else if !owns(existing) {
+			return errors.New("restore the original gateway authorization")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -313,7 +331,7 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 		}
 		existing, e := Load(abs)
 		fresh := errors.Is(e, os.ErrNotExist)
-		if e == nil && (!existing.Initializing || reservation == "" || existing.InstallID != reservation) {
+		if e == nil && !owns(existing) {
 			// Another initializer may have completed while we waited for the lock.
 			var auth Auth
 			if ReadPrivate(abs, "daemon.json", &auth) == nil && auth.Admin != "" && auth.Read != "" && auth.Admin != auth.Read && !existing.Initializing {
@@ -323,9 +341,13 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 		}
 		if fresh {
 			defaults.InstallID = "seenzus-gateway-" + rand.Text()
-			defaults.Initializing = false
-			if reservation != "" {
-				defaults.InstallID, defaults.Initializing = reservation, true
+			defaults.Initializing, defaults.DaemonInitID = true, ""
+			if direct {
+				defaults.DaemonInitID = defaults.InstallID
+			} else if reservation != "" {
+				defaults.InstallID = reservation
+			} else {
+				return errors.New("missing first-install reservation")
 			}
 			if defaults.Language == "" {
 				defaults.Language = defaultLanguage()
@@ -353,28 +375,28 @@ func InitInstall(root string, defaults Settings, reservation string) error {
 		}
 		var auth Auth
 		e = ReadPrivate(abs, "daemon.json", &auth)
-		if e == nil {
-			if auth.Admin == "" || auth.Read == "" {
+		switch {
+		case e == nil:
+			if auth.Admin == "" || auth.Read == "" || auth.Admin == auth.Read {
 				return errors.New("invalid daemon credential store")
 			}
-			return nil
-		}
-		if !errors.Is(e, os.ErrNotExist) {
+		case !errors.Is(e, os.ErrNotExist):
 			return e
-		}
-		if auth.Admin, e = Random(); e != nil {
-			return e
-		}
-		if auth.Read, e = Random(); e != nil {
-			return e
-		}
-		if e = WritePrivate(abs, "daemon.json", auth); e != nil || reservation == "" {
-			return e
+		default:
+			if auth.Admin, e = Random(); e != nil {
+				return e
+			}
+			if auth.Read, e = Random(); e != nil {
+				return e
+			}
+			if e = WritePrivate(abs, "daemon.json", auth); e != nil {
+				return e
+			}
 		}
 		if fresh {
 			existing = defaults
 		}
-		existing.Initializing = false
+		existing.Initializing, existing.DaemonInitID = false, ""
 		return atomicJSON(filepath.Join(abs, "config.json"), existing)
 	})
 }

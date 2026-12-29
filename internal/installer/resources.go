@@ -3,7 +3,6 @@ package installer
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -204,7 +203,7 @@ func pathEdit(raw, dir string, remove bool) (string, bool) {
 	return raw + dir, true
 }
 
-func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
+func (p plan) pathAccess() (func() (pathValue, error), func(pathValue) error) {
 	read, write := systemPath, setSystemPath
 	if p.Sandbox != "" {
 		path := filepath.Join(p.Sandbox, "path.txt")
@@ -222,6 +221,10 @@ func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
 			return atomicFile(path, []byte(v.text), 0600)
 		}
 	}
+	return read, write
+}
+func (p plan) editPath(r *receipt, remove bool) error {
+	read, write := p.pathAccess()
 	previous, err := read()
 	if err != nil {
 		return err
@@ -234,20 +237,14 @@ func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
 	if !remove {
 		r.AddedPath = true
 		r.PathWasMissing = previous.missing
-		if r.Installing {
-			intent, _ := json.Marshal(r)
-			if err := atomicFile(p.state, intent, 0600); err != nil {
-				return err
-			}
+		changes := p.tx.state.Changes
+		changes.Path = &fingerprints{Before: digest([]byte(previous.text)), After: digest([]byte(text))}
+		changes.MissingPath = previous.missing
+		if err = p.tx.save(); err != nil {
+			return err
 		}
 	}
 	next.text = text
 	next.missing = remove && r.PathWasMissing && text == ""
-	if err = write(next); err != nil {
-		return err
-	}
-	if undo != nil {
-		*undo = append(*undo, func() error { return write(previous) })
-	}
-	return nil
+	return write(next)
 }

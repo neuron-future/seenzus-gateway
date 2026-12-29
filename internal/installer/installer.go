@@ -2,7 +2,6 @@
 package installer
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -35,7 +34,7 @@ type Options struct {
 
 type plan struct {
 	Options
-	trial                               *trial
+	tx                                  *transaction
 	backend                             string
 	binary, data, unit, launcher, state string
 	sid, wscript                        string
@@ -296,6 +295,11 @@ func Run(ctx context.Context, opts Options) (any, error) {
 			return nil, err
 		}
 	}
+	// Recovery must precede loading the receipt: an interrupted install may
+	// have published a provisional or final receipt for an uncommitted host.
+	if err = p.recoverInstall(ctx); err != nil {
+		return nil, err
+	}
 	if p.Mode != "service" && updater.HasPending(p.data) {
 		if _, installed, loadErr := p.load(); loadErr != nil || !installed {
 			return nil, bad("Invalid pending installation.")
@@ -320,13 +324,11 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if installed && old.Installing && p.Uninstall {
 		return nil, bad("Finish the interrupted installation before removing it.")
 	}
-	err = p.provision(ctx, func(attempt *trial) error {
-		if p.Uninstall {
-			return p.uninstall(ctx, old, installed, report)
-		}
-		p.trial = attempt
-		return p.install(ctx, old, installed, report)
-	})
+	if p.Uninstall {
+		err = p.provision(ctx, func(*transaction) error { return p.uninstall(ctx, old, installed, report) })
+	} else {
+		err = p.install(ctx, old, installed, report)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -366,32 +368,6 @@ func atomicFile(name string, data []byte, mode os.FileMode) error {
 	return os.Rename(f.Name(), name)
 }
 
-type changes []func() error
-
-func (c *changes) replace(name string, data []byte, mode os.FileMode, expected string) error {
-	old, err := config.ReadManagedFile(name)
-	if err == nil {
-		if expected == "" || digest(old) != expected {
-			return bad("An existing file is unmanaged or has changed: " + name)
-		}
-		if bytes.Equal(old, data) {
-			return nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := atomicFile(name, data, mode); err != nil {
-		return err
-	}
-	*c = append(*c, func() error {
-		if old == nil {
-			return os.Remove(name)
-		}
-		return atomicFile(name, old, mode)
-	})
-	return nil
-}
-
 func installDefaults() (config.Settings, error) {
 	defaults, err := config.Defaults()
 	if err != nil {
@@ -422,7 +398,14 @@ func (p plan) initData(reservation string) error {
 	return nil
 }
 
-func (p plan) install(ctx context.Context, old receipt, installed bool, report map[string]any) (err error) {
+func (p plan) install(ctx context.Context, old receipt, installed bool, report map[string]any) error {
+	return p.provision(ctx, func(tx *transaction) error {
+		p.tx = tx
+		return p.applyInstall(ctx, old, installed, report)
+	})
+}
+
+func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, report map[string]any) error {
 	source, err := os.Executable()
 	if err != nil {
 		return err
@@ -438,23 +421,6 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 			r.InstalledEngine = engine.ReleaseEngine
 		}
 	}
-	var undo changes
-	var rollback func() error
-	defer func() {
-		if err != nil {
-			if rollback != nil {
-				if e := rollback(); e != nil {
-					err = errors.Join(err, e)
-					return
-				}
-			}
-			for i := len(undo) - 1; i >= 0; i-- {
-				if e := undo[i](); e != nil {
-					err = errors.Join(err, e)
-				}
-			}
-		}
-	}()
 	if installed && old.SHA256 != r.SHA256 {
 		return bad("Uninstall the previous binary without --purge-data before installing another version.")
 	}
@@ -485,7 +451,7 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 			return e
 		}
 		intent, _ := json.Marshal(r)
-		if err = undo.replace(p.state, intent, 0600, ""); err != nil {
+		if err = p.replace("receipt", intent, 0600, ""); err != nil {
 			return err
 		}
 	} else if old.Installing {
@@ -495,17 +461,17 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		r.Installing = true
 		r.InitializingID, r.Backend = old.InitializingID, old.Backend
 	}
-	if err = undo.replace(p.binary, binary, 0755, old.SHA256); err != nil {
+	if err = p.replace("binary", binary, 0755, old.SHA256); err != nil {
 		return err
 	}
 	if p.launcher != "" {
-		if err = undo.replace(p.launcher, []byte(launcherScript), 0600, old.LauncherSHA256); err != nil {
+		if err = p.replace("launcher", []byte(launcherScript), 0600, old.LauncherSHA256); err != nil {
 			return err
 		}
 	}
 	if p.unit != "" {
 		unit := p.unitBytes()
-		if err = undo.replace(p.unit, unit, 0644, old.UnitSHA256); err != nil {
+		if err = p.replace("unit", unit, 0644, old.UnitSHA256); err != nil {
 			return err
 		}
 	}
@@ -515,10 +481,6 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		}
 	}
 	if err = p.initData(r.InitializingID); err != nil {
-		// Preserve the matching reservation across a failed credential write.
-		if cfg, e := config.Load(p.data); e == nil && cfg.Initializing && cfg.InstallID == r.InitializingID {
-			undo = nil
-		}
 		return err
 	}
 	expected, err := config.Load(p.data)
@@ -526,20 +488,27 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		return err
 	}
 	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation}
-	if p.Doctor != nil {
-		host, e := p.hostState(ctx)
-		if e != nil {
-			return e
-		}
-		if host.Registered && !installed && p.Mode != "systemd" {
-			return bad("Installation registration already exists.")
-		}
-		prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
+	host, e := p.hostState(ctx)
+	if e != nil {
+		return e
 	}
-	if p.trial != nil {
-		err = p.trial.begin(prior)
-		rollback = p.trial.restore
-		if err != nil {
+	if host.Registered && !installed && p.Mode != "systemd" {
+		return bad("Installation registration already exists.")
+	}
+	prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
+	journal := p.tx.state
+	if expected.InstallID == "" || journal.Identity != "" && expected.InstallID != journal.Identity {
+		return bad("Gateway changed before activation.")
+	}
+	journal.Identity, journal.Host, journal.Phase = expected.InstallID, &prior, "activating"
+	if p.tx.switchRuntime != nil {
+		journal.Phase = "trial"
+	}
+	if err = p.tx.save(); err != nil {
+		return err
+	}
+	if p.tx.switchRuntime != nil {
+		if err = p.tx.switchRuntime(prior); err != nil {
 			return err
 		}
 		expected.Backend, expected.Generation = p.backend, rand.Text()
@@ -552,16 +521,6 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 				return err
 			}
 		}
-	} else if p.Doctor != nil {
-		rollback = func() error { return p.restoreHost(ctx, expected.InstallID, prior, nil) }
-	} else if !prior.Desired {
-		undo = append(undo, func() error {
-			return config.Update(p.data, func(s *config.Settings) {
-				if s.InstallID == expected.InstallID {
-					s.Desired = false
-				}
-			})
-		})
 	}
 	matched := false
 	if err = config.Update(p.data, func(s *config.Settings) {
@@ -594,8 +553,23 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		}
 	}
 	if p.Mode == "task" {
-		if err = p.editPath(&r, false, &undo); err != nil {
+		if err = p.editPath(&r, false); err != nil {
 			return err
+		}
+	}
+	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {
+		result, e := hostmap.ApplyGuarded(ctx, p.Sandbox, false, func(before, after string) error {
+			journal.Changes.Hosts = &fingerprints{Before: before, After: after}
+			return p.tx.save()
+		})
+		report["hosts"] = result
+		if e != nil {
+			if journal.Changes.Hosts != nil {
+				return e
+			}
+			report["hosts_warning"] = e.Error()
+		} else if result == "added" {
+			r.Hosts = true
 		}
 	}
 	r.Installing, r.InitializingID, r.Backend = false, "", p.backend
@@ -603,30 +577,11 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 	if err != nil {
 		return err
 	}
-	previous, readErr := config.ReadManagedFile(p.state)
-	if readErr != nil {
-		return readErr
-	}
-	if err = undo.replace(p.state, state, 0600, digest(previous)); err != nil {
+	previous, err := config.ReadManagedFile(p.state)
+	if err != nil {
 		return err
 	}
-	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {
-		result, e := hostmap.Apply(ctx, p.Sandbox, false)
-		report["hosts"] = result
-		if e != nil {
-			report["hosts_warning"] = e.Error()
-		} else if result == "added" && !r.Hosts {
-			// A pre-existing mapping may belong to another installation.
-			// Claim only a line actually added by this operation.
-			r.Hosts = true
-			owned, _ := json.Marshal(r)
-			if e = atomicFile(p.state, owned, 0600); e != nil {
-				_, rollback := hostmap.Apply(ctx, p.Sandbox, true)
-				report["hosts_warning"] = errors.Join(e, rollback).Error()
-			}
-		}
-	}
-	return nil
+	return p.replace("receipt", state, 0600, digest(previous))
 }
 
 func (p plan) checks(ctx context.Context) map[string]bool {
@@ -702,7 +657,7 @@ func (p plan) uninstall(ctx context.Context, r receipt, installed bool, report m
 			}
 		}
 		if p.Mode == "task" && r.AddedPath {
-			if err := p.editPath(&r, true, nil); err != nil {
+			if err := p.editPath(&r, true); err != nil {
 				return err
 			}
 		}

@@ -4,7 +4,9 @@ package hostmap
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,13 +21,27 @@ const (
 var unsafeFile = errors.New("hosts must be a small regular file in a real directory")
 
 func Apply(ctx context.Context, sandbox string, remove bool) (string, error) {
+	return ApplyGuarded(ctx, sandbox, remove, nil)
+}
+
+// BeforeReplace runs after deciding an edit is necessary and before the
+// compare-and-replace. Expose only fingerprints, never arbitrary hosts data.
+type BeforeReplace func(before, after string) error
+
+func (guard BeforeReplace) check(raw, next []byte) error {
+	if guard == nil {
+		return nil
+	}
+	return guard(fmt.Sprintf("%x", sha256.Sum256(raw)), fmt.Sprintf("%x", sha256.Sum256(next)))
+}
+func ApplyGuarded(ctx context.Context, sandbox string, remove bool, guard BeforeReplace) (string, error) {
 	if sandbox == "" {
-		return system(ctx, remove)
+		return system(ctx, remove, guard)
 	}
 	if !Sandbox(sandbox) {
 		return "", unsafeFile
 	}
-	return edit(ctx, filepath.Join(sandbox, "hosts"), remove, func(context.Context) bool { return true }, os.Rename)
+	return edit(ctx, filepath.Join(sandbox, "hosts"), remove, func(context.Context) bool { return true }, os.Rename, guard)
 }
 
 func Sandbox(root string) bool {
@@ -99,7 +115,7 @@ func rewrite(raw []byte, remove bool) ([]byte, string) {
 func validHosts(raw []byte) bool {
 	return len(raw) <= 1<<20 && bytes.IndexByte(raw, 0) < 0 && !bytes.Contains(bytes.ReplaceAll(raw, []byte("\r\n"), nil), []byte("\r"))
 }
-func edit(ctx context.Context, path string, remove bool, clear func(context.Context) bool, replace func(string, string) error) (string, error) {
+func edit(ctx context.Context, path string, remove bool, clear func(context.Context) bool, replace func(string, string) error, guard BeforeReplace) (string, error) {
 	dir := filepath.Dir(path)
 	info, e := os.Lstat(path)
 	if e != nil || !info.Mode().IsRegular() || reparse(path) || !realDirs(dir) || info.Size() > 1<<20 {
@@ -129,6 +145,9 @@ func edit(ctx context.Context, path string, remove bool, clear func(context.Cont
 		e = closeErr
 	}
 	if e != nil {
+		return "", e
+	}
+	if e = guard.check(raw, next); e != nil {
 		return "", e
 	}
 	current, e := os.Lstat(path)

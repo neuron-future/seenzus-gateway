@@ -56,10 +56,15 @@ func TestArtifactSourcesAndCache(t *testing.T) {
 	if !slices.Equal(calls, a.Sources) {
 		t.Fatal("unexpected source order or cache miss")
 	}
-	if err := os.Chmod(filepath.Join(dir, a.SHA256), 0600); err != nil {
+	// Simulate a corrupt read-only entry without clearing its read-only bit.
+	a = artifact("repaired")
+	path := filepath.Join(dir, a.SHA256)
+	if err := os.WriteFile(path, []byte("corrupt!"), 0400); err != nil {
 		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(dir, a.SHA256), "corrupt!")
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm()&0200 != 0 {
+		t.Fatal("fixture must be read-only", err)
+	}
 	for _, payload := range []string{"corrupt!", "verified-extra", "short", "redirect"} {
 		count := 0
 		_, err := a.stage(t.Context(), dir, roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -74,6 +79,16 @@ func TestArtifactSourcesAndCache(t *testing.T) {
 		if !errors.Is(err, ErrIntegrity) || count != 2 {
 			t.Fatal("accepted invalid response or followed redirect", err)
 		}
+	}
+	f, err := a.stage(t.Context(), dir, roundTrip(func(*http.Request) (*http.Response, error) { return response("repaired"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(f)
+	f.Close()
+	st, e := os.Stat(path)
+	if err != nil || string(b) != "repaired" || e != nil || st.Mode().Perm()&0200 != 0 || readFixture(t, path) != "repaired" {
+		t.Fatal("read-only cache repair failed", err, e)
 	}
 	for _, source := range []string{"http://wrong.invalid/a", "https://wrong.invalid/a?x", "https://wrong.invalid/../a", "file:///tmp/blob", "https://wrong.invalid/a#b"} {
 		b := a
@@ -264,9 +279,11 @@ func TestProvisionRejectsInvalidInput(t *testing.T) {
 	absent(t, p.binary)
 	absent(t, p.data)
 	p.Distribution = distribution(f, "different")
-	if _, e := Run(t.Context(), p.Options); e == nil {
-		t.Fatal("substituted pending bundle")
+	if _, e := Run(t.Context(), p.Options); e != nil {
+		t.Fatal("failed download retained package affinity", e)
 	}
+	p = sandbox(t)
+	p.Doctor = doctorReady
 	p.Distribution = distribution(f, "new")
 	p.DryRun = true
 	if _, e := Run(t.Context(), p.Options); e != nil {

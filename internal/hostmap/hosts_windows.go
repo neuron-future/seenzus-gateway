@@ -59,12 +59,12 @@ func replaceWindows(tmp, dst string) error {
 	}
 	return nil
 }
-func update(ctx context.Context, remove bool) (string, error) {
+func update(ctx context.Context, remove bool, guard BeforeReplace) (string, error) {
 	sys, err := windows.GetSystemDirectory()
 	if err != nil {
 		return "", err
 	}
-	return edit(ctx, filepath.Join(sys, "drivers", "etc", "hosts"), remove, clearName, replaceWindows)
+	return edit(ctx, filepath.Join(sys, "drivers", "etc", "hosts"), remove, clearName, replaceWindows, guard)
 }
 
 //go:embed helper.ps1
@@ -87,9 +87,9 @@ type shellExecuteInfo struct {
 	Icon, Process                     windows.Handle
 }
 
-func system(ctx context.Context, remove bool) (string, error) {
+func system(ctx context.Context, remove bool, guard BeforeReplace) (string, error) {
 	if windows.GetCurrentProcessToken().IsElevated() {
-		return update(ctx, remove)
+		return update(ctx, remove, guard)
 	}
 	sys, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -139,6 +139,9 @@ func system(ctx context.Context, remove bool) (string, error) {
 	// SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI.
 	info := shellExecuteInfo{Mask: 0x40 | 0x100 | 0x400, Verb: verb, File: file, Parameters: args, Directory: dir}
 	info.Size = uint32(unsafe.Sizeof(info))
+	if err = guard.check(raw, next); err != nil {
+		return "", err
+	}
 	ok, _, err := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
 		if errors.Is(err, windows.ERROR_CANCELLED) && !remove {

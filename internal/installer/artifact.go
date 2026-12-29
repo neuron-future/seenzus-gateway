@@ -125,23 +125,36 @@ func (v *verifiedReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-func (a Artifact) open(root *os.Root) (*verifiedReader, error) {
-	st, err := root.Lstat(a.SHA256)
+func cacheEntry(root *os.Root, name string) (*os.File, error) {
+	st, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
 	if isLink(st) || !st.Mode().IsRegular() {
 		return nil, bad("Unsafe runtime cache entry.")
 	}
-	f, err := root.OpenFile(a.SHA256, os.O_RDONLY|cacheFlags, 0)
+	f, err := root.OpenFile(name, os.O_RDONLY|cacheFlags, 0)
 	if err != nil {
 		return nil, err
 	}
 	info, err := f.Stat()
-	after, e := root.Lstat(a.SHA256)
+	after, e := root.Lstat(name)
 	if err != nil || e != nil || isLink(after) || !info.Mode().IsRegular() || !os.SameFile(st, info) || !os.SameFile(after, info) || !safeCacheHandle(f, false) {
 		f.Close()
 		return nil, bad("Runtime cache identity changed.")
+	}
+	return f, nil
+}
+
+func (a Artifact) open(root *os.Root) (*verifiedReader, error) {
+	f, err := cacheEntry(root, a.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	v := &verifiedReader{f: f, remaining: a.Size, buf: make([]byte, 1<<20)}
 	sum := sha256.New()
@@ -223,7 +236,11 @@ func (a Artifact) store(root *os.Root, body io.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer root.Remove(name)
+	defer func() {
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			discardTemp(root, name)
+		}
+	}()
 	if !safeCacheHandle(f, false) {
 		f.Close()
 		return bad("Unsafe runtime staging handle.")
@@ -245,5 +262,5 @@ func (a Artifact) store(root *os.Root, body io.Reader) error {
 	if e != nil || err != nil || isLink(st) || !os.SameFile(original, st) {
 		return ErrIntegrity
 	}
-	return root.Rename(name, a.SHA256)
+	return a.replaceCache(root, name)
 }

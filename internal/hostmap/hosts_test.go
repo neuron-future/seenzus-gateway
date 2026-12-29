@@ -33,7 +33,7 @@ func TestUnsafeHosts(t *testing.T) {
 	if err := os.WriteFile(p, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if s, e := edit(t.Context(), p, false, func(context.Context) bool { return false }, os.Rename); e != nil || !strings.HasPrefix(s, "skipped") {
+	if s, e := edit(t.Context(), p, false, func(context.Context) bool { return false }, os.Rename, nil); e != nil || !strings.HasPrefix(s, "skipped") {
 		t.Fatal("ignored conflict")
 	}
 	if conflict(net.ParseIP("198.19.1.1")) || !conflict(net.ParseIP("198.20.1.1")) || !conflict(net.ParseIP("fe80::1")) {
@@ -42,7 +42,7 @@ func TestUnsafeHosts(t *testing.T) {
 	if err := os.Symlink(p, p+".link"); err != nil {
 		t.Skip("symlink privilege unavailable")
 	}
-	if _, e := edit(t.Context(), p+".link", true, nil, os.Rename); e == nil {
+	if _, e := edit(t.Context(), p+".link", true, nil, os.Rename, nil); e == nil {
 		t.Fatal("accepted linked hosts")
 	}
 }

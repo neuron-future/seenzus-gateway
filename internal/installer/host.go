@@ -18,11 +18,6 @@ type hostState struct {
 	Backend, Generation          string
 }
 
-type trial struct {
-	begin   func(hostState) error
-	restore func() error
-}
-
 func (p plan) hostState(ctx context.Context) (hostState, error) {
 	if p.Sandbox != "" {
 		b, e := os.ReadFile(filepath.Join(p.Sandbox, "registration"))
@@ -93,7 +88,7 @@ func (p plan) restoreHost(ctx context.Context, id string, prior hostState, resto
 	}
 	if p.Sandbox != "" {
 		if prior.Running {
-			return p.startHost(recovery, true)
+			return atomicFile(filepath.Join(p.Sandbox, "registration"), []byte("running"), 0600)
 		}
 		return nil
 	}

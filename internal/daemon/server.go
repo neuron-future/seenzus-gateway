@@ -662,7 +662,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // policy, engine image or choice of deferred integrations. It does not bring
 // back a suggestion that the user has seen or declined.
 func keepOperatorChoices(restored *config.Settings, current config.Settings) {
-	restored.Backend, restored.Generation, restored.Initializing = current.Backend, current.Generation, false
+	restored.Backend, restored.Generation, restored.Initializing, restored.DaemonInitID = current.Backend, current.Generation, false, ""
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
 	restored.OfferDeferred = current.OfferDeferred
 	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
