@@ -37,16 +37,49 @@ func readOwner(root string) (ownerRecord, error) {
 		return o, ownerUnavailable()
 	}
 	settings, e := Load(root)
-	if e != nil || load(path, &o) != nil || o.Install == "" || o.Install != settings.InstallID {
+	if e != nil || load(path, &o) != nil || o.Install == "" {
 		return ownerRecord{}, ownerUnavailable()
 	}
-	if o.Scheme == ownerKDF && len(o.Salt) == 16 && len(o.Verifier) == 32 && len(o.Challenge) == 0 && o.Until.IsZero() {
+	if o.Install == settings.InstallID && o.Scheme == ownerKDF && len(o.Salt) == 16 && len(o.Verifier) == 32 && len(o.Challenge) == 0 && o.Until.IsZero() {
 		return o, nil
 	}
-	if o.Scheme == "" && len(o.Challenge) == 32 && len(o.Salt) == 0 && len(o.Verifier) == 0 && !o.Until.IsZero() {
+	// A previous version could strand an expired challenge across a restore.
+	// Never treat a mismatched verifier or live challenge as an empty record.
+	if o.Scheme == "" && len(o.Challenge) == 32 && len(o.Salt) == 0 && len(o.Verifier) == 0 && !o.Until.IsZero() &&
+		(o.Install == settings.InstallID || !time.Now().Before(o.Until)) {
 		return o, nil
 	}
 	return ownerRecord{}, ownerUnavailable()
+}
+
+// WithOwnerLock serializes host approval, enrollment and the complete restore
+// transaction, including live file swaps, restart and any rollback.
+func WithOwnerLock(root string, fn func() error) error {
+	return acquire(root, "owner", fn)
+}
+
+// PrepareOwnerRestore is called under WithOwnerLock before any live rename.
+func PrepareOwnerRestore(root, staging string) error {
+	o, err := readOwner(root)
+	if err != nil || o.Install == "" {
+		return err
+	}
+	if o.Scheme == "" && !time.Now().Before(o.Until) {
+		if err := os.Remove(filepath.Join(root, ownerFile)); err != nil {
+			return ownerUnavailable()
+		}
+		return syncDirectory(root)
+	}
+	incoming, err := Load(staging)
+	if err != nil || incoming.InstallID != o.Install {
+		return NewError(3, "owner_install_mismatch", "Restore a snapshot of this installation.")
+	}
+	return nil
+}
+
+func restoreInProgress(root string) bool {
+	_, err := os.Lstat(filepath.Join(root, ".seenzus-gateway-restore"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 func ownerUnavailable() error {
@@ -66,14 +99,15 @@ func OwnerState(root string) (claimed, pending bool, err error) {
 func IssueOwnerCode(root string) (string, error) {
 	// An attempted approval against an empty directory must not leave a lock
 	// file that would prevent a subsequent first installation.
-	if _, err := Load(root); err != nil {
+	before, err := Load(root)
+	if err != nil {
 		return "", ownerUnavailable()
 	}
 	var code string
-	err := acquire(root, "owner", func() error {
+	err = WithOwnerLock(root, func() error {
 		settings, e := Load(root)
 		var a Auth
-		if e != nil || settings.InstallID == "" || ReadPrivate(root, "daemon.json", &a) != nil || a.Admin == "" {
+		if e != nil || restoreInProgress(root) || settings.InstallID == "" || settings.InstallID != before.InstallID || ReadPrivate(root, "daemon.json", &a) != nil || a.Admin == "" {
 			return ownerUnavailable()
 		}
 		claimed, _, e := OwnerState(root)
@@ -124,7 +158,10 @@ func AuthenticateOwner(root, username, password, code string, setup bool) error 
 	if utf8.RuneCountInString(strings.TrimSpace(password)) < 12 {
 		return NewError(2, "owner_password", "Use at least 12 characters and at most 512 bytes.")
 	}
-	return acquire(root, "owner", func() error {
+	return WithOwnerLock(root, func() error {
+		if restoreInProgress(root) {
+			return ownerUnavailable()
+		}
 		o, e := readOwner(root)
 		if e != nil {
 			return e

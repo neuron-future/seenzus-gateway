@@ -70,7 +70,8 @@ func (s *Server) bearer(r *http.Request, external bool) (principal, bool) {
 // Cookies are shared across ports. Only the origin-specific proof and
 // server-side checks authorize use of the instance's cookie.
 func (s *Server) cookieName(base string) string {
-	return "seenzus_gateway_web_" + fingerprint(s.instance + "\x00" + base)[:32]
+	instance, _ := s.instance.Load().(string)
+	return "seenzus_gateway_web_" + fingerprint(instance + "\x00" + base)[:32]
 }
 func (b browserSession) matches(r *http.Request, base string) bool {
 	proof := r.Header.Get("X-seenzus-gateway-Session-Proof")

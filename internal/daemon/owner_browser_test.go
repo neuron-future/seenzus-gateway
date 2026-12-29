@@ -59,7 +59,9 @@ func TestOwnerChromium(t *testing.T) {
 			t.Fatal(e)
 		}
 		newServer := func() *Server {
-			return &Server{root: s.root, listen: s.listen, instance: settings.InstallID, lanOrigin: origin, site: s.site, pool: s.pool, icons: s.icons, agents: s.agents, connector: s.connector}
+			app := &Server{root: s.root, listen: s.listen, lanOrigin: origin, site: s.site, pool: s.pool, icons: s.icons, agents: s.agents, connector: s.connector}
+			app.instance.Store(settings.InstallID)
+			return app
 		}
 		var current atomic.Pointer[Server]
 		current.Store(newServer())

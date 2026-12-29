@@ -108,9 +108,9 @@ func TestOwnerLANBoundaries(t *testing.T) {
 			t.Fatal(p)
 		}
 	}
-	s.instance = "a"
+	s.instance.Store("a")
 	name := s.cookieName(siteA)
-	s.instance = "b"
+	s.instance.Store("b")
 	if name == s.cookieName(siteA) || s.cookieName(siteA) == s.cookieName(siteC) {
 		t.Fatal("cookie namespaces")
 	}

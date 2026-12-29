@@ -39,7 +39,7 @@ type Server struct {
 	root, templates, listen string
 	publicURL, callbackURL  string
 	lanOrigin, lanState     string
-	instance                string
+	instance                atomic.Value // install ID, also read by concurrent icon requests
 	ownerLimiter            ownerLimiter
 	allowDestructive        bool
 	agents                  *access.Store
@@ -78,6 +78,15 @@ func (s *Server) reset() error {
 		if err = config.EnsureInstallID(s.root); err != nil {
 			return err
 		}
+		if settings, err = config.Load(s.root); err != nil {
+			return err
+		}
+	}
+	if previous := s.instance.Swap(settings.InstallID); previous != nil && previous != settings.InstallID {
+		s.browsers.mu.Lock()
+		clear(s.browsers.sessions)
+		clear(s.browsers.tickets)
+		s.browsers.mu.Unlock()
 	}
 	if s.sessions != nil {
 		s.waiter.Store(nil)
@@ -443,16 +452,6 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if err != nil {
 				return err
 			}
-			// Owner authority is host-local and excluded from portable snapshots.
-			// Do not strand a claimed installation behind another install ID.
-			if claimed, pending, e := config.OwnerState(s.root); e != nil {
-				return e
-			} else if claimed || pending {
-				incoming, e := config.Load(staging)
-				if e != nil || incoming.InstallID != current.InstallID {
-					return config.NewError(3, "owner_install_mismatch", "Restore a snapshot of this installation.")
-				}
-			}
 			target, err := restoreTarget(staging)
 			if err != nil {
 				return err
@@ -752,7 +751,7 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 		return nil
 	}
 	s := &Server{root: root, templates: filepath.Join(root, "deploy"), listen: cfg.Listen, ctx: ctx, quit: cancel, readOnly: readOnly}
-	s.instance = cfg.InstallID
+	s.instance.Store(cfg.InstallID)
 	s.allowDestructive = allowDestructive && !readOnly
 	if e = s.configurePublicURL(); e != nil {
 		return e
