@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +32,9 @@ type discoveryFixture struct {
 }
 
 func newDiscoveryFixture(t *testing.T, owner bool) *discoveryFixture {
+	t.Setenv("SEENZUS_GATEWAY_PAIR_LAN_IP", "")
 	d := &discoveryFixture{Connector: testPairConnector(t), owner: owner}
+	d.discoveryIPs = func() ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil }
 	d.env = "cn"
 	if owner {
 		d.env = "global"
@@ -47,7 +50,7 @@ func newDiscoveryFixture(t *testing.T, owner bool) *discoveryFixture {
 			t.Fatal("owner enrollment")
 		}
 	}
-	d.advertise = func(addr *net.TCPAddr, rid string, until time.Time) (func(), error) {
+	d.advertise = func(addr *net.TCPAddr, rid string, until time.Time) (*advertisement, error) {
 		if !addr.IP.IsLoopback() || addr.Port <= 0 || !until.After(time.Now()) || !until.Before(time.Now().Add(6*time.Minute)) || len(rid) < 20 {
 			t.Error("invalid advertised endpoint")
 		}
@@ -55,15 +58,15 @@ func newDiscoveryFixture(t *testing.T, owner bool) *discoveryFixture {
 			t.Error("concurrent advertisements")
 		}
 		d.starts.Add(1)
-		return func() { d.active.Add(-1) }, nil
+		return &advertisement{stop: func() { d.active.Add(-1) }}, nil
 	}
 	return d
 }
 
 func (d *discoveryFixture) approved(t *testing.T) context.Context {
 	return access.WithPairingAuthority(t.Context(), access.PairingAuthority{
-		Owner: "local-admin", Browser: true, Discovery: true,
-		Commit: func(f func() error) error { return config.WithCurrentOwner(d.root, d.owner, f) },
+		Owner: "local-admin", Browser: true,
+		Discovery: func(f func() error) error { return config.WithCurrentOwner(d.root, d.owner, f) },
 	})
 }
 
@@ -140,6 +143,86 @@ func TestDiscoveryDNSWire(t *testing.T) {
 	}
 }
 
+// Only the reported address is synthetic. The listener always runs on loopback.
+type discoveryTestListener struct {
+	net.Listener
+	addr *net.TCPAddr
+}
+
+func (l discoveryTestListener) Addr() net.Addr { return l.addr }
+
+func TestDiscoveryNetworks(t *testing.T) {
+	d := newDiscoveryFixture(t, false)
+	wired, wifi := "10.10.1.5", "192.168.33.8"
+	d.discoveryIPs = func() ([]net.IP, error) { return []net.IP{net.ParseIP(wired), net.ParseIP(wifi)}, nil }
+	var listened, announced string
+	d.listenLAN = func(network, address string) (net.Listener, error) {
+		ip, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ln, err := net.Listen(network, "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		addr := &net.TCPAddr{IP: net.ParseIP(ip), Port: ln.Addr().(*net.TCPAddr).Port}
+		listened = "https://" + addr.String()
+		return discoveryTestListener{ln, addr}, nil
+	}
+	d.advertise = func(addr *net.TCPAddr, rid string, until time.Time) (*advertisement, error) {
+		msg := discoveryPacket(addr, rid, 15)
+		ip := msg.Answers[3].Body.(*dnsmessage.AResource).A
+		port := msg.Answers[1].Body.(*dnsmessage.SRVResource).Port
+		announced = fmt.Sprintf("https://%s:%d", net.IP(ip[:]), port)
+		return &advertisement{stop: func() {}}, nil
+	}
+	for _, tc := range []struct{ name, local, choice, want string }{
+		{"wired", wired, "", wired}, {"wifi", wifi, "", wifi},
+		{"host", "127.0.0.1", "", ""}, {"host-wifi", "127.0.0.1", wifi, wifi},
+		{"host-wired", "127.0.0.1", wired, wired}, {"stale", "127.0.0.1", "10.11.2.3", "deny"},
+		{"wrong-LAN", wifi, wired, "deny"}, {"removed", "10.11.2.3", "", "deny"},
+		{"configured", wifi, "", wired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer d.ClosePairing()
+			if tc.name == "configured" {
+				t.Setenv("SEENZUS_GATEWAY_PAIR_LAN_IP", wired)
+			}
+			listened, announced = "", ""
+			ctx := context.WithValue(d.approved(t), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP(tc.local)})
+			args := discoverArgs("")
+			if tc.choice != "" {
+				args["lan_ip"] = tc.choice
+			}
+			v, err := d.Do(ctx, "bind", args)
+			if tc.want == "deny" {
+				if err == nil || listened != "" || announced != "" {
+					t.Fatal("accepted inaccessible address")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := obj(v)
+			if tc.want == "" {
+				choices, _ := out["lan_addresses"].([]string)
+				if !slices.Equal(choices, []string{wired, wifi}) || listened != "" || announced != "" || out["invitation_id"] != nil {
+					t.Fatal("host silently selected a network")
+				}
+				return
+			}
+			var ticket object
+			code := str(out["connection_code"])
+			raw, e := base64.RawURLEncoding.DecodeString(code)
+			if e != nil || json.Unmarshal(raw, &ticket) != nil || out["qr_text"] != "seenzus://pair?mode=lan&code="+code ||
+				!strings.HasPrefix(listened, "https://"+tc.want+":") || ticket["address"] != listened || announced != listened {
+				t.Fatal("listener, DNS-SD and App invitation must use the selected LAN")
+			}
+		})
+	}
+}
+
 // Exercise the real UDP reader, scheduled announcement, query and goodbye
 // without joining the host's multicast group or reaching another device.
 func TestDiscoveryLoopbackUDP(t *testing.T) {
@@ -154,7 +237,7 @@ func TestDiscoveryLoopbackUDP(t *testing.T) {
 	}
 	app, gateway := socket(), socket()
 	d := newDiscoveryFixture(t, false)
-	d.advertise = func(addr *net.TCPAddr, rid string, expires time.Time) (func(), error) {
+	d.advertise = func(addr *net.TCPAddr, rid string, expires time.Time) (*advertisement, error) {
 		return serveDiscovery(gateway, app.LocalAddr().(*net.UDPAddr), addr, rid, expires)
 	}
 	ticket := d.open(t, "")
@@ -202,7 +285,7 @@ func TestDiscoveryWindowLifecycle(t *testing.T) {
 		t.Fatal("inspection advertised")
 	}
 	for _, issuer := range []access.PairingAuthority{
-		{}, {Owner: "local-admin", Browser: true}, {Owner: "agent/test", Discovery: true, Browser: true}, {Owner: "local-admin", Discovery: true, MCP: true},
+		{}, {Owner: "local-admin", Browser: true}, {Owner: "agent/test", Discovery: access.PairingIssuer(ctx).Discovery, Browser: true}, {Owner: "local-admin", Discovery: access.PairingIssuer(ctx).Discovery, MCP: true},
 	} {
 		if _, err := d.Do(access.WithPairingAuthority(t.Context(), issuer), "bind", discoverArgs("")); err == nil {
 			t.Fatal("unapproved discovery")
@@ -239,13 +322,112 @@ func TestDiscoveryWindowLifecycle(t *testing.T) {
 	if n, _ := submitClaim(t, third, "/api/pair/claim", discoveryBody(third, "expired")); n == 200 {
 		t.Fatal("expired claim")
 	}
-	d.advertise = func(*net.TCPAddr, string, time.Time) (func(), error) { return nil, errors.New("multicast unavailable") }
+	d.advertise = func(*net.TCPAddr, string, time.Time) (*advertisement, error) {
+		return nil, errors.New("multicast unavailable")
+	}
 	fallback := d.open(t, "")
 	if fallback["advertising"] != false {
 		t.Fatal("failed multicast reported as success")
 	}
 	if n, err := submitClaim(t, fallback, "/api/pair/claim", discoveryBody(fallback, "fallback")); n != 200 || err != nil {
 		t.Fatal("pinned fallback unavailable")
+	}
+}
+
+func TestDiscoveryOwnerControl(t *testing.T) {
+	d := newDiscoveryFixture(t, true)
+	legacy := access.WithPairingAuthority(t.Context(), access.PairingAuthority{
+		Owner: "local-admin", Browser: true, Commit: func(f func() error) error { return f() },
+	})
+	for _, op := range []string{"cancel", "lan", "relay", "manual", "unbind", "authorizing"} {
+		t.Run(op, func(t *testing.T) {
+			defer d.ClosePairing()
+			ticket := d.open(t, "")
+			id := ticket["invitation_id"]
+			cancel := object{"mode": "lan", "operation": "cancel", "invitation_id": id}
+			action, args := "bind", cancel
+			switch op {
+			case "lan", "relay":
+				args = object{"mode": op, "operation": "start", "expected_invitation_id": id}
+				if op == "relay" {
+					args["environment"] = d.env
+				}
+			case "manual":
+				args = object{"manual": true, "broker": "mqtt://127.0.0.1:1", "bridge_id": "web", "topic_root": "fixture"}
+			case "unbind":
+				action, args = "unbind", object{"yes": true}
+			case "authorizing":
+				if n, err := submitClaim(t, ticket, "/api/pair/claim", discoveryBody(ticket, "phone")); n != 200 || err != nil {
+					t.Fatal("claim reservation failed")
+				}
+			}
+			if _, err := d.Do(legacy, action, args); err == nil {
+				t.Fatal("legacy admin displaced the owner's invitation")
+			}
+			stale := access.PairingIssuer(d.approved(t))
+			stale.Discovery = func(func() error) error { return invalid() }
+			if _, err := d.Do(access.WithPairingAuthority(t.Context(), stale), action, args); err == nil {
+				t.Fatal("expired approval displaced the owner's invitation")
+			}
+			got, err := d.Do(legacy, "bind", object{"mode": "lan", "operation": "inspect"})
+			if err != nil || obj(got)["invitation_id"] != id || obj(got)["authorizing"] != (op == "authorizing") {
+				t.Fatal("invitation changed")
+			}
+			if _, err := d.Do(d.approved(t), "bind", cancel); err != nil || d.active.Load() != 0 {
+				t.Fatal("owner could not cancel")
+			}
+		})
+	}
+	for _, mode := range []string{"lan", "relay"} {
+		args := object{"mode": mode}
+		if mode == "relay" {
+			args["environment"] = d.env
+		}
+		value, err := d.Do(legacy, "bind", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Do(legacy, "bind", object{"mode": mode, "operation": "cancel", "invitation_id": obj(value)["invitation_id"]}); err != nil {
+			t.Fatal("ordinary invitation lost legacy controls")
+		}
+	}
+}
+
+func TestDiscoveryUDPExit(t *testing.T) {
+	d := newDiscoveryFixture(t, false)
+	socket := func() *net.UDPConn {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	app, gateway := socket(), socket()
+	d.advertise = func(addr *net.TCPAddr, rid string, expires time.Time) (*advertisement, error) {
+		return serveDiscovery(gateway, app.LocalAddr().(*net.UDPAddr), addr, rid, expires)
+	}
+	ticket := d.open(t, "")
+	if ticket["advertising"] != true {
+		t.Fatal("advertiser never started")
+	}
+	gateway.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		v, err := d.Do(d.approved(t), "bind", object{"mode": "lan", "operation": "inspect"})
+		if err != nil || obj(v)["invitation_id"] != ticket["invitation_id"] || obj(v)["connection_code"] != nil {
+			t.Fatal("lost original invitation or exposed private code")
+		}
+		if obj(v)["advertising"] == false {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closed UDP listener still reported as advertising")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n, err := submitClaim(t, ticket, "/api/pair/claim", discoveryBody(ticket, "fallback")); n != 200 || err != nil {
+		t.Fatal("original TLS invitation no longer usable")
 	}
 }
 

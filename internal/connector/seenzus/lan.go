@@ -36,21 +36,30 @@ func selectIP(relay bool) (net.IP, error) {
 			return nil, lanUnavailable()
 		}
 	}
-	return interfaceIP(relay)
+	return firstIP(interfaceIPs(relay))
 }
 
 // A host-network container has the same LAN interfaces as the host. Other
 // containers and WSL cannot establish reachability for native clients.
-func localListenIP() (net.IP, error) {
+func localListenIP() (net.IP, error) { return firstIP(localListenIPs()) }
+
+func localListenIPs() ([]net.IP, error) {
 	_, err := os.Stat("/.dockerenv")
 	if !lanNamespace(err == nil, os.Getenv("SEENZUS_GATEWAY_HOST_NETWORK") == "1", os.Getenv("WSL_DISTRO_NAME") != "") {
 		return nil, lanUnavailable()
 	}
-	return interfaceIP(true)
+	return interfaceIPs(true)
 }
 func lanNamespace(container, host, wsl bool) bool { return !wsl && (!container || host) }
 
-func interfaceIP(relay bool) (net.IP, error) {
+func firstIP(ips []net.IP, err error) (net.IP, error) {
+	if err != nil {
+		return nil, err
+	}
+	return ips[0], nil
+}
+
+func interfaceIPs(relay bool) ([]net.IP, error) {
 	preferred := os.Getenv("SEENZUS_GATEWAY_PAIR_LAN_IP")
 	type candidate struct {
 		ip          net.IP
@@ -81,7 +90,7 @@ func interfaceIP(relay bool) (net.IP, error) {
 			}
 			if preferred != "" {
 				if ip.String() == preferred {
-					return ip, nil
+					return []net.IP{ip}, nil
 				}
 				continue
 			}
@@ -110,19 +119,23 @@ func interfaceIP(relay bool) (net.IP, error) {
 		}
 		return a.ip.String() < b.ip.String()
 	})
-	return candidates[0].ip, nil
-}
-func (c *Connector) startLAN(p *directPair, out object) error {
-	selectIP := c.lanAddress
-	if selectIP == nil {
-		selectIP = lanIP
-		if p.rid != "" {
-			selectIP = localListenIP
-		}
+	ips := make([]net.IP, len(candidates))
+	for i, candidate := range candidates {
+		ips[i] = candidate.ip
 	}
-	ip, e := selectIP()
-	if e != nil {
-		return e
+	return ips, nil
+}
+func (c *Connector) startLAN(p *directPair, out object, ip net.IP) error {
+	if ip == nil {
+		selectIP := c.lanAddress
+		if selectIP == nil {
+			selectIP = lanIP
+		}
+		var e error
+		ip, e = selectIP()
+		if e != nil {
+			return e
+		}
 	}
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
@@ -142,7 +155,11 @@ func (c *Connector) startLAN(p *directPair, out object) error {
 		return unavailable()
 	}
 	p.digest = sha256.Sum256([]byte(token))
-	ln, e := net.Listen("tcp4", net.JoinHostPort(ip.String(), "0"))
+	listen := c.listenLAN
+	if listen == nil {
+		listen = net.Listen
+	}
+	ln, e := listen("tcp4", net.JoinHostPort(ip.String(), "0"))
 	if e != nil {
 		return lanUnavailable()
 	}

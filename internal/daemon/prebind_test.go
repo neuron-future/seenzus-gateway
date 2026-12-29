@@ -42,6 +42,20 @@ func TestDiscoveryWebOwnerAndIndependentDevices(t *testing.T) {
 	if w := lanRequest(s, "command", cmd, use); !strings.Contains(w.Body.String(), "not_running") {
 		t.Fatal("owner failed", w.Code)
 	}
+	for _, args := range []map[string]any{
+		{"kind": "seenzus", "mode": "lan", "operation": "cancel", "invitation_id": "active"},
+		{"kind": "seenzus", "mode": "lan", "operation": "start", "expected_invitation_id": "active"},
+		{"kind": "seenzus", "mode": "relay", "operation": "start", "expected_invitation_id": "active"},
+	} {
+		change := map[string]any{"group": "connector", "action": "bind", "args": args}
+		w := lanRequest(s, "command", change, func(r *http.Request) {
+			use(r)
+			r.Header.Set("X-seenzus-gateway-Read-Only", "1")
+		})
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "read_only") {
+			t.Fatal("read-only session reached invitation management", w.Code)
+		}
+	}
 	checkDevice := func() {
 		t.Helper()
 		view, _ := s.pool.View()

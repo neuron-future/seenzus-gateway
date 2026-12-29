@@ -50,7 +50,7 @@ type directPair struct {
 	consumed                   bool
 	stopAuth                   func() bool
 	rid                        string
-	stopDiscovery              func()
+	ad                         *advertisement
 	claimID                    string
 	claimReady                 chan struct{}
 }
@@ -63,8 +63,8 @@ func (c *Connector) clearPair() {
 		return
 	}
 	c.notify()
-	if p.stopDiscovery != nil {
-		p.stopDiscovery()
+	if p.ad != nil {
+		p.ad.stop()
 	}
 	if p.stopAuth != nil {
 		p.stopAuth()
@@ -186,7 +186,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		if mode != "lan" || a["expected_invitation_id"] == nil {
 			return nil, invalid()
 		}
-		allowed = append(allowed, "expected_invitation_id", "environment")
+		allowed = append(allowed, "expected_invitation_id", "environment", "lan_ip")
 	case "start":
 		allowed = append(allowed, "machine_name", "expected_invitation_id")
 		if mode == "relay" {
@@ -216,9 +216,10 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 	}
 	operator := !issuer.MCP && issuer.Owner == "local-admin"
 	if op == "discover" {
-		if !operator || !issuer.Browser || !issuer.Discovery || issuer.Commit == nil || issuer.Window != nil || environments[str(a["environment"])] == "" {
+		if !operator || !issuer.Browser || issuer.Discovery == nil || issuer.Window != nil || environments[str(a["environment"])] == "" {
 			return nil, invalid()
 		}
+		issuer.Commit = issuer.Discovery
 		if b.Broker != "" || b.Retiring || b.Pending != nil || c.pending.Load() || c.committing {
 			return nil, config.NewError(2, "already_bound", "This gateway is unavailable for pairing.")
 		}
@@ -343,7 +344,7 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		result["expires_at"] = p.expires
 		result["address"] = p.address
 		if p.rid != "" {
-			result["rid"], result["advertising"] = p.rid, p.stopDiscovery != nil
+			result["rid"], result["advertising"] = p.rid, p.ad.active()
 			result["authorizing"] = p.claimID != ""
 		}
 		if p.issuer.MCP && !reviewer && p.mode == "lan" {
@@ -373,13 +374,16 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 	if op == "discover" {
 		p.environment = str(a["environment"])
 		err := guarded(issuer, func() error {
-			return c.openDiscovery(p, result)
+			return c.openDiscovery(ctx, p, result, str(a["lan_ip"]))
 		})
 		if err != nil {
 			return nil, err
 		}
+		if result["lan_addresses"] != nil {
+			return result, nil
+		}
 	} else if mode == "lan" {
-		if e := c.startLAN(p, result); e != nil {
+		if e := c.startLAN(p, result, nil); e != nil {
 			return nil, e
 		}
 	} else {

@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -73,7 +74,14 @@ func discoveryInterface(ip net.IP) (*net.Interface, error) {
 	return nil, lanUnavailable()
 }
 
-func advertiseDiscovery(addr *net.TCPAddr, rid string, expires time.Time) (func(), error) {
+type advertisement struct {
+	stop    func()
+	stopped atomic.Bool
+}
+
+func (a *advertisement) active() bool { return a != nil && !a.stopped.Load() }
+
+func advertiseDiscovery(addr *net.TCPAddr, rid string, expires time.Time) (*advertisement, error) {
 	iface, err := discoveryInterface(addr.IP)
 	if err != nil {
 		return nil, err
@@ -91,7 +99,7 @@ func advertiseDiscovery(addr *net.TCPAddr, rid string, expires time.Time) (func(
 	return serveDiscovery(conn, group, addr, rid, expires)
 }
 
-func serveDiscovery(conn *net.UDPConn, group *net.UDPAddr, addr *net.TCPAddr, rid string, expires time.Time) (func(), error) {
+func serveDiscovery(conn *net.UDPConn, group *net.UDPAddr, addr *net.TCPAddr, rid string, expires time.Time) (*advertisement, error) {
 	answer := discoveryPacket(addr, rid, 15)
 	packet, err := answer.Pack()
 	if err != nil {
@@ -121,18 +129,17 @@ func serveDiscovery(conn *net.UDPConn, group *net.UDPAddr, addr *net.TCPAddr, ri
 	// Serialize all writes with the goodbye, including a query already in
 	// flight. Closing the socket releases the reader without taking c.life.
 	var mu sync.Mutex
-	stopped := false
-	stop := func() {
+	ad := &advertisement{}
+	ad.stop = func() {
 		mu.Lock()
 		defer mu.Unlock()
-		if !stopped {
-			stopped = true
+		if !ad.stopped.Swap(true) {
 			_ = send(final)
 			conn.Close()
 		}
 	}
 	go func() {
-		defer stop()
+		defer ad.stop()
 		last := time.Now()
 		next := last.Add(time.Second)
 		buf := make([]byte, 4096)
@@ -153,7 +160,7 @@ func serveDiscovery(conn *net.UDPConn, group *net.UDPAddr, addr *net.TCPAddr, ri
 				continue
 			}
 			mu.Lock()
-			if stopped || !time.Now().Before(expires) || send(packet) != nil {
+			if !ad.active() || !time.Now().Before(expires) || send(packet) != nil {
 				mu.Unlock()
 				return
 			}
@@ -161,7 +168,7 @@ func serveDiscovery(conn *net.UDPConn, group *net.UDPAddr, addr *net.TCPAddr, ri
 			last, next = now, now.Add(10*time.Second)
 		}
 	}()
-	return stop, nil
+	return ad, nil
 }
 
 func isDiscoveryTimeout(err error) bool {

@@ -17,8 +17,8 @@ type PairingAuthority struct {
 	Owner   string
 	MCP     bool
 	Browser bool
-	// Discovery is set only by an explicit, authenticated host or owner action.
-	Discovery bool
+	// Discovery revalidates the trusted installer or owner for window changes.
+	Discovery func(func() error) error
 	ReviewURL string
 	Commit    func(func() error) error
 }

@@ -8,16 +8,54 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"time"
 )
 
 // The installer grants a single, short LAN invitation, never a general
 // management credential. The discovery name is independent of both secrets.
-func (c *Connector) openDiscovery(p *directPair, out object) error {
+func (c *Connector) openDiscovery(ctx context.Context, p *directPair, out object, choice string) error {
+	addresses := c.discoveryIPs
+	if addresses == nil {
+		addresses = localListenIPs
+	}
+	ips, err := addresses()
+	if err != nil {
+		return err
+	}
+	// The direct management socket supplies the reachable address. Never
+	// infer it from Host, forwarded headers or the caller's remote address.
+	preferred := os.Getenv("SEENZUS_GATEWAY_PAIR_LAN_IP")
+	if dst, _ := ctx.Value(http.LocalAddrContextKey).(*net.TCPAddr); preferred == "" && dst != nil && dst.IP.IsPrivate() && dst.IP.To4() != nil {
+		preferred = dst.IP.String()
+	}
+	if preferred != "" {
+		if choice != "" && choice != preferred {
+			return lanUnavailable()
+		}
+		choice = preferred
+	}
+	if choice == "" && len(ips) > 1 {
+		options := make([]string, len(ips))
+		for i, ip := range ips {
+			options[i] = ip.String()
+		}
+		delete(out, "invitation_id")
+		out["status"], out["lan_addresses"] = "select_interface", options
+		return nil
+	}
+	ip := ips[0]
+	if choice != "" {
+		ip = net.ParseIP(choice)
+		if !slices.ContainsFunc(ips, ip.Equal) {
+			return lanUnavailable()
+		}
+	}
 	p.rid = strings.ToLower(rand.Text())
 	p.expires = time.Now().UTC().Add(5 * time.Minute)
-	if err := c.startLAN(p, out); err != nil {
+	if err := c.startLAN(p, out, ip); err != nil {
 		return err
 	}
 	// Keep a failed replacement from invalidating an existing invitation.
@@ -29,11 +67,11 @@ func (c *Connector) openDiscovery(p *directPair, out object) error {
 		advertise = advertiseDiscovery
 	}
 	// A blocked multicast socket must not block a pinned invitation by IP.
-	stop, err := advertise(p.listener.Addr().(*net.TCPAddr), p.rid, p.expires)
+	ad, err := advertise(p.listener.Addr().(*net.TCPAddr), p.rid, p.expires)
 	if err == nil {
-		p.stopDiscovery = stop
+		p.ad = ad
 	}
-	out["rid"], out["environment"], out["advertising"] = p.rid, p.environment, p.stopDiscovery != nil
+	out["rid"], out["environment"], out["advertising"] = p.rid, p.environment, p.ad.active()
 	return nil
 }
 
@@ -136,9 +174,9 @@ func (c *Connector) claimDiscovery(p *directPair, w http.ResponseWriter, r *http
 	} else if p.claimID == "" {
 		p.claimID = in.Request
 		p.claimReady = make(chan struct{})
-		if p.stopDiscovery != nil {
-			p.stopDiscovery()
-			p.stopDiscovery = nil
+		if p.ad != nil {
+			p.ad.stop()
+			p.ad = nil
 		}
 		c.notify()
 		err := c.authorizeDiscovery(p)

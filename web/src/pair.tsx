@@ -32,6 +32,7 @@ type Ticket = {
   invitation_id?: string;
   rid?: string;
   advertising?: boolean;
+  lan_addresses?: string[];
   authorizing?: boolean;
   approval_id?: string;
   operator_review?: boolean;
@@ -174,6 +175,7 @@ export function PairPanel({
     [name, setName] = useState(machineName || ""),
     [savedName, setSavedName] = useState(machineName || ""),
     [data, setData] = useState<Ticket | null>(null),
+    [addresses, setAddresses] = useState<string[]>([]),
     [busy, setBusy] = useState(true),
     [error, setError] = useState("");
   const generation = useRef(0),
@@ -210,6 +212,7 @@ export function PairPanel({
   async function run(current: Mode, operation: string, args: Args = {}) {
     const n = ++generation.current;
     setBusy(true);
+    setAddresses([]);
     setError("");
     try {
       if (operation === "cancel" && !data?.invitation_id) {
@@ -236,6 +239,10 @@ export function PairPanel({
         operation === "cancel" ? { invitation_id: data!.invitation_id } : args,
       );
       if (!mounted.current || n !== generation.current) return;
+      if (operation === "discover" && v.status === "select_interface") {
+        setAddresses(v.lan_addresses ?? []);
+        return;
+      }
       if (operation === "inspect" || operation === "start") {
         if (v.environment && presets.some(([id]) => v.environment === id))
           setEnvironment(v.environment);
@@ -266,6 +273,12 @@ export function PairPanel({
     void run("relay", "start", {
       expected_invitation_id: data?.invitation_id ?? "",
       environment,
+    });
+  const discover = (ip?: string) =>
+    void run("lan", "discover", {
+      environment,
+      expected_invitation_id: data?.invitation_id ?? "",
+      lan_ip: ip,
     });
   useEffect(() => {
     mounted.current = true;
@@ -306,8 +319,16 @@ export function PairPanel({
             (v.expires_at && v.expires_at !== data?.expires_at)
           ) {
             generation.current++;
+            setAddresses([]);
             if (v.status === "waiting" || v.status === "approval_required") setError("");
             setData(v);
+            return;
+          }
+          // Inspect omits the private code. Only update the indicator for
+          // the same, still unclaimed invitation held by this page.
+          if (data?.rid && data.rid === v.rid && !v.authorizing &&
+              v.status === "waiting" && v.advertising !== data.advertising) {
+            setData({ ...data, advertising: v.advertising });
             return;
           }
         } catch (e) {
@@ -473,17 +494,27 @@ export function PairPanel({
       ) : null}
       {!qr && !data?.authorizing && <SyncScope />}
       {!qr && !existing && <p class="subtle">{tr("开启局域网发现后，附近设备可看到随机标识 5 分钟。认领仍需一次性邀请。", "LAN discovery advertises a random ID for five minutes. Claiming still requires a private invitation.")}</p>}
+      {addresses.length > 0 && (
+        <fieldset>
+          <legend>{tr("选择与手机同一局域网的网关地址", "Select the gateway address on your phone’s LAN")}</legend>
+          <div class="actions">
+            {addresses.map(ip => (
+              <button class="btn" key={ip} disabled={busy} onClick={() => discover(ip)}>{ip}</button>
+            ))}
+          </div>
+        </fieldset>
+      )}
       <div class="actions">
         <button
           class={qr ? "btn" : "primary"}
           disabled={busy}
-          onClick={lan ? () => void run("lan", "discover", { environment, expected_invitation_id: data?.invitation_id ?? "" }) : start}
+          onClick={lan ? () => discover() : start}
         >
           {(qr || existing) && <RefreshCw size={15} />}
           {busy ? tr("处理中…", "Working…") : qr || existing ? tr("重新生成", "Regenerate") : tr("确认连接", "Confirm connection")}
         </button>
         {!qr && !existing && (
-          <button class="btn" disabled={busy} onClick={() => void run("lan", "discover", { environment, expected_invitation_id: "" })}>
+          <button class="btn" disabled={busy} onClick={() => discover()}>
             {tr("开启局域网发现", "Enable LAN discovery")}
           </button>
         )}

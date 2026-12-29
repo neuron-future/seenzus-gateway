@@ -428,6 +428,9 @@ const handleRequest = async (req, res) => {
           assert.equal(mode, "lan");
           assert.equal(args.environment, "cn");
           assert.equal(args.expected_invitation_id, current?.invitation_id ?? "");
+          if (!current && !args.lan_ip)
+            return ok(res, { mode, status: "select_interface", lan_addresses: ["10.10.1.5", "192.168.33.8"] });
+          if (!current) assert.equal(args.lan_ip, "192.168.33.8");
           const id = current ? "second" : "first";
           current = {
             mode, invitation_id: id, status: "waiting", environment: "cn",
@@ -1104,10 +1107,21 @@ try {
       await panel.screenshot({ path: path.join(out, "pair-default.png") });
       assert.equal(current, null);
       await click("开启局域网发现");
+      await panel.getByRole("button", { name: "10.10.1.5" }).waitFor({ timeout: 6000 });
+      assert.equal(current, null);
+      await click("192.168.33.8");
+      checks.push("host explicitly selects the phone LAN before issuing an invitation");
       await panel.getByText("fixture-first", { exact: true }).waitFor();
       const appLink = panel.getByRole("link", { name: "在 seenzus App 中打开" });
       assert.equal(await appLink.getAttribute("href"), "seenzus://pair?mode=lan&code=first");
+      current.advertising = false;
+      await panel.getByText(/自动发现不可用/).waitFor({ timeout: 9000 });
+      assert.equal(await appLink.getAttribute("href"), "seenzus://pair?mode=lan&code=first");
+      assert.equal(await panel.getByLabel("配对码", { exact: true }).textContent(), "first");
+      assert.equal(await panel.locator(".qr-well").count(), 1);
+      checks.push("advertiser exit preserves the same private LAN invitation");
       await click("重新生成");
+      await panel.getByText("fixture-second", { exact: true }).waitFor();
       await panel.getByText(/自动发现不可用/).waitFor();
       assert.equal(await appLink.getAttribute("href"), "seenzus://pair?mode=lan&code=second");
       current.authorizing = true;
