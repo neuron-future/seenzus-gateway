@@ -161,7 +161,7 @@ func (s *Server) resumeExact(ctx context.Context, names []string) (err error) {
 	}
 	for _, name := range current {
 		if !slices.Contains(names, name) {
-			if err = s.client.Down(ctx); err != nil {
+			if err = s.runtime.Stop(ctx); err != nil {
 				return err
 			}
 			break

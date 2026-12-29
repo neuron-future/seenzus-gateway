@@ -52,6 +52,7 @@ type Server struct {
 	startupReady            atomic.Bool
 	gate                    sync.RWMutex
 	client                  *engine.Client
+	runtime                 engine.Runtime
 	companions              *engine.CompanionView
 	pool                    *pool.Pool
 	connector               *seenzus.Connector
@@ -81,6 +82,7 @@ func (s *Server) reset() error {
 		s.sessions.Close()
 	}
 	s.client = engine.New(s.root, s.templates, settings.EnginePort, settings.BrokerPort)
+	s.runtime = engine.Docker(s.client)
 	s.client.Companions = s.companions
 	s.companions.Changed(nil)
 	s.pool = pool.New(s.client)
@@ -154,10 +156,8 @@ func recoverEngine(parent context.Context, c *engine.Client) error {
 }
 
 func (s *Server) start(ctx context.Context) error {
-	if !config.ExternalEngine(s.root) {
-		if err := s.client.Up(ctx); err != nil {
-			return err
-		}
+	if err := s.runtime.Start(ctx); err != nil {
+		return err
 	}
 	if err := s.client.Onboard(ctx); err != nil {
 		return err
@@ -183,7 +183,7 @@ func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 }
 
 func (s *Server) restartIntegrationEngine(ctx context.Context) error {
-	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
+	if err := s.runtime.Restart(ctx); err != nil {
 		return err
 	}
 	if err := s.client.Onboard(ctx); err != nil {
@@ -221,7 +221,7 @@ func (s *Server) stopWorkers() {
 		s.workers = nil
 	}
 }
-func (s *Server) stop(ctx context.Context) error { s.stopWorkers(); return s.client.Down(ctx) }
+func (s *Server) stop(ctx context.Context) error { s.stopWorkers(); return s.runtime.Stop(ctx) }
 func (s *Server) info(ctx context.Context) (any, error) {
 	health, e := s.pool.Do(ctx, "health", nil)
 	if e != nil {
@@ -323,13 +323,14 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if s.workers != nil {
 				probe, end := context.WithTimeout(ctx, 3*time.Second)
 				defer end()
-				if raw, err := s.client.REST(probe, "GET", "/api/config", nil); err == nil {
-					cfg, _ := raw.(map[string]any)
+				if health, err := s.runtime.Health(probe); err == nil {
 					checks["engine_api"] = "ready"
-					checks["recovery_mode"] = cfg["recovery_mode"]
-					checks["safe_mode"] = cfg["safe_mode"]
+					checks["recovery_mode"] = health.RecoveryMode
+					checks["safe_mode"] = health.SafeMode
+					checks["engine_version"] = health.Version
 				}
 			}
+			result["runtime"] = s.runtime.Info()
 			result["checks"] = checks
 			return result, nil
 		}
@@ -395,7 +396,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if s.sessions != nil {
 				s.sessions.Close()
 			}
-			if err := s.client.Down(ctx); err != nil {
+			if err := s.runtime.Stop(ctx); err != nil {
 				return err
 			}
 			if active, err := s.client.ProjectRunning(ctx); err != nil {

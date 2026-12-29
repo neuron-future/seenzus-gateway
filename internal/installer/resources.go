@@ -3,6 +3,7 @@ package installer
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -233,6 +234,12 @@ func (p plan) editPath(r *receipt, remove bool, undo *changes) error {
 	if !remove {
 		r.AddedPath = true
 		r.PathWasMissing = previous.missing
+		if r.Installing {
+			intent, _ := json.Marshal(r)
+			if err := atomicFile(p.state, intent, 0600); err != nil {
+				return err
+			}
+		}
 	}
 	next.text = text
 	next.missing = remove && r.PathWasMissing && text == ""

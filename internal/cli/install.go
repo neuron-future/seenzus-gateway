@@ -3,12 +3,60 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/url"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/agentcfg"
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 	"github.com/neuron-future/seenzus-gateway/internal/installer"
 )
+
+// InstallPackage is the in-process entry for trusted graphical and unattended
+// installers. No package location or launch hook is exposed over HTTP or MCP.
+func InstallPackage(ctx context.Context, opts installer.Options, desktop bool) (any, error) {
+	if opts.Uninstall || opts.Sandbox != "" {
+		return nil, usage("Expected a local install.")
+	}
+	opts.Doctor = waitLocalDoctor
+	opts.OpenWeb = nil
+	if desktop {
+		opts.OpenWeb = openBrowser
+	}
+	return installer.Run(ctx, opts)
+}
+
+func waitLocalDoctor(ctx context.Context, root string) (any, error) {
+	ep, err := resolve(root, "local", true)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(ep.url)
+	if err != nil || !config.Loopback(u.Hostname()) {
+		return nil, usage("Expected a loopback control endpoint.")
+	}
+	cmd, ok := control.Lookup("", "doctor")
+	if !ok {
+		return nil, errors.New("missing doctor command")
+	}
+	for {
+		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+		res, code := ep.request(probe, cmd, map[string]any{}, true)
+		cancel()
+		if code == 0 && installer.Ready(res.Data) {
+			return res.Data, nil
+		}
+		if code != 0 && code != 4 {
+			return nil, errors.New("local doctor rejected the request")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 // These actions are deliberately absent from the HTTP and MCP registries.
 var localCommands = []control.Command{

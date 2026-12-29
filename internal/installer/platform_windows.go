@@ -334,10 +334,13 @@ func (p plan) activate(ctx context.Context, installed bool) error {
 		return errors.New("Windows Script Host is required to launch the logon task")
 	}
 	if installed {
-		if err := p.checkTask(ctx); err != nil {
+		if err := p.checkTask(ctx); errors.Is(err, errTaskMissing) {
+			installed = false
+		} else if err != nil {
 			return err
 		}
-	} else {
+	}
+	if !installed {
 		// No /F: never replace an existing task with the same name.
 		if err := p.taskCommand(ctx, "/Create", "/TN", p.taskName(), "/XML", p.unit).Run(); err != nil {
 			return fmt.Errorf("registering the seenzus-gateway logon task: %w", err)

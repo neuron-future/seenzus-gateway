@@ -1,0 +1,121 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+// Launch is bound once per gateway. No command strings, accounts or credentials
+// cross the host/guest boundary. The guest gets only EngineDir as writable data.
+type Launch struct {
+	DataDir, DeployDir, EngineDir string
+	EnginePort, BrokerPort        int
+}
+
+type RuntimeInfo struct {
+	Backend         string `json:"backend"`
+	ContractVersion int    `json:"contract_version"`
+	Managed         bool   `json:"managed"`
+	Companions      bool   `json:"companions"`
+}
+
+type Health struct {
+	Version                string
+	SafeMode, RecoveryMode bool
+}
+
+// Runtime owns engine lifecycle. Authentication, onboarding, pool readiness
+// and optional cloud pairing remain with the gateway. Restart is engine-only
+// and is called under the integration activation lock.
+type Runtime interface {
+	Launch() Launch
+	Info() RuntimeInfo
+	Preflight(context.Context) error
+	Start(context.Context) error
+	Stop(context.Context) error
+	Restart(context.Context) error
+	Running(context.Context) (bool, error)
+	Health(context.Context) (Health, error)
+}
+
+type dockerRuntime struct{ *Client }
+
+func Docker(c *Client) Runtime { return dockerRuntime{c} }
+
+func (d dockerRuntime) Launch() Launch {
+	return Launch{DataDir: d.Root, DeployDir: d.Deploy, EngineDir: filepath.Join(d.Root, "engine"), EnginePort: d.EnginePort, BrokerPort: d.BrokerPort}
+}
+
+func (d dockerRuntime) Info() RuntimeInfo {
+	return RuntimeInfo{Backend: "docker", ContractVersion: 1, Managed: !config.ExternalEngine(d.Root), Companions: true}
+}
+
+func (d dockerRuntime) Preflight(ctx context.Context) error {
+	bin, err := DockerPath()
+	if err != nil {
+		return err
+	}
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, args := range [][]string{{"version", "--format", "{{.Server.Version}}"}, {"compose", "version"}} {
+		cmd, err := DockerCommand(probe, bin, args...)
+		if err != nil {
+			return err
+		}
+		config.HideWindow(cmd)
+		if err = cmd.Run(); err != nil {
+			return config.NewError(4, "runtime_unavailable", "Docker or Compose is unavailable.")
+		}
+	}
+	return nil
+}
+
+func (d dockerRuntime) Start(ctx context.Context) error {
+	if !d.Info().Managed {
+		return nil
+	}
+	return d.Up(ctx)
+}
+
+func (d dockerRuntime) Stop(ctx context.Context) error {
+	if !d.Info().Managed {
+		return errors.ErrUnsupported
+	}
+	return d.Down(ctx)
+}
+
+func (d dockerRuntime) Restart(ctx context.Context) error {
+	if !d.Info().Managed {
+		return errors.ErrUnsupported
+	}
+	_, err := d.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine")
+	return err
+}
+
+func (d dockerRuntime) Health(ctx context.Context) (Health, error) {
+	raw, err := d.REST(ctx, http.MethodGet, "/api/config", nil)
+	if err != nil {
+		return Health{}, err
+	}
+	cfg, ok := raw.(map[string]any)
+	if !ok {
+		return Health{}, errors.New("invalid engine health response")
+	}
+	var h Health
+	h.Version, _ = cfg["version"].(string)
+	for name, dst := range map[string]*bool{"safe_mode": &h.SafeMode, "recovery_mode": &h.RecoveryMode} {
+		if value, found := cfg[name]; found {
+			flag, valid := value.(bool)
+			if !valid {
+				return Health{}, errors.New("invalid engine health flag")
+			}
+			*dst = flag
+		}
+	}
+	return h, nil
+}
