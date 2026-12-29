@@ -94,7 +94,7 @@ func (c *Connector) exchangePair(p *directPair, code string, denied bool) (any, 
 		return nil, "", invalid()
 	}
 	p.consumed = true
-	if p.listener != nil {
+	if p.listener != nil && p.rid == "" {
 		p.listener.Close()
 		p.listener = nil
 	}

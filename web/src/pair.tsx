@@ -30,6 +30,9 @@ type Ticket = {
   pending_commit?: boolean;
   bound?: boolean;
   invitation_id?: string;
+  rid?: string;
+  advertising?: boolean;
+  authorizing?: boolean;
   approval_id?: string;
   operator_review?: boolean;
   broker?: string;
@@ -213,7 +216,7 @@ export function PairPanel({
         await loadChanged();
         return;
       }
-      if (operation === "start") {
+      if (operation === "start" || operation === "discover") {
         // A CLI or Agent can create a new invitation between two polls.
         // Only replace an invitation the operator has already seen.
         const active = await bind("relay", "inspect");
@@ -298,6 +301,7 @@ export function PairPanel({
             v.invitation_id !== data?.invitation_id ||
             v.status !== data?.status ||
             v.approval_id !== data?.approval_id ||
+            !!v.authorizing !== !!data?.authorizing ||
             !!v.pending_commit !== !!data?.pending_commit ||
             (v.expires_at && v.expires_at !== data?.expires_at)
           ) {
@@ -324,18 +328,21 @@ export function PairPanel({
     !data.qr_text &&
     !data.connection_code &&
     !data.authorization_url;
-  const qr = data?.mode === "relay" && data.status === "waiting"
+  const lan = data?.mode === "lan" && !!data.rid;
+  const qr = (data?.mode === "relay" || lan) && data?.status === "waiting"
       ? data.qr_text || data.authorization_url
       : undefined,
     code = data?.connection_code || qr;
   async function changeEnvironment(env: string) {
     if (busy || data?.operator_review || environment === env) return;
     // Only cancel a link generated on this page, with its exact invitation ID.
-    if (qr && !(await run("relay", "cancel"))) return;
+    if (qr && !(await run(data!.mode, "cancel"))) return;
     setError("");
     setEnvironment(env);
   }
-  const href = safeLink(data?.authorization_url);
+  const href = lan && code && /^[a-zA-Z0-9_-]+$/.test(code)
+    ? "seenzus://pair?mode=lan&code=" + code
+    : safeLink(data?.authorization_url);
   if (data?.pending_commit)
     return <section class="pair-card" role="status">{tr("正在等待 seenzus 确认，请勿重复授权。", "Waiting for seenzus to confirm. Do not authorize again.")}<Notice text={error} /></section>;
   if (data?.operator_review || data?.status === "approval_required")
@@ -409,7 +416,17 @@ export function PairPanel({
         </div>
       </div>
       <Notice text={error} />
-      {existing && (
+      {lan && (
+        <p role="status">
+          {data.authorizing
+            ? tr("已停止发现。请在 App 中核对网关和目标空间，完成授权。", "Discovery stopped. Confirm the gateway and destination space in the app.")
+            : data.advertising
+            ? tr("请在同一局域网的 App 中核对标识和目标空间，再确认认领。", "Match the ID and destination space in the app on this LAN before claiming.")
+            : tr("自动发现不可用，请在同一局域网打开邀请或扫码。", "Discovery unavailable. Open the invitation or scan on the same LAN.")}
+          {" "}<code>{data.rid}</code>
+        </p>
+      )}
+      {existing && !data.authorizing && (
         <div class="existing-pair" role="status">
           <strong>{tr("已有配对邀请", "Existing pairing invitation")}</strong>
           <p>
@@ -433,10 +450,12 @@ export function PairPanel({
               {tr("等待配对", "Waiting to pair")}
             </span>
             <h3>{tr("扫码或打开配对链接", "Scan or open the pairing link")}</h3>
-            <p>{tr("手机可使用移动网络。授权完成后，网关会自动连接。", "You can use mobile data. The gateway connects automatically after authorization.")}</p>
+            <p>{lan
+              ? tr("仅限本人使用。无法打开时，可将配对码粘贴到 App。", "Keep this private. If the link fails, paste the code in the app.")
+              : tr("手机可使用移动网络。授权完成后，网关会自动连接。", "You can use mobile data. The gateway connects automatically after authorization.")}</p>
             {href && (
               <a class="primary" href={href} target="_blank" rel="noreferrer noopener">
-                  {tr("打开 seenzus 授权页", "Open seenzus authorization")} <ArrowUpRight size={14} />
+                  {lan ? tr("在 seenzus App 中打开", "Open in seenzus app") : tr("打开 seenzus 授权页", "Open seenzus authorization")} <ArrowUpRight size={14} />
                 </a>
             )}
             <small>{tr("有效至", "Valid until")} {date(data?.expires_at, true)}</small>
@@ -452,21 +471,27 @@ export function PairPanel({
           </div>
         </div>
       ) : null}
-      {!qr && <SyncScope />}
+      {!qr && !data?.authorizing && <SyncScope />}
+      {!qr && !existing && <p class="subtle">{tr("开启局域网发现后，附近设备可看到随机标识 5 分钟。认领仍需一次性邀请。", "LAN discovery advertises a random ID for five minutes. Claiming still requires a private invitation.")}</p>}
       <div class="actions">
         <button
           class={qr ? "btn" : "primary"}
           disabled={busy}
-          onClick={start}
+          onClick={lan ? () => void run("lan", "discover", { environment, expected_invitation_id: data?.invitation_id ?? "" }) : start}
         >
           {(qr || existing) && <RefreshCw size={15} />}
           {busy ? tr("处理中…", "Working…") : qr || existing ? tr("重新生成", "Regenerate") : tr("确认连接", "Confirm connection")}
         </button>
-        {qr ? (
+        {!qr && !existing && (
+          <button class="btn" disabled={busy} onClick={() => void run("lan", "discover", { environment, expected_invitation_id: "" })}>
+            {tr("开启局域网发现", "Enable LAN discovery")}
+          </button>
+        )}
+        {qr || lan ? (
           <button
             class="btn"
             disabled={busy}
-            onClick={() => void run("relay", "cancel")}
+            onClick={() => void run(data!.mode, "cancel")}
           >
             {tr("取消配对", "Cancel pairing")}
           </button>

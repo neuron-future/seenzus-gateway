@@ -13,10 +13,12 @@ import (
 // single order. It must never wait for the gateway or connector lock.
 type PairingAuthority struct {
 	// Window is set only after the operator chooses a relay in a claimed browser session.
-	Window    context.Context
-	Owner     string
-	MCP       bool
-	Browser   bool
+	Window  context.Context
+	Owner   string
+	MCP     bool
+	Browser bool
+	// Discovery is set only by an explicit, authenticated host or owner action.
+	Discovery bool
 	ReviewURL string
 	Commit    func(func() error) error
 }

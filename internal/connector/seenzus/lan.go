@@ -116,6 +116,9 @@ func (c *Connector) startLAN(p *directPair, out object) error {
 	selectIP := c.lanAddress
 	if selectIP == nil {
 		selectIP = lanIP
+		if p.rid != "" {
+			selectIP = localListenIP
+		}
 	}
 	ip, e := selectIP()
 	if e != nil {
@@ -146,15 +149,31 @@ func (c *Connector) startLAN(p *directPair, out object) error {
 	p.listener = ln
 	p.address = "https://" + ln.Addr().String()
 	pin := sha256.Sum256(der)
-	data, _ := json.Marshal(object{"v": 1, "mode": "lan", "machine_name": out["machine_name"], "address": p.address, "claim_token": token, "expires_at": p.expires, "cert_sha256": hex.EncodeToString(pin[:])})
+	invitation := object{"v": 1, "mode": "lan", "machine_name": out["machine_name"], "address": p.address, "claim_token": token, "expires_at": p.expires, "cert_sha256": hex.EncodeToString(pin[:])}
+	if p.rid != "" {
+		invitation["rid"], invitation["environment"] = p.rid, p.environment
+	}
+	data, _ := json.Marshal(invitation)
 	code := base64.RawURLEncoding.EncodeToString(data)
 	out["address"] = p.address
 	out["connection_code"] = code
 	out["qr_text"] = v2Namespace + "://pair?mode=lan&code=" + code
+	if p.rid != "" {
+		out["qr_text"] = "seenzus://pair?mode=lan&code=" + code
+	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.claimPair(p, w, r) }), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 7 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 4096, ErrorLog: log.New(io.Discard, "", 0)}
 	srv.SetKeepAlivesEnabled(false)
 	listener := tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
-	go func() { _ = srv.Serve(listener) }()
+	go func() {
+		_ = srv.Serve(listener)
+		if p.rid != "" {
+			c.life.Lock()
+			defer c.life.Unlock()
+			if c.pairing == p {
+				c.clearPair()
+			}
+		}
+	}()
 	return nil
 }
 
@@ -236,6 +255,10 @@ func (c *Connector) claimPair(p *directPair, w http.ResponseWriter, r *http.Requ
 	}
 	var in claimBody
 	raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if p.rid != "" && readErr == nil {
+		c.claimDiscovery(p, w, r, raw)
+		return
+	}
 	if readErr != nil || !decodeClaim(raw, &in) {
 		w.WriteHeader(400)
 		return

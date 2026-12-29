@@ -364,6 +364,14 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			p.scope = access.ReadOnly
 		}
 		localAdmin := s.scope(p) == access.Admin && s.loopbackSocket(r, false)
+		if req.Group == "connector" && req.Action == "bind" && req.Args["operation"] == "discover" {
+			owner := session.credentialScope == localOwner
+			if s.scope(p) != access.Admin || !(localAdmin || owner && onLAN(r)) || !owner && !s.bootstrapAllowed() {
+				err = forbidden()
+				break
+			}
+			ctx = context.WithValue(ctx, discoveryApproval{}, owner)
+		}
 		if req.Group == "connector" && req.Action == "dismiss" {
 			if !localAdmin {
 				err = forbidden()

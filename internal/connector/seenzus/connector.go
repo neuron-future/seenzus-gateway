@@ -81,6 +81,8 @@ type Connector struct {
 	synced                 catalogProgress
 	pairing                *directPair
 	lanAddress             func() (net.IP, error)
+	advertise              func(*net.TCPAddr, string, time.Time) (func(), error)
+	receipt                *claimReceipt
 }
 
 func New(root string, p *pool.Pool) *Connector {
