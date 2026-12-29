@@ -14,6 +14,9 @@ func TestLoopbackControlURL(t *testing.T) {
 		"127.2.3.4:9917":          "127.2.3.4:9917",
 	} {
 		got := Settings{Listen: listen}.ControlURL()
+		if local, err := LocalURL(listen); err != nil || local != got {
+			t.Errorf("local probe %q differs from dashboard %q", local, got)
+		}
 		if got != "http://"+want || ValidateURL(got) != nil {
 			t.Errorf("%q yielded %q", listen, got)
 		}

@@ -13,6 +13,7 @@ base = pathlib.Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.
 # Onboarding starts these integrations dynamically, outside its manifest
 # dependency graph. Install their own requirements before going offline.
 offline = {"google_translate": "gtts", "radio_browser": "radios", "met": "pymetno"}
+offline.update({"zeroconf": "zeroconf", "ssdp": "async-upnp-client"})
 seed = (
     DEFAULT_INTEGRATIONS
     | CORE_INTEGRATIONS

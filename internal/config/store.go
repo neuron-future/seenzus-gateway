@@ -28,11 +28,15 @@ func NewError(exit int, code, message string) error { return &Fault{exit, code, 
 var BuildVersion = "0.3.4"
 
 type Settings struct {
-	InstallID   string         `json:"install_id"`
-	Update      UpdateSettings `json:"update"`
-	EngineImage string         `json:"engine_image,omitempty"`
-	Language    string         `json:"language,omitempty"`
-	MachineName string         `json:"machine_name,omitempty"`
+	Backend      string         `json:"runtime_backend,omitempty"`
+	Generation   string         `json:"runtime_generation,omitempty"`
+	Initializing bool           `json:"initializing,omitempty"`
+	DaemonInitID string         `json:"daemon_init_id,omitempty"`
+	InstallID    string         `json:"install_id"`
+	Update       UpdateSettings `json:"update"`
+	EngineImage  string         `json:"engine_image,omitempty"`
+	Language     string         `json:"language,omitempty"`
+	MachineName  string         `json:"machine_name,omitempty"`
 	// UI hint only. Both fresh and legacy roots require the same host approval.
 	OwnerSetup bool     `json:"owner_setup,omitempty"`
 	Listen     string   `json:"listen"`
@@ -234,6 +238,27 @@ type Auth struct {
 }
 
 func Init(root string, defaults Settings) error {
+	return initialize(root, defaults, "", true)
+}
+
+// InitInstall can finish a partially published first install only when the
+// installer holds the matching reservation. Completed roots never re-key.
+func InitInstall(root string, defaults Settings, reservation string) error {
+	return initialize(root, defaults, reservation, false)
+}
+
+// A direct daemon/Compose first boot publishes its own reservation together
+// with settings. It cannot finish an installer's interrupted transaction.
+func initialize(root string, defaults Settings, reservation string, direct bool) error {
+	owns := func(s Settings) bool {
+		if !s.Initializing || s.InstallID == "" {
+			return false
+		}
+		if direct {
+			return s.DaemonInitID == s.InstallID
+		}
+		return s.DaemonInitID == "" && reservation == s.InstallID
+	}
 	// Refuse broad or already populated directories before applying owner-only permissions.
 	abs, e := filepath.Abs(root)
 	if e != nil {
@@ -250,13 +275,19 @@ func Init(root string, defaults Settings) error {
 		return NewError(4, "restore_pending", "Gateway restore is in progress.")
 	}
 	if existing, err := Load(abs); err == nil {
+		if existing.Initializing && !owns(existing) {
+			return errors.New("resume the original gateway installation")
+		}
 		var auth Auth
 		if err = ReadPrivate(abs, "daemon.json", &auth); err == nil {
 			if auth.Admin == "" || auth.Read == "" || auth.Admin == auth.Read {
 				return errors.New("invalid daemon credential store")
 			}
-			if existing.Language == "" || existing.InstallID == "" {
+			if existing.Initializing || existing.Language == "" || existing.InstallID == "" {
 				return Update(abs, func(s *Settings) {
+					if owns(*s) {
+						s.Initializing, s.DaemonInitID = false, ""
+					}
 					if s.InstallID == "" {
 						s.InstallID = "seenzus-gateway-" + rand.Text()
 					}
@@ -268,6 +299,8 @@ func Init(root string, defaults Settings) error {
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
+		} else if !owns(existing) {
+			return errors.New("restore the original gateway authorization")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -279,7 +312,7 @@ func Init(root string, defaults Settings) error {
 		for _, v := range entries {
 			// A trusted installer can provide one pending approval, never a password.
 			if v.Name() == ownerFile {
-				if _, err := provisionOwner(abs, false); err != nil {
+				if _, err := provisionOwner(abs, ""); err != nil {
 					return err
 				}
 				continue
@@ -309,12 +342,25 @@ func Init(root string, defaults Settings) error {
 			return NewError(4, "restore_pending", "Gateway restore is in progress.")
 		}
 		existing, e := Load(abs)
-		if e == nil && existing.InstallID == "" {
-			existing.InstallID = "seenzus-gateway-" + rand.Text()
-			e = atomicJSON(filepath.Join(abs, "config.json"), existing)
+		fresh := errors.Is(e, os.ErrNotExist)
+		if e == nil && !owns(existing) {
+			// Another initializer may have completed while we waited for the lock.
+			var auth Auth
+			if ReadPrivate(abs, "daemon.json", &auth) == nil && auth.Admin != "" && auth.Read != "" && auth.Admin != auth.Read && !existing.Initializing {
+				return nil
+			}
+			return errors.New("restore the original gateway authorization")
 		}
-		if errors.Is(e, os.ErrNotExist) {
+		if fresh {
 			defaults.InstallID = "seenzus-gateway-" + rand.Text()
+			defaults.Initializing, defaults.DaemonInitID = true, ""
+			if direct {
+				defaults.DaemonInitID = defaults.InstallID
+			} else if reservation != "" {
+				defaults.InstallID = reservation
+			} else {
+				return errors.New("missing first-install reservation")
+			}
 			defaults.OwnerSetup = true
 			if defaults.Language == "" {
 				defaults.Language = defaultLanguage()
@@ -335,12 +381,17 @@ func Init(root string, defaults Settings) error {
 			if e = validateUpdates(defaults); e != nil {
 				return e
 			}
-			id, err := provisionOwner(abs, true)
+			id, err := provisionOwner(abs, defaults.InstallID)
 			if err != nil {
 				return err
 			}
-			if id != "" {
-				defaults.InstallID = id
+			if id != "" && id != defaults.InstallID {
+				// A direct boot can resume a seed activated before config.json
+				// was published. An installer must match its own receipt.
+				if !direct {
+					return errors.New("owner approval belongs to a different installation")
+				}
+				defaults.InstallID, defaults.DaemonInitID = id, id
 			}
 			e = atomicJSON(filepath.Join(abs, "config.json"), defaults)
 		}
@@ -349,22 +400,29 @@ func Init(root string, defaults Settings) error {
 		}
 		var auth Auth
 		e = ReadPrivate(abs, "daemon.json", &auth)
-		if e == nil {
-			if auth.Admin == "" || auth.Read == "" {
+		switch {
+		case e == nil:
+			if auth.Admin == "" || auth.Read == "" || auth.Admin == auth.Read {
 				return errors.New("invalid daemon credential store")
 			}
-			return nil
-		}
-		if !errors.Is(e, os.ErrNotExist) {
+		case !errors.Is(e, os.ErrNotExist):
 			return e
+		default:
+			if auth.Admin, e = Random(); e != nil {
+				return e
+			}
+			if auth.Read, e = Random(); e != nil {
+				return e
+			}
+			if e = WritePrivate(abs, "daemon.json", auth); e != nil {
+				return e
+			}
 		}
-		if auth.Admin, e = Random(); e != nil {
-			return e
+		if fresh {
+			existing = defaults
 		}
-		if auth.Read, e = Random(); e != nil {
-			return e
-		}
-		return WritePrivate(abs, "daemon.json", auth)
+		existing.Initializing, existing.DaemonInitID = false, ""
+		return atomicJSON(filepath.Join(abs, "config.json"), existing)
 	})
 }
 

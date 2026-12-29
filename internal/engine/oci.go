@@ -1,0 +1,365 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
+)
+
+// ReleaseRuntime is the digest of the host-specific package embedded by the
+// release builder. Neither a saved setting nor a remote request can set it.
+var ReleaseRuntime string
+
+func NativeBackend(osName string) string {
+	switch osName {
+	case "linux":
+		return "podman"
+	case "darwin":
+		return "lima-vz"
+	case "windows":
+		return "wsl2"
+	}
+	return ""
+}
+
+func init() {
+	if name := NativeBackend(runtime.GOOS); name != "" {
+		RegisterRuntime(name, func(c *Client) Runtime {
+			return newOCI(c)
+		})
+	}
+}
+
+func newOCI(c *Client) *ociRuntime {
+	home, _ := os.UserHomeDir()
+	return &ociRuntime{limaHome: filepath.Join(home, ".szgw-"+strings.TrimPrefix(c.Project(), "seenzus-gateway-")+"-"+ReleaseRuntime[:min(len(ReleaseRuntime), 10)]), client: c, platform: runtime.GOOS, pin: ReleaseEngine, bundle: ReleaseRuntime, run: runLocal, bridgeAllowed: bridgeAuthorized, wsl: WSLPath, verifyWSL: checkWSL, personalRoot: true, selinux: selinuxEnforcing}
+}
+
+type ociRuntime struct {
+	client                *Client
+	platform, pin, bundle string
+	limaHome              string
+	run                   localRunner
+	bridgeAllowed         func() bool
+	wsl                   func() (string, error)
+	verifyWSL             func(string, string) error
+	bridge                atomic.Bool
+	personalRoot          bool
+	payloadMu             sync.Mutex
+	checked               bool
+	selinux               func() (bool, error)
+}
+
+func (r *ociRuntime) Launch() Launch { return launch(r.client) }
+func (r *ociRuntime) Info() RuntimeInfo {
+	info := RuntimeInfo{Backend: NativeBackend(r.platform), ContractVersion: 1, Managed: true, ManualIP: true, VendorCloud: true}
+	switch r.platform {
+	case "linux":
+		info.Network, info.LANDiscovery = "host", true
+	case "darwin":
+		if r.bridge.Load() {
+			info.Network, info.LANDiscovery = "socket_vmnet-bridged", true
+		} else {
+			info.Network = "nat-or-unverified"
+			info.DiscoveryNote = "仅支持手动 IP 与厂商云，局域网自动发现需桥接授权"
+		}
+	case "windows":
+		// Neither a mirrored mode setting nor a successful TCP probe proves
+		// multicast delivery. A future host relay needs an end-to-end probe.
+		info.Network = "wsl2-multicast-unverified"
+		info.DiscoveryNote = "仅支持手动 IP 与厂商云，WSL2 局域网组播自动发现尚未验证（含 mirrored 模式）"
+	}
+	return info
+}
+
+func (r *ociRuntime) Health(ctx context.Context) (Health, error) { return engineHealth(ctx, r.client) }
+
+// Diagnostics refreshes capabilities without starting a guest or prompting for privileges.
+func Diagnostics(ctx context.Context, rt Runtime) RuntimeInfo {
+	if r, ok := rt.(*ociRuntime); ok {
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		running, err := r.Running(probe)
+		if r.platform == "darwin" {
+			if err == nil {
+				r.refreshBridge(probe)
+			} else {
+				r.bridge.Store(false)
+			}
+		}
+		info := r.Info()
+		switch {
+		case err != nil:
+			info.State = "unknown"
+			if errors.Is(err, errWSLAggregate) {
+				info.Diagnostic = errWSLAggregate.Error()
+			}
+		case running:
+			info.State = "running"
+		default:
+			info.State = "stopped"
+		}
+		return info
+	}
+	return rt.Info()
+}
+
+func (r *ociRuntime) validate() error {
+	if r.personalRoot {
+		dir, err := os.UserConfigDir()
+		if err != nil || filepath.Join(dir, "seenzus-gateway") != r.client.Root || runtime.GOOS != "windows" && os.Geteuid() == 0 {
+			return errors.New("native runtime requires the personal install directory and account")
+		}
+	}
+	if !imageID.MatchString("sha256:"+r.bundle) || !config.ValidEngineImage(r.pin) || !strings.HasPrefix(r.pin, config.EngineRepository+"@sha256:") || r.client.EnginePort < 1 || r.client.EnginePort > 65535 || config.MachineGateway(r.client.Root) || config.ExternalEngine(r.client.Root) || NativeBackend(r.platform) == "" {
+		return errors.New("invalid personal runtime package or engine pin")
+	}
+	cfg, err := config.Load(r.client.Root)
+	if err != nil || cfg.EnginePort != r.client.EnginePort || (cfg.EngineImage != "" && cfg.EngineImage != r.pin) {
+		return errors.New("runtime settings differ from the installed engine")
+	}
+	if r.personalRoot {
+		r.payloadMu.Lock()
+		defer r.payloadMu.Unlock()
+		if !r.checked {
+			if err := r.verifyPayload(); err != nil {
+				return err
+			}
+			r.checked = true
+		}
+	}
+	if r.platform == "windows" {
+		return r.verifyWSL(r.guestName(), RuntimeDir(r.client.Root, r.bundle))
+	}
+	return nil
+}
+
+func (r *ociRuntime) Preflight(ctx context.Context) error {
+	r.payloadMu.Lock()
+	r.checked = false
+	r.payloadMu.Unlock()
+	if err := r.validate(); err != nil {
+		return err
+	}
+	if err := r.ensureGuest(ctx); err != nil {
+		return err
+	}
+	rootless, err := r.podman(ctx, "info", "--format", "{{.Host.Security.Rootless}}")
+	if err != nil || rootless != "true" {
+		return config.NewError(4, "runtime_unavailable", "A local rootless Podman runtime is required.")
+	}
+	return nil
+}
+
+func (r *ociRuntime) image(ctx context.Context) (string, error) {
+	raw, err := r.podman(ctx, "image", "inspect", r.pin)
+	if err != nil {
+		if _, err = r.podman(ctx, "pull", "--platform", "linux/"+runtime.GOARCH, r.pin); err != nil {
+			return "", err
+		}
+		raw, err = r.podman(ctx, "image", "inspect", r.pin)
+	}
+	var items []struct {
+		ID, Os, Architecture string
+		RepoDigests          []string
+		Config               struct{ Entrypoint []string }
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &items) != nil || len(items) != 1 {
+		return "", errors.New("cannot inspect pinned engine")
+	}
+	img := items[0]
+	id := strings.TrimPrefix(img.ID, "sha256:")
+	if !imageID.MatchString("sha256:"+id) || img.Os != "linux" || img.Architecture != runtime.GOARCH || !slices.Contains(img.RepoDigests, r.pin) || !slices.Equal(img.Config.Entrypoint, []string{"/bin/sh", "/usr/local/bin/seenzus-gateway-engine-entry"}) {
+		return "", errors.New("unexpected OCI engine digest, platform or entrypoint")
+	}
+	return id, nil
+}
+
+const ownerLabel = "ai.seenzus.instance"
+
+type containerState struct {
+	id, image string
+	running   bool
+}
+
+// Inspect a unique exact name, then use only its full immutable ID. An
+// unrelated or ambiguous container must never be stopped or replaced.
+func (r *ociRuntime) container(ctx context.Context) (containerState, error) {
+	name := r.client.Project()
+	raw, err := r.podman(ctx, "ps", "-a", "--no-trunc", "--filter", "name=^"+name+"$", "--format", "{{.ID}}")
+	if err != nil || raw == "" {
+		return containerState{}, err
+	}
+	if !imageID.MatchString("sha256:" + raw) {
+		return containerState{}, errors.New("ambiguous OCI instance")
+	}
+	body, err := r.podman(ctx, "container", "inspect", raw)
+	var items []struct {
+		ID, Image, Name string
+		Config          struct{ Labels map[string]string }
+		State           struct{ Running bool }
+	}
+	if err != nil || json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].ID != raw || strings.TrimPrefix(items[0].Name, "/") != name || items[0].Config.Labels[ownerLabel] != name || items[0].Config.Labels["ai.seenzus.runtime"] != r.bundle {
+		return containerState{}, errors.New("cannot confirm OCI instance ownership")
+	}
+	return containerState{raw, strings.TrimPrefix(items[0].Image, "sha256:"), items[0].State.Running}, nil
+}
+
+func (r *ociRuntime) Running(ctx context.Context) (bool, error) {
+	if err := r.validate(); err != nil {
+		return false, err
+	}
+	if ok, err := r.guestRunning(ctx); err != nil || !ok {
+		return false, err
+	}
+	state, err := r.container(ctx)
+	return state.running, err
+}
+
+func (r *ociRuntime) Stop(ctx context.Context) error {
+	r.client.ServiceMu.Lock()
+	defer r.client.ServiceMu.Unlock()
+	if err := r.validate(); err != nil {
+		return err
+	}
+	if ok, err := r.guestRunning(ctx); err != nil || !ok {
+		return err
+	}
+	state, err := r.container(ctx)
+	if err != nil || !state.running {
+		return err
+	}
+	_, err = r.podman(ctx, "stop", "--time", "30", state.id)
+	return err
+}
+
+func (r *ociRuntime) Restart(ctx context.Context) error {
+	if err := r.Preflight(ctx); err != nil {
+		return err
+	}
+	state, err := r.container(ctx)
+	if err != nil {
+		return err
+	}
+	if !state.running {
+		return r.start(ctx)
+	}
+	id, err := r.image(ctx)
+	if err != nil || id != state.image {
+		return errors.New("engine identity changed")
+	}
+	_, err = r.podman(ctx, "restart", "--time", "30", state.id)
+	return err
+}
+
+func (r *ociRuntime) Start(ctx context.Context) error {
+	r.client.ServiceMu.Lock()
+	defer r.client.ServiceMu.Unlock()
+	return r.start(ctx)
+}
+
+// Restart already holds the integration activation lock (ServiceMu).
+func (r *ociRuntime) start(ctx context.Context) error {
+	if err := r.Preflight(ctx); err != nil {
+		return err
+	}
+	id, err := r.image(ctx)
+	if err != nil {
+		return err
+	}
+	state, err := r.container(ctx)
+	if err != nil {
+		return err
+	}
+	if state.id != "" && state.image != id {
+		return errors.New("retain existing OCI engine until verified rollback is available")
+	}
+	if state.running {
+		return nil
+	}
+	port := strconv.Itoa(r.client.EnginePort)
+	if err = prepareEngineConfig(r.client.Root, func() (string, error) {
+		body, e := r.podman(ctx, "run", "--rm", "--pull=never", "--network", "none", "--user", "1000:1000", "--entrypoint", "cat", id, "/usr/local/share/seenzus-gateway/configuration.yaml")
+		if e != nil || strings.Count(body, "\nhttp:\n") != 1 || !strings.Contains(body, "\nzeroconf:\n") || !strings.Contains(body, "\nssdp:\n") {
+			return "", errors.New("missing discovery-enabled engine template")
+		}
+		return strings.Replace(body, "\nhttp:\n", "\nhttp:\n  server_host: 127.0.0.1\n  server_port: "+port+"\n", 1), nil
+	}); err != nil {
+		return err
+	}
+	dir, err := r.mountPath()
+	if err != nil {
+		return err
+	}
+	if st, err := os.Lstat(filepath.Join(r.Launch().EngineDir, "configuration.yaml")); err != nil || !st.Mode().IsRegular() {
+		return errors.New("expected a regular engine configuration")
+	}
+	if state.id != "" {
+		_, err = r.podman(ctx, "start", state.id)
+		return r.confirmStart(ctx, state.id, id, err)
+	}
+	name := r.client.Project()
+	mount := dir + ":/config:rw"
+	if r.platform == "linux" {
+		label, e := r.selinux()
+		if e != nil {
+			return e
+		}
+		if label {
+			mount += ",Z"
+		}
+	}
+	args := []string{"run", "--detach", "--pull=never", "--name", name, "--label", ownerLabel + "=" + name, "--label", "ai.seenzus.runtime=" + r.bundle,
+		"--network", "host", "--userns", "keep-id:uid=1000,gid=1000", "--user", "1000:1000", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
+		"--volume", mount, "--env", "SEENZUS_LOOPBACK_PORT=" + port, id}
+	cid, err := r.podman(ctx, args...)
+	return r.confirmStart(ctx, cid, id, err)
+}
+
+func selinuxEnforcing() (bool, error) {
+	data, e := os.ReadFile("/sys/fs/selinux/enforce")
+	if errors.Is(e, os.ErrNotExist) {
+		return false, nil
+	}
+	if e != nil {
+		return false, e
+	}
+	switch strings.TrimSpace(string(data)) {
+	case "0":
+		return false, nil
+	case "1":
+		return true, nil
+	}
+	return false, errors.New("cannot determine SELinux enforcement")
+}
+
+// A failed command can leave a running container if the receipt was lost.
+// Reconcile under the same lock, even on cancellation. Never stop a
+// different image or an unrelated instance.
+func (r *ociRuntime) confirmStart(ctx context.Context, cid, image string, launchErr error) error {
+	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+	defer cancel()
+	current, err := r.container(recoverCtx)
+	if err != nil {
+		return errors.Join(launchErr, err)
+	}
+	if launchErr == nil && ctx.Err() == nil && current.id == cid && current.image == image && current.running {
+		return nil
+	}
+	if current.running && current.image == image && (cid == "" || cid == current.id) {
+		_, err = r.podman(recoverCtx, "stop", "--time", "30", current.id)
+	}
+	return errors.Join(fmt.Errorf("engine startup was not confirmed for %s", r.client.Project()), launchErr, ctx.Err(), err)
+}

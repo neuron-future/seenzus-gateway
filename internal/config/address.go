@@ -36,10 +36,12 @@ func (s Settings) ControlURL() string {
 		scheme = "https"
 	}
 	endpoint := s.Listen
-	if host, port, err := net.SplitHostPort(endpoint); err == nil && Loopback(host) {
-		if ip := net.ParseIP(host); ip != nil {
+	if host, port, err := net.SplitHostPort(endpoint); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+			host = "127.0.0.1"
+		} else if ip != nil && ip.IsLoopback() {
 			host = ip.String()
-		} else {
+		} else if strings.EqualFold(host, "localhost") {
 			host = "localhost"
 		}
 		endpoint = net.JoinHostPort(host, port)
@@ -51,6 +53,18 @@ func Loopback(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback() || strings.EqualFold(host, "localhost")
 }
+
+// LocalURL normalizes wildcard listeners for both the control client and UI.
+func LocalURL(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	n, e := strconv.Atoi(port)
+	if err != nil || e != nil || n < 1 || n > 65535 {
+		return "", errors.New("invalid gateway listener")
+	}
+	address := Settings{Listen: net.JoinHostPort(host, strconv.Itoa(n))}.ControlURL()
+	return address, ValidateURL(address)
+}
+
 func ValidateURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Path != "" && u.Path != "/" {

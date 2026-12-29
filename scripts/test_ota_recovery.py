@@ -107,9 +107,12 @@ def rehearse(root):
     assert any("scripts/test_anonymous_engine.py" in s.get("run", "") for s in steps)
     check = next(i for i, step in enumerate(steps) if step.get("id") == "pages")
     assert jobs["verify"]["if"] == "needs.inspect.outputs.build == 'true'"
-    assert all(s["if"] in ("steps.pages.outputs.build == 'true'",
-                           "steps.pages.outputs.build == 'true' && steps.batch.outputs.restored != 'true'")
-               for s in steps[check+1:-2])
+    build = "steps.pages.outputs.build == 'true'"
+    fresh = build + " && steps.batch.outputs.restored != 'true'"
+    native, = (s for s in steps[check+1:-2] if s.get("with", {}).get("path") == "output/m3/native/")
+    assert native["uses"].startswith("actions/upload-artifact@")
+    assert native["if"] == fresh + " && vars.SEENZUS_GATEWAY_RUNTIME_MANIFEST_SHA256 != ''"
+    assert all(s["if"] in (build, fresh) for s in steps[check+1:-2] if s is not native)
     assert "release_batch.py compare" in steps[-2]["run"]
     # Extract only the registry helper. Replace skopeo with local bytes, including errors.
     registry = next(s["run"] for s in steps if "publish_index()" in s.get("run", ""))

@@ -153,7 +153,13 @@ func systemPlan(p *plan) error {
 		if p.Scope == "system" {
 			p.Mode = "service"
 		} else {
-			p.Mode = detectMode(p.Uninstall)
+			if p.Distribution != nil && !engine.IsDocker(p.Distribution.Backend) {
+				p.Mode = "task"
+			} else {
+				// Native packages honor existing receipts without using an
+				// unrelated system Docker installation as a scope hint.
+				p.Mode = detectMode(p.Uninstall || engine.ReleaseRuntime != "")
+			}
 		}
 	}
 	switch p.Mode {
@@ -334,10 +340,13 @@ func (p plan) activate(ctx context.Context, installed bool) error {
 		return errors.New("Windows Script Host is required to launch the logon task")
 	}
 	if installed {
-		if err := p.checkTask(ctx); err != nil {
+		if err := p.checkTask(ctx); errors.Is(err, errTaskMissing) {
+			installed = false
+		} else if err != nil {
 			return err
 		}
-	} else {
+	}
+	if !installed {
 		// No /F: never replace an existing task with the same name.
 		if err := p.taskCommand(ctx, "/Create", "/TN", p.taskName(), "/XML", p.unit).Run(); err != nil {
 			return fmt.Errorf("registering the seenzus-gateway logon task: %w", err)

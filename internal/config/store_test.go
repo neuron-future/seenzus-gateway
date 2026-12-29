@@ -280,3 +280,52 @@ func TestPlatformPublication(t *testing.T) {
 		t.Fatal("replacement destroyed old data", err)
 	}
 }
+
+func TestR3DaemonInitialization(t *testing.T) {
+	root := t.TempDir()
+	cfg := Settings{InstallID: "seenzus-gateway-reserved", Initializing: true, DaemonInitID: "wrong", Listen: "127.0.0.1:9792", EnginePort: 18123, BrokerPort: 1883, Update: DefaultUpdate()}
+	publish := func() {
+		if err := atomicJSON(filepath.Join(root, "config.json"), cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	if Init(root, Settings{}) == nil {
+		t.Fatal("foreign reservation accepted")
+	}
+	cfg.DaemonInitID = cfg.InstallID
+	publish()
+	if InitInstall(root, Settings{}, cfg.InstallID) == nil {
+		t.Fatal("installer adopted daemon transaction")
+	}
+	if err := Init(root, Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "private", "daemon.json")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second interruption after publishing authority must not rotate it.
+	publish()
+	if err = Init(root, Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("authority replaced", err)
+	}
+	got, err := Load(root)
+	if err != nil || got.Initializing || got.DaemonInitID != "" || got.InstallID != cfg.InstallID {
+		t.Fatal("incomplete reservation", err)
+	}
+	if err = os.Rename(path, path+".fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if Init(root, Settings{}) == nil {
+		t.Fatal("completed gateway re-keyed")
+	}
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement published")
+	}
+}
