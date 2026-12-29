@@ -164,6 +164,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	if err != nil {
 		return err
 	}
+	repair := false
 	if cfg, e := config.Load(p.data); e == nil {
 		state.Identity = cfg.InstallID
 		if cfg.Initializing {
@@ -174,7 +175,8 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 		} else if _, e = os.Lstat(filepath.Join(p.data, "private", "daemon.json")); e != nil {
 			return bad("Restore the original gateway authorization before runtime setup.")
 		}
-		if state.Active == target && state.Pending == "" && requirement == Available && cfg.Backend == bundle.Backend && cfg.Generation != "" {
+		repair = state.Active == target && cfg.Backend == bundle.Backend && cfg.Generation != ""
+		if repair && state.Pending == "" && requirement == Available {
 			return p.transact(ctx, state, nil, apply)
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
@@ -217,6 +219,12 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
+	}
+	// Re-enabling a prerequisite for an existing installation is still a
+	// repair after reboot. Preserve its generation and snapshot the engine.
+	if repair {
+		state.Pending = ""
+		return p.transact(ctx, state, nil, apply)
 	}
 	return p.transact(ctx, state, func(prior hostState) error {
 		if prior.Running {

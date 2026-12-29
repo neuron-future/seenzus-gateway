@@ -126,7 +126,11 @@ func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
 	if v.cmd.Group == "agent" {
 		return control.Result(agentcfg.Run(ctx, agentcfg.Options{Client: control.Str(a, "client"), Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, ReadOnly: v.readOnly}))
 	}
-	data, err := installer.Run(ctx, installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")})
+	opts := installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")}
+	if !remove && sandbox == "" && engine.ReleaseRuntime != "" {
+		opts.Doctor = waitLocalDoctor
+	}
+	data, err := installer.Run(ctx, opts)
 	res, exit := control.Result(data, err)
 	var missing *engine.MissingImage
 	if dry && errors.As(err, &missing) {

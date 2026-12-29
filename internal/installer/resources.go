@@ -72,9 +72,15 @@ func (p plan) systemdUnit() string {
 		target = "multi-user.target"
 		systemEnvironment = "Environment=SEENZUS_GATEWAY_EXTERNAL_ENGINE=0\nEnvironment=PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
 	}
+	after, privileges := "network-online.target docker.service", "NoNewPrivileges=yes"
+	if p.Scope == "user" && p.backend == "podman" {
+		// The rootless runtime needs the host's subordinate ID mapping
+		// helpers. no-new-privileges is applied to the container itself.
+		after, privileges = "network-online.target", ""
+	}
 	return fmt.Sprintf(`[Unit]
 Description=seenzus-gateway
-After=network-online.target docker.service
+After=%s
 Wants=network-online.target
 StartLimitIntervalSec=0
 
@@ -84,12 +90,12 @@ ExecStart=%s daemon
 Environment=%s
 %sRestart=on-failure
 RestartSec=5
-NoNewPrivileges=yes
+%s
 UMask=0077
 
 [Install]
 WantedBy=%s
-`, systemdQuote(p.binary), systemdQuote("SEENZUS_GATEWAY_HOME="+p.data), systemEnvironment, target)
+`, after, systemdQuote(p.binary), systemdQuote("SEENZUS_GATEWAY_HOME="+p.data), systemEnvironment, privileges, target)
 }
 
 const launchLabel = "ai.seenzus.gateway"

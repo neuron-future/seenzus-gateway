@@ -23,6 +23,12 @@ type RuntimeInfo struct {
 	ContractVersion int    `json:"contract_version"`
 	Managed         bool   `json:"managed"`
 	Companions      bool   `json:"companions"`
+	Network         string `json:"network,omitempty"`
+	State           string `json:"state,omitempty"`
+	LANDiscovery    bool   `json:"lan_discovery"`
+	ManualIP        bool   `json:"manual_ip"`
+	VendorCloud     bool   `json:"vendor_cloud"`
+	DiscoveryNote   string `json:"discovery_note,omitempty"`
 }
 
 type Health struct {
@@ -82,7 +88,7 @@ func launch(d *Client) Launch {
 }
 
 func (d dockerRuntime) Info() RuntimeInfo {
-	return RuntimeInfo{Backend: "docker", ContractVersion: 1, Managed: !config.ExternalEngine(d.Root), Companions: true}
+	return RuntimeInfo{Backend: "docker", ContractVersion: 1, Managed: !config.ExternalEngine(d.Root), Companions: true, ManualIP: true, VendorCloud: true}
 }
 
 func (d dockerRuntime) Preflight(ctx context.Context) error {
@@ -128,7 +134,11 @@ func (d dockerRuntime) Restart(ctx context.Context) error {
 }
 
 func (d dockerRuntime) Health(ctx context.Context) (Health, error) {
-	raw, err := d.REST(ctx, http.MethodGet, "/api/config", nil)
+	return engineHealth(ctx, d.Client)
+}
+
+func engineHealth(ctx context.Context, c *Client) (Health, error) {
+	raw, err := c.REST(ctx, http.MethodGet, "/api/config", nil)
 	if err != nil {
 		return Health{}, err
 	}

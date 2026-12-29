@@ -264,7 +264,11 @@ func (s *Server) info(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"dashboard": s.dashboardInfo(), "engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}, nil
+	result := map[string]any{"dashboard": s.dashboardInfo(), "engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}
+	if s.runtime != nil {
+		result["runtime"] = engine.Diagnostics(ctx, s.runtime)
+	}
+	return result, nil
 }
 
 func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[string]any) (any, error) {
@@ -362,7 +366,6 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 					checks["engine_version"] = health.Version
 				}
 			}
-			result["runtime"] = s.runtime.Info()
 			result["install_id"], result["runtime_generation"], result["runtime_backend"] = s.bootIdentity, s.bootGeneration, s.runtime.Info().Backend
 			result["checks"] = checks
 			return result, nil

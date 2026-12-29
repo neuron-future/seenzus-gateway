@@ -75,6 +75,40 @@ if [ "${1-}" = "--migrate-personal-uv-lock" ]; then
     exit 0
 fi
 if [ ! -e /config/configuration.yaml ]; then
+    [ -z "${SEENZUS_LOOPBACK_PORT:-}" ] || exit 1
     (umask 077; cp /usr/local/share/seenzus-gateway/configuration.yaml /config/configuration.yaml)
+fi
+if [ -n "${SEENZUS_LOOPBACK_PORT:-}" ]; then
+    # Host networking has no port publishing boundary. Validate on every
+    # launch, including restarts. Do not resolve includes or print YAML.
+    python -I - <<'PY'
+import os
+import yaml
+
+def mapping(node):
+    if not isinstance(node, yaml.MappingNode) or node.tag != "tag:yaml.org,2002:map":
+        raise ValueError
+    result = {}
+    for key, value in node.value:
+        if key.tag != "tag:yaml.org,2002:str" or key.value in result:
+            raise ValueError
+        result[key.value] = value
+    return result
+
+try:
+    with open("/config/configuration.yaml", encoding="utf-8") as stream:
+        root = mapping(yaml.compose(stream, Loader=yaml.SafeLoader))
+    if any(k.startswith(("http ", "homeassistant ")) for k in root):
+        raise ValueError
+    if "homeassistant" in root and "packages" in mapping(root["homeassistant"]):
+        raise ValueError
+    http = mapping(root["http"])
+    host, port = http["server_host"], http["server_port"]
+    if (host.tag != "tag:yaml.org,2002:str" or host.value != "127.0.0.1"
+            or port.tag != "tag:yaml.org,2002:int" or port.value != os.environ["SEENZUS_LOOPBACK_PORT"]):
+        raise ValueError
+except Exception:
+    raise SystemExit("A direct loopback HTTP configuration is required for host networking") from None
+PY
 fi
 exec "$@"

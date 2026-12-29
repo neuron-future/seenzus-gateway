@@ -156,7 +156,9 @@ func systemPlan(p *plan) error {
 			if p.Distribution != nil && !engine.IsDocker(p.Distribution.Backend) {
 				p.Mode = "task"
 			} else {
-				p.Mode = detectMode(p.Uninstall)
+				// Native packages honor existing receipts without using an
+				// unrelated system Docker installation as a scope hint.
+				p.Mode = detectMode(p.Uninstall || engine.ReleaseRuntime != "")
 			}
 		}
 	}

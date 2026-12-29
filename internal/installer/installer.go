@@ -245,6 +245,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		}
 		// Recovery must precede loading the receipt: an interrupted install may
 		// have published a provisional or final receipt for an uncommitted host.
+		if err = p.selectPackage(); err != nil {
+			return nil, err
+		}
 		if err = p.recoverInstall(ctx); err != nil {
 			return nil, err
 		}
@@ -253,6 +256,8 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		return nil, e
 	} else if state.Host != nil || state.Changes != nil {
 		return nil, bad("Resume the interrupted installation before previewing another operation.")
+	} else if err = p.selectPackage(); err != nil {
+		return nil, err
 	}
 	cfg, loadErr := config.Load(p.data)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
@@ -260,7 +265,17 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	}
 	p.backend = cfg.Backend
 	if p.Distribution != nil {
+		if loadErr == nil && engine.IsDocker(cfg.Backend) && !engine.IsDocker(p.Distribution.Backend) {
+			state, e := p.checkpoint()
+			if e != nil || state.Identity != cfg.InstallID || state.Backend != p.Distribution.Backend || state.Pending != p.Distribution.Artifact.SHA256 {
+				return nil, bad("Keep the existing Docker installation and its original runtime.")
+			}
+		}
 		p.backend = p.Distribution.Backend
+	}
+	report["runtime_backend"] = p.backend
+	if p.backend == "" {
+		report["runtime_backend"] = "docker"
 	}
 	if !engine.IsDocker(p.backend) {
 		if errors.Is(loadErr, os.ErrNotExist) {
