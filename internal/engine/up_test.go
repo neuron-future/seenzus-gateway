@@ -24,6 +24,43 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	args := os.Args[1:]
+	if project := os.Getenv("SEENZUS_GATEWAY_TEST_RUNTIME_PROJECT"); project != "" {
+		if slices.Equal(args, []string{"version", "--format", "{{.Server.Version}}"}) || slices.Equal(args, []string{"compose", "version"}) {
+			return
+		}
+		marker := filepath.Join(dir, "engine-running")
+		if args[0] == "ps" && slices.Contains(args, "label=com.docker.compose.project="+project) {
+			fmt.Println("mosquitto|false|running")
+			if _, err := os.Stat(marker); err == nil {
+				fmt.Println("seenzus-gateway-engine|false|running")
+			}
+			return
+		}
+		if len(args) < 4 || !slices.Equal(args[:3], []string{"compose", "--project-name", project}) || os.Getenv("SEENZUS_GATEWAY_PORT") != "18124" || os.Getenv("SEENZUS_GATEWAY_MQTT_PORT") != "1884" {
+			os.Exit(2)
+		}
+		if slices.Equal(args[len(args)-2:], []string{"stop", "seenzus-gateway-engine"}) {
+			if os.Remove(marker) != nil {
+				os.Exit(4)
+			}
+			return
+		}
+		if slices.Equal(args[len(args)-4:], []string{"up", "--detach", "--no-deps", "seenzus-gateway-engine"}) {
+			if os.WriteFile(marker, nil, 0600) != nil {
+				os.Exit(5)
+			}
+			return
+		}
+		for _, tail := range [][]string{{"restart", "--no-deps", "seenzus-gateway-engine"}, {"down", "--remove-orphans"}, {"ps", "--status", "running", "-q", "seenzus-gateway-engine"}} {
+			if len(args) >= len(tail) && slices.Equal(args[len(args)-len(tail):], tail) {
+				if tail[0] == "ps" {
+					fmt.Println("fixture")
+				}
+				return
+			}
+		}
+		os.Exit(3)
+	}
 	up := filepath.Join(dir, "up")
 	switch args[0] {
 	case "compose":
@@ -191,7 +228,7 @@ func TestUpInvalidatesCompanions(t *testing.T) {
 			if row := list(); row["running"] != true || row["running_unknown"] != nil {
 				t.Fatalf("warm snapshot: %v", row)
 			}
-			if err := c.Up(ctx); err != nil {
+			if err := engine.Docker(c).Start(ctx); err != nil {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(10 * time.Second)
@@ -224,5 +261,68 @@ func TestUpInvalidatesCompanions(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		})
+	}
+}
+
+func TestDockerRuntimeLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "docker")
+	if runtime.GOOS == "windows" {
+		stub += ".exe"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Link(exe, stub); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	if bin, err := engine.DockerPath(); err != nil || !strings.EqualFold(bin, stub) {
+		t.Skip("protected Docker selection ignores test PATH")
+	}
+	c := engine.New(dir, dir, 18124, 1884)
+	t.Setenv("SEENZUS_GATEWAY_TEST_UP_DIR", dir)
+	t.Setenv("SEENZUS_GATEWAY_TEST_RUNTIME_PROJECT", c.Project())
+	rt := engine.Docker(c)
+	if rt.Launch().EngineDir != filepath.Join(dir, "engine") || rt.Info().ContractVersion != 1 || !rt.Info().Managed || !rt.Info().Companions {
+		t.Fatal("invalid runtime contract")
+	}
+	if e := rt.Preflight(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if running, e := rt.Running(t.Context()); !running || e != nil {
+		t.Fatal("incorrect status", e)
+	}
+	if e := rt.Restart(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if e := rt.Stop(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	prior, err := engine.CaptureRuntime(t.Context(), rt)
+	if err != nil || prior.Running || !slices.Equal(prior.Services, []string{"mosquitto"}) {
+		t.Fatal("stopped engine and companion", err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "engine-running"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	active, err := engine.CaptureRuntime(t.Context(), rt)
+	if err != nil || !active.Running {
+		t.Fatal("running engine", err)
+	}
+	if err = prior.RestoreRuntime(t.Context(), rt); err != nil {
+		t.Fatal("stop trial without removing companion", err)
+	}
+	if err = active.RestoreRuntime(t.Context(), rt); err != nil {
+		t.Fatal("restore running engine", err)
+	}
+	other := engine.New(t.TempDir(), dir, 18124, 1884)
+	if err = prior.RestoreRuntime(t.Context(), engine.Docker(other)); err == nil {
+		t.Fatal("cross-gateway rollback")
+	}
+	if e := engine.Docker(other).Restart(t.Context()); e == nil {
+		t.Fatal("cross-gateway restart")
 	}
 }

@@ -55,6 +55,10 @@ type Server struct {
 	startupReady            atomic.Bool
 	gate                    sync.RWMutex
 	client                  *engine.Client
+	runtime                 engine.Runtime
+	bootIdentity            string
+	bootGeneration          string
+	bootBackend             string
 	companions              *engine.CompanionView
 	pool                    *pool.Pool
 	connector               *seenzus.Connector
@@ -93,6 +97,13 @@ func (s *Server) reset() error {
 		s.sessions.Close()
 	}
 	s.client = engine.New(s.root, s.templates, settings.EnginePort, settings.BrokerPort)
+	if s.bootIdentity == "" {
+		s.bootIdentity, s.bootGeneration, s.bootBackend = settings.InstallID, settings.Generation, settings.Backend
+	}
+	s.runtime, err = engine.ResolveRuntime(s.client, s.bootBackend)
+	if err != nil {
+		return err
+	}
 	s.client.Companions = s.companions
 	s.companions.Changed(nil)
 	s.pool = pool.New(s.client)
@@ -105,6 +116,9 @@ func (s *Server) reset() error {
 		s.updates.SetApplyGuard(func() func() { s.gate.Lock(); return s.gate.Unlock })
 		// Only an explicit administrator action can run this callback under gate.
 		s.updates.SetEngine(func(ctx context.Context, image, version, previous string) error {
+			if !engine.IsDocker(s.bootBackend) {
+				return errors.ErrUnsupported
+			}
 			return s.client.UpgradeImage(ctx, image, version, previous, s.pool)
 		})
 	}
@@ -166,17 +180,17 @@ func recoverEngine(parent context.Context, c *engine.Client) error {
 }
 
 func (s *Server) start(ctx context.Context) error {
-	if !config.ExternalEngine(s.root) {
-		if err := s.client.Up(ctx); err != nil {
-			return err
-		}
+	if err := s.runtime.Start(ctx); err != nil {
+		return err
 	}
 	if err := s.client.Onboard(ctx); err != nil {
 		return err
 	}
 	s.sessions.CleanupOrphans(ctx)
-	if err := service.Recover(ctx, s.client); err != nil {
-		return err
+	if engine.IsDocker(s.bootBackend) {
+		if err := service.Recover(ctx, s.client); err != nil {
+			return err
+		}
 	}
 	s.startWorkers()
 	return nil
@@ -198,7 +212,7 @@ func (s *Server) restartIntegrationEngine(ctx context.Context) error {
 	if err := s.client.RefreshDiscovery(); err != nil {
 		return config.NewError(4, "activation_pending", "Integration not activated. Check the managed discovery helper before retrying.")
 	}
-	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
+	if err := s.runtime.Restart(ctx); err != nil {
 		return err
 	}
 	if err := s.client.Onboard(ctx); err != nil {
@@ -236,7 +250,7 @@ func (s *Server) stopWorkers() {
 		s.workers = nil
 	}
 }
-func (s *Server) stop(ctx context.Context) error { s.stopWorkers(); return s.client.Down(ctx) }
+func (s *Server) stop(ctx context.Context) error { s.stopWorkers(); return s.runtime.Stop(ctx) }
 func (s *Server) info(ctx context.Context) (any, error) {
 	health, e := s.pool.Do(ctx, "health", nil)
 	if e != nil {
@@ -250,10 +264,17 @@ func (s *Server) info(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"dashboard": s.dashboardInfo(), "engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}, nil
+	result := map[string]any{"dashboard": s.dashboardInfo(), "engine": map[string]any{"managed": s.workers != nil}, "pool": health, "connector": con, "pid": os.Getpid(), "runtime_recovery_pending": plan != nil}
+	if s.runtime != nil {
+		result["runtime"] = engine.Diagnostics(ctx, s.runtime)
+	}
+	return result, nil
 }
 
 func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[string]any) (any, error) {
+	if !engine.IsDocker(s.bootBackend) && (cmd.Group == "service" || cmd.Group == "backup" && cmd.Writes) {
+		return nil, errors.ErrUnsupported
+	}
 	if config.ExternalEngine(s.root) && (cmd.Group == "backup" && cmd.Writes || cmd.Group == "" && cmd.Action == "down") {
 		return nil, config.NewError(2, "external_lifecycle", "Manage the stack and take offline snapshots through Docker Compose.")
 	}
@@ -314,6 +335,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if e := config.Update(s.root, func(c *config.Settings) { c.Desired = true; c.ResumeServices = nil }); e != nil {
 				return nil, e
 			}
+			s.startupReady.Store(true)
 			return s.info(ctx)
 		case "down":
 			if e := s.stop(ctx); e != nil {
@@ -338,13 +360,14 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if s.workers != nil {
 				probe, end := context.WithTimeout(ctx, 3*time.Second)
 				defer end()
-				if raw, err := s.client.REST(probe, "GET", "/api/config", nil); err == nil {
-					cfg, _ := raw.(map[string]any)
+				if health, err := s.runtime.Health(probe); err == nil {
 					checks["engine_api"] = "ready"
-					checks["recovery_mode"] = cfg["recovery_mode"]
-					checks["safe_mode"] = cfg["safe_mode"]
+					checks["recovery_mode"] = health.RecoveryMode
+					checks["safe_mode"] = health.SafeMode
+					checks["engine_version"] = health.Version
 				}
 			}
+			result["install_id"], result["runtime_generation"], result["runtime_backend"] = s.bootIdentity, s.bootGeneration, s.runtime.Info().Backend
 			result["checks"] = checks
 			return result, nil
 		}
@@ -410,7 +433,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if s.sessions != nil {
 				s.sessions.Close()
 			}
-			if err := s.client.Down(ctx); err != nil {
+			if err := s.runtime.Stop(ctx); err != nil {
 				return err
 			}
 			if active, err := s.client.ProjectRunning(ctx); err != nil {
@@ -427,7 +450,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if !observed {
 				return nil
 			}
-			if err := deploy.Materialize(s.templates); err != nil {
+			if err := updater.PrepareTemplates(s.root); err != nil {
 				return err
 			}
 			if err := s.reset(); err != nil {
@@ -654,6 +677,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // policy, engine image or choice of deferred integrations. It does not bring
 // back a suggestion that the user has seen or declined.
 func keepOperatorChoices(restored *config.Settings, current config.Settings) {
+	restored.Backend, restored.Generation, restored.Initializing, restored.DaemonInitID = current.Backend, current.Generation, false, ""
 	restored.OwnerSetup = current.OwnerSetup
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
 	restored.OfferDeferred = current.OfferDeferred
@@ -682,6 +706,32 @@ func (s *Server) configurePublicURL() error {
 		return config.NewError(2, "invalid_public_url", "Configure a valid public gateway origin.")
 	}
 	return nil
+}
+
+// Package launchers can report success before the engine or registry is
+// ready. Keep the old sample through both checks. Called with gate held;
+// allow status and shutdown while waiting for the first synchronized view.
+func (s *Server) finishPackageStartup(ctx context.Context) error {
+	if !engine.IsDocker(s.bootBackend) || updater.HasPending(s.root) || !deploy.PendingFullRefresh(s.templates) {
+		return nil
+	}
+	p := s.pool
+	for ctx.Err() == nil && s.workers != nil && s.pool == p {
+		view, changed := p.View()
+		if view.Ready {
+			if updater.HasPending(s.root) {
+				return nil
+			}
+			return deploy.Materialize(s.templates)
+		}
+		s.gate.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		s.gate.Lock()
+	}
+	return ctx.Err()
 }
 
 // Run owns the root lock until all HTTP handlers and event workers have exited.
@@ -754,33 +804,40 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 		return nil
 	}
 	s := &Server{root: root, templates: filepath.Join(root, "deploy"), listen: cfg.Listen, ctx: ctx, quit: cancel, readOnly: readOnly}
+	// Pin the launch settings before recovery. Later resets in the same
+	// process must never adopt an installer's newly published generation.
+	s.bootIdentity, s.bootGeneration, s.bootBackend = cfg.InstallID, cfg.Generation, cfg.Backend
 	s.instance.Store(cfg.InstallID)
 	s.allowDestructive = allowDestructive && !readOnly
 	if e = s.configurePublicURL(); e != nil {
 		return e
 	}
-	if e = deploy.Materialize(s.templates); e != nil {
-		return e
-	}
-	// Recover before constructing the scheduler or starting any configured
-	// service. No control listener is exposed while the trial is unresolved.
-	trial, err := engine.ReadTrial(root)
-	if err != nil {
-		return err
-	}
-	if trial.Pending != nil {
-		if readOnly {
-			return engine.ErrRollbackFailed
-		}
-		client := engine.New(root, s.templates, cfg.EnginePort, cfg.BrokerPort)
-		if e = recoverEngine(parent, client); e != nil {
+	if engine.IsDocker(cfg.Backend) {
+		if e = updater.PrepareTemplates(s.root); e != nil {
 			return e
 		}
+		// Recover before constructing the scheduler or starting any configured
+		// service. No control listener is exposed while the trial is unresolved.
+		trial, err := engine.ReadTrial(root)
+		if err != nil {
+			return err
+		}
+		if trial.Pending != nil {
+			if readOnly {
+				return engine.ErrRollbackFailed
+			}
+			client := engine.New(root, s.templates, cfg.EnginePort, cfg.BrokerPort)
+			if e = recoverEngine(parent, client); e != nil {
+				return e
+			}
+		}
+	} else if pending != nil || len(cfg.ResumeServices) > 0 {
+		return errors.ErrUnsupported
 	}
 	if e = s.reset(); e != nil {
 		return e
 	}
-	if !config.ExternalEngine(root) {
+	if engine.IsDocker(s.bootBackend) && !config.ExternalEngine(root) {
 		s.companions = s.client.WatchCompanions(ctx)
 		defer s.companions.Close()
 	}
@@ -842,7 +899,7 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 				startupErr = s.start(startCtx)
 			case len(cfg.ResumeServices) > 0:
 				startupErr = s.resumeExact(startCtx, cfg.ResumeServices)
-			default:
+			case engine.IsDocker(s.bootBackend):
 				startupErr = service.Recover(startCtx, s.client)
 				// With the engine intentionally down a recorded disable must
 				// wait for the next explicit up. Keep that control path live.
@@ -855,8 +912,11 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 				startupErr = startCtx.Err()
 			}
 			if startupErr == nil {
+				startupErr = s.finishPackageStartup(startCtx)
+			}
+			if startupErr == nil {
 				s.startupReady.Store(true)
-			} else if ctx.Err() == nil && (updater.HasPending(root) || config.ExternalEngine(root) || managedStartup(root)) {
+			} else if ctx.Err() == nil && fatalStartup(root, cfg, updater.HasPending(root)) {
 				done <- startupErr
 			}
 		}()

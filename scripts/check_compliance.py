@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 import ota_release
+import platform_runtimes
 import engine_packages
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -375,6 +376,8 @@ def check_artifacts(release, v):
         pin = ota_release.verify(release, manifest)
         required.update(ota_release.OUTPUTS)
     image = manifest.get("engine_image")
+    if "runtimes" in manifest:
+        platform_runtimes.validate(manifest["runtimes"], TARGETS, image)
     public_files = {name: (ROOT / name).read_bytes() for name in inputs(image)}
     if image:
         required.add(engine_packages.NAME)
@@ -384,10 +387,15 @@ def check_artifacts(release, v):
     for target in TARGETS:
         record = manifest["targets"][target]
         exe = binary(target)
-        archive = f"seenzus-gateway-{v}-{target}.zip"
+        archive = (platform_runtimes.archive(v, target) if "runtimes" in manifest
+                   else f"seenzus-gateway-{v}-{target}.zip")
         required.update([exe, archive])
         data = (release / exe).read_bytes()
         check_embedded(data)
+        if "runtimes" in manifest:
+            entry = manifest["runtimes"][target]
+            for value in (entry["sha256"], str(entry["bytes"]), ",".join(entry["sources"])):
+                require(value.encode() + b"\0" in data, f"Missing runtime metadata: {target}")
         if pin is not None:
             ota_release.check_pin(data, pin)
         if image:
@@ -404,6 +412,8 @@ def check_artifacts(release, v):
         inner = "seenzus-gateway.exe" if exe.endswith(".exe") else "seenzus-gateway"
         with ZipFile(release / archive) as bundle:
             expected = {**public_files, inner: data, "SHA256SUMS.txt": f"{sha(data)}  {inner}\n".encode()}
+            if "runtimes" in manifest:
+                expected["runtime-manifest.json"] = platform_runtimes.metadata(target, manifest["runtimes"][target])
             require(sorted(bundle.namelist()) == sorted(expected), f"Unexpected archive entries: {target}")
             for name, contents in expected.items():
                 require(bundle.read(name) == contents, f"Package content mismatch: {target}/{name}")

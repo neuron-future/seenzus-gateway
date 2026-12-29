@@ -1,0 +1,131 @@
+// Package desktop runs only in the graphical package, never in the daemon,
+// CLI or MCP server. All deployment changes belong to installer.Run.
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/neuron-future/seenzus-gateway/internal/cli"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
+	"github.com/neuron-future/seenzus-gateway/internal/installer"
+)
+
+const intro = "安装 seenzus Gateway 到当前用户，登录时自动启动。自检通过后将打开本机网页。\n\n无需注册 seenzus。可直接添加第三方集成，厂商登录由你完成，也可选择配对 seenzus。已有配置和授权会保留。"
+const retry = "安装未完成。请检查运行环境、网络和已有安装版本，再打开同一安装包继续。请勿清空网关数据。"
+
+type manifest struct {
+	Target  string `json:"target"`
+	Gateway string `json:"gateway"`
+	Runtime *struct {
+		Backend string   `json:"backend"`
+		Digest  string   `json:"sha256"`
+		Size    int64    `json:"size"`
+		Sources []string `json:"sources"`
+		Offline bool     `json:"offline"`
+	} `json:"runtime"`
+}
+
+func options(raw, gateway []byte, target, dir string) (installer.Options, error) {
+	var m manifest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF || m.Target != target || m.Gateway == "" {
+		return installer.Options{}, installer.ErrIntegrity
+	}
+	opts := installer.Options{Yes: true, NoHosts: true, Scope: "user", Gateway: &installer.EmbeddedGateway{Bytes: gateway, SHA256: m.Gateway}}
+	if target == "windows-amd64" {
+		opts.Mode = "task"
+	} else if target != "darwin-arm64" {
+		return installer.Options{}, errors.ErrUnsupported
+	}
+	// The manifest cannot select an adapter or supply an unlinked URL.
+	// The common installer selects the backend under its installation lock.
+	if (m.Runtime == nil) != (engine.ReleaseRuntime == "") {
+		return installer.Options{}, installer.ErrIntegrity
+	}
+	if r := m.Runtime; r != nil {
+		if r.Offline {
+			if target == "darwin-arm64" {
+				dir = filepath.Join(filepath.Dir(dir), "Resources")
+			}
+			opts.Gateway.OfflinePath = filepath.Join(dir, "runtime.bin")
+		}
+		a, err := installer.LinkedArtifact(opts.Gateway.OfflinePath)
+		system, _, _ := strings.Cut(target, "-")
+		if err != nil || r.Backend != engine.NativeBackend(system) || r.Digest != a.SHA256 ||
+			r.Size != a.Size || !slices.Equal(r.Sources, a.Sources) {
+			return installer.Options{}, installer.ErrIntegrity
+		}
+	}
+	return opts, nil
+}
+
+type dialog func(message string, confirm bool) bool
+type apply func(context.Context, installer.Options, bool) (any, error)
+
+func install(ctx context.Context, opts installer.Options, prompt string, show dialog, run apply) int {
+	if !opts.ResumeOnly {
+		if engine.ReleaseRuntime == "" {
+			prompt += "\n此兼容包使用已有运行环境。首次安装需先启动 Docker 和 Compose。"
+		}
+		if !show(intro+"\n\n"+prompt+"\n\n继续安装吗？", true) {
+			return 0
+		}
+	}
+	report, err := run(ctx, opts, true)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errConflict):
+		if !opts.ResumeOnly {
+			show("另一个安装或登录续装项正在使用此目录。请先完成原安装。", false)
+		}
+		return 1
+	case errors.Is(err, installer.ErrRestartRequired):
+		show("请保存工作并手动重启 Windows。下次登录同一用户后将自动续装，自检通过后打开本机网页。", false)
+		return 0
+	case errors.Is(err, installer.ErrIntegrity):
+		show("安装文件未通过校验。请重新获取完整安装包，并核对 SHA-256。", false)
+	case errors.Is(err, installer.ErrEnableDeclined):
+		show("已取消系统功能授权。可重新打开同一安装包继续。", false)
+	case report != nil:
+		message := "网关已就绪，但无法自动打开浏览器。"
+		if r, ok := report.(map[string]any); ok {
+			if url, ok := r["local_web_url"].(string); ok {
+				message += "\n请在本机浏览器中打开 " + url
+			}
+		}
+		show(message, false)
+	default:
+		show(retry, false)
+	}
+	return 1
+}
+
+// Run receives only go:embed content from the packaging build.
+func Run(raw, gateway []byte) int {
+	args := os.Args[1:]
+	// Windows task rollback uses the core's existing self-exec down command.
+	if runtime.GOOS == "windows" && slices.Equal(args, []string{"down", "--target", "local", "--json"}) {
+		return cli.Run(context.Background(), args, os.Stdin, os.Stdout, os.Stderr)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 1
+	}
+	opts, err := options(raw, gateway, runtime.GOOS+"-"+runtime.GOARCH, filepath.Dir(exe))
+	if err != nil {
+		show("该安装包不完整，或不支持此系统或运行环境。请核对安装包。", false)
+		return 1
+	}
+	return launch(context.Background(), opts, exe, args)
+}
