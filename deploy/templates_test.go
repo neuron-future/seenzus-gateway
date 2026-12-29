@@ -47,7 +47,14 @@ func TestUpgradeFullTemplate034(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 				t.Fatal("preview changed the installed template", err)
 			}
-			if err := materialize(dir, source); err != nil {
+			// A failed package start must leave the old validator's exact input.
+			if err := materialize(dir, source, false); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+				t.Fatal("package startup replaced the rollback template", err)
+			}
+			if err := materialize(dir, source, true); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, next) {
@@ -60,7 +67,7 @@ func TestUpgradeFullTemplate034(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := materialize(dir, source); err != nil {
+			if err := materialize(dir, source, true); err != nil {
 				t.Fatal(err)
 			}
 			if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
@@ -93,6 +100,9 @@ func TestRefuseModifiedFullTemplate(t *testing.T) {
 				}
 			}
 			const want = "modified machine deployment template"
+			if err := PrepareStartup(dir); err == nil || err.Error() != want {
+				t.Errorf("package startup: %v", err)
+			}
 			for _, machine := range []bool{false, true} {
 				if err := CheckReleaseTemplates(dir, machine); err == nil || err.Error() != want {
 					t.Errorf("machine=%v preview: %v", machine, err)

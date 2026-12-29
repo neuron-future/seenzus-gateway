@@ -263,10 +263,22 @@ func needsFullRefresh(dir string, source fs.ReadFileFS) (bool, error) {
 
 // Materialize fills missing templates and refreshes only the reviewed full-stack sample.
 func Materialize(dir string) error {
-	return materialize(dir, templates)
+	return materialize(dir, templates, true)
 }
 
-func materialize(dir string, source fs.ReadFileFS) error {
+// PrepareStartup supplies runtime files without replacing the previous
+// package's sample. Compose never uses that sample to start the engine.
+func PrepareStartup(dir string) error {
+	return materialize(dir, templates, false)
+}
+
+// PendingFullRefresh reports whether a healthy daemon should commit an upgrade.
+func PendingFullRefresh(dir string) bool {
+	refresh, err := needsFullRefresh(dir, templates)
+	return err == nil && refresh
+}
+
+func materialize(dir string, source fs.ReadFileFS, refreshFull bool) error {
 	if err := checkDeploymentDir(dir); err != nil {
 		return err
 	}
@@ -283,7 +295,7 @@ func materialize(dir string, source fs.ReadFileFS) error {
 			if path != fullName || LegacyFull(dir) {
 				return nil
 			}
-			if refresh, err := needsFullRefresh(dir, source); err != nil || !refresh {
+			if refresh, err := needsFullRefresh(dir, source); err != nil || !refresh || !refreshFull {
 				return err
 			}
 		} else if !os.IsNotExist(err) {

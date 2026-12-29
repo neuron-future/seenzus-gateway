@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -158,7 +159,7 @@ func (m *Manager) commit(t transaction) error {
 	m.clearStage(t.Version)
 	// The old guardian can no longer undo a successful trial. A failed
 	// refresh can be retried at startup with the rollback record intact.
-	if e = PrepareTemplates(m.root); e != nil {
+	if e = deploy.Materialize(filepath.Join(m.root, "deploy")); e != nil {
 		return m.fail(s, "storage")
 	}
 	return nil

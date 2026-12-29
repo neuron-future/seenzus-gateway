@@ -19,7 +19,9 @@ func PrepareTemplates(root string) error {
 	if HasPending(root) {
 		return deploy.CheckReleaseTemplates(dir, config.MachineGateway(root))
 	}
-	return deploy.Materialize(dir)
+	// Package installs (including Windows Service) have no OTA journal.
+	// Keep the rollback sample until the daemon confirms a healthy startup.
+	return deploy.PrepareStartup(dir)
 }
 
 // Saved with the corresponding transaction in one atomic state.json write.

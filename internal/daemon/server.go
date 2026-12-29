@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 	"github.com/neuron-future/seenzus-gateway/internal/availability"
@@ -683,6 +684,32 @@ func (s *Server) configurePublicURL() error {
 	return nil
 }
 
+// Package launchers can report success before the engine or registry is
+// ready. Keep the old sample through both checks. Called with gate held;
+// allow status and shutdown while waiting for the first synchronized view.
+func (s *Server) finishPackageStartup(ctx context.Context) error {
+	if updater.HasPending(s.root) || !deploy.PendingFullRefresh(s.templates) {
+		return nil
+	}
+	p := s.pool
+	for ctx.Err() == nil && s.workers != nil && s.pool == p {
+		view, changed := p.View()
+		if view.Ready {
+			if updater.HasPending(s.root) {
+				return nil
+			}
+			return deploy.Materialize(s.templates)
+		}
+		s.gate.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		s.gate.Lock()
+	}
+	return ctx.Err()
+}
+
 // Run owns the root lock until all HTTP handlers and event workers have exited.
 func Run(parent context.Context, root string, readOnly bool) error {
 	return RunWithOptions(parent, root, readOnly, false)
@@ -852,6 +879,9 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 			}
 			if startupErr == nil {
 				startupErr = startCtx.Err()
+			}
+			if startupErr == nil {
+				startupErr = s.finishPackageStartup(startCtx)
 			}
 			if startupErr == nil {
 				s.startupReady.Store(true)
