@@ -21,28 +21,28 @@ The gateway cannot set timers, link devices or give control while you are away. 
 | You need | Details |
 |---|---|
 | System | Windows (x64), macOS (Apple silicon) or Linux (x64 or ARM64). NAS deployment is deferred. |
-| Docker | Docker Desktop works on a computer. On Linux, Docker Engine with the Compose plugin works. |
+| Docker | On macOS, try OrbStack for a lightweight setup or use Docker Desktop. Use Docker Desktop on Windows or Docker Engine with the Compose plugin on Linux. |
 | Network | The first installation downloads components. |
 | AI agent | It must be able to run commands on this machine and support MCP. |
 
 ## Let your AI install it
 
-For a new installation, send this to your own AI agent. For an existing installation, read [Replacing a personal installation](docs/INSTALL.md#replacing-a-personal-installation). After a restart, just say “Continue setting up seenzus Gateway”.
+Copy these four lines to your AI assistant for a first installation. For an existing installation, see [Replacing a personal installation](docs/INSTALL.md#replacing-a-personal-installation).
 
 ```text
-Help me install seenzus Gateway on this computer. Check the platform, Docker and prior installations. Stop if already installed. Ask which MCP client I use and whether it should have configuration or read-only access.
-Resolve https://github.com/neuron-future/seenzus-gateway-releases/releases/latest to one stable tag. Read its release notes. Stop if it is still v0.3.2. Verify the platform ZIP against SHA256SUMS.txt from that tag before extraction. Read the bundled instructions, run a dry run, explain the changes and wait for my approval.
-After I sign back in and restart the client, I’ll say “Continue setting up seenzus Gateway” (继续设置 seenzus Gateway). Check target, access and health over MCP without reinstalling. Once ready, ask once: “Use Gateway independently or connect seenzus?”
-Help me add my first device. Send me to the local page for authorization or read-only setup. Never request passwords. When I say “Done”, check new devices, state, unit and timestamp. Read again after I change the reading and tell me whether it actually changed.
+Install seenzus Gateway on this computer for the first time using the stable release at https://github.com/neuron-future/seenzus-gateway-releases/releases/latest.
+Verify the package and follow its SKILL.md. Stop if already installed. Let me choose my client and permissions.
+Show me the download, file changes and ports. Once I approve, complete the installation and health checks.
+Help me choose independent use or connect seenzus, then add my first device and verify its readings. I’ll authorize locally.
 ```
 
-Keep the extracted directory. See [Installation and updates](docs/INSTALL.md) for download, image or readiness failures. If latest still resolves to v0.3.2, pause new installations until a verified fix for the engine startup problem is available.
+Keep the extracted directory. If macOS Gatekeeper cannot verify the developer on first launch, verify the source and checksum before choosing **Open Anyway** in System Settings → Privacy & Security. See [Installation and updates](docs/INSTALL.md) for troubleshooting.
 
 ## How it works
 
-1. **Install.** Verify the package and Docker, preview, then approve installation. Sign back in to the computer, restart the client and check gateway health.
+1. **Install.** Approve the pinned image, files and ports in one preview. Your assistant pulls the image anonymously if needed, repeats the preview, installs and checks health. On macOS, no sign-out is needed. Restart the AI client or open a new chat in a client like Orca and say “Continue setting up seenzus Gateway”. Sign out and back in only if Linux group changes or a new Windows PATH have yet to take effect.
 2. **Decide whether to link an account.** Independent use needs no account or dashboard password setup. You can still connect seenzus later.
-3. **Connect.** Select one device and complete any required authorization on the local page.
+3. **Connect.** Choose a device, authorize on the local page and select “Authorization complete” to recheck status.
 4. **Read back.** Ask your AI to list devices and read the sensor. Change the reading and check it again. Select read-only access for observation.
 
 The gateway does not include an AI model. Your own AI agent handles the conversation.
@@ -53,7 +53,7 @@ The gateway does not include an AI model. Your own AI agent handles the conversa
 It installs a gateway program that starts when you log in, creates a data directory, uses the verified, preloaded Docker image, and keeps one engine container running. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
 
 **Which brands are supported?**
-Ask your AI to search for your device. If it shows up, you can try connecting it. Results vary by model and region, and we cannot promise that every device works.
+Ask your AI to search by brand or model, for example Midea. Choose an integration available in this release. Results vary by model and region, and we cannot promise that every device works.
 
 **Can the AI unlock a door, open gas or set the air conditioner?**
 No. The gateway stops an AI from unlocking locks, opening gas equipment and controlling air conditioners or heating equipment. Do these on the device or in its original app. An AI can still lock, switch off and read states.
