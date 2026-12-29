@@ -328,6 +328,9 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			return result, nil
 		}
 	case "integration":
+		if cmd.Action == "remove" {
+			return flow.Remove(ctx, s.client, args, s.connector.PrepareRemoval)
+		}
 		if cmd.Action == "search" || cmd.Action == "install" {
 			c := catalog.New(s.root)
 			if cmd.Action == "install" {

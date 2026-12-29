@@ -14,7 +14,9 @@ import (
 // but outside Binding so later commits and legacy retirements preserve it.
 type bindingRecord struct {
 	Binding
-	Receipts []unbindReceipt `json:"unbind_receipts,omitempty"`
+	Receipts   []unbindReceipt `json:"unbind_receipts,omitempty"`
+	RemovalSeq uint64          `json:"removal_seq,omitempty"`
+	Removals   []removalEvent  `json:"removals,omitempty"`
 }
 
 type unbindReceipt struct {
@@ -56,6 +58,11 @@ func (c *Connector) writeBinding(b Binding) error {
 }
 
 func (c *Connector) publishBinding(rec bindingRecord) error {
+	// Retirement, revocation and generation replacement invalidate the old
+	// intents in the same atomic write. Never recycle the sequence counter.
+	rec.Removals = slices.DeleteFunc(rec.Removals, func(e removalEvent) bool {
+		return !e.current(rec.Binding)
+	})
 	err := config.WritePrivate(c.root, bindingFile, rec)
 	if err == nil && c.cloud.barrier != nil {
 		// Simulate the final directory sync failing after replacement.
@@ -78,7 +85,15 @@ func PreserveCloudBinding(root, staging string) error {
 		return err
 	}
 	if current.Cloud == nil && old.Cloud == nil && len(current.Receipts) == 0 && len(old.Receipts) == 0 {
-		return nil
+		if old.RemovalSeq == 0 && current.RemovalSeq == 0 {
+			return nil
+		}
+		// Legacy restore keeps the staged pairing, never its stale outbox.
+		old.RemovalSeq = max(old.RemovalSeq, current.RemovalSeq)
+		old.Removals = slices.DeleteFunc(current.Removals, func(e removalEvent) bool {
+			return !e.current(old.Binding)
+		})
+		return config.WritePrivate(staging, bindingFile, old)
 	}
 	if err = config.WritePrivate(staging, bindingFile, current); err != nil {
 		return err

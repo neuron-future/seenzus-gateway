@@ -52,6 +52,8 @@ type Connector struct {
 	root                   string
 	pool                   devicePool
 	life                   sync.Mutex
+	afterRemoval           func()
+	blockedDevices         map[string]bool // reappearances awaiting durable pruning, protected by life
 	parent                 context.Context
 	cancel                 context.CancelFunc
 	done                   chan struct{}
@@ -82,8 +84,13 @@ func NewWithAgents(root string, p *pool.Pool, agents *access.Store) *Connector {
 }
 
 func NewWithAgentsAndUpdates(root string, p *pool.Pool, agents *access.Store, updates UpdateSource) *Connector {
-	return &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root), trust: machineTrust(root),
+	c := &Connector{root: root, pool: p, agents: agents, updates: updates, origins: machineOrigins(root), trust: machineTrust(root),
 		cloud: cloudSync{wake: make(chan string, 1), ack: make(chan struct{}, 1)}}
+	if p != nil {
+		p.OnRegistry = c.observeRegistry
+		c.afterRemoval = p.AfterRemoval
+	}
+	return c
 }
 
 func NewWithUpdates(root string, p *pool.Pool, updates UpdateSource) *Connector {
@@ -118,8 +125,14 @@ func (c *Connector) presence(b Binding, status string) object {
 
 func (c *Connector) load() (Binding, error) {
 	rec, e := readRecordFile(c.root)
-	b := rec.Binding
-	if e != nil || b.Cloud != nil && (!b.Cloud.valid(b) || !control.ValidUnbindOption("binding_id", b.BindingID)) {
+	if e != nil {
+		return Binding{}, e
+	}
+	return validatedBinding(rec.Binding)
+}
+
+func validatedBinding(b Binding) (Binding, error) {
+	if b.Cloud != nil && (!b.Cloud.valid(b) || !control.ValidUnbindOption("binding_id", b.BindingID)) {
 		return Binding{}, unavailable()
 	}
 	if b.Environment != "" && !environmentLabel.MatchString(b.Environment) {

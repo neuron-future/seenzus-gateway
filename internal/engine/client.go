@@ -145,6 +145,28 @@ func (c *Client) REST(ctx context.Context, method, path string, body any) (any, 
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any, token string) (any, error) {
+	return c.requestWithStatus(ctx, method, path, body, token, 0)
+}
+
+// DeleteEntry requires the engine's completed removal response. A 202,
+// empty body or unrelated 2xx response is not a deletion receipt.
+func (c *Client) DeleteEntry(ctx context.Context, id string) error {
+	token, err := c.credentials()
+	if err != nil {
+		return err
+	}
+	v, err := c.requestWithStatus(ctx, http.MethodDelete, "/api/config/config_entries/entry/"+url.PathEscape(id), nil, token, http.StatusOK)
+	if err != nil {
+		return err
+	}
+	result, _ := v.(map[string]any)
+	if _, ok := result["require_restart"].(bool); !ok || len(result) != 1 {
+		return config.NewError(4, "removal_unconfirmed", "The engine did not confirm integration removal.")
+	}
+	return ctx.Err()
+}
+
+func (c *Client) requestWithStatus(ctx context.Context, method, path string, body any, token string, expected int) (any, error) {
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
 		return nil, errors.New("invalid engine request path")
 	}
@@ -192,14 +214,18 @@ func (c *Client) request(ctx context.Context, method, path string, body any, tok
 		return nil, config.NewError(4, "engine_unavailable", "Local engine API is unavailable")
 	}
 	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res.StatusCode < 200 || res.StatusCode >= 300 || expected != 0 && res.StatusCode != expected {
 		return nil, &HTTPError{res.StatusCode}
 	}
 	if res.StatusCode == http.StatusNoContent {
 		return nil, nil
 	}
 	var result any
-	err = json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(&result)
+	decoder := json.NewDecoder(io.LimitReader(res.Body, 64<<20))
+	err = decoder.Decode(&result)
+	if expected != 0 && err == nil && decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid engine response")
+	}
 	if errors.Is(err, io.EOF) {
 		return nil, nil
 	}
