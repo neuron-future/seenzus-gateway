@@ -337,6 +337,18 @@ select,
   background: var(--raised);
   border-radius: var(--radius-control);
 }
+.gateway-id {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+  color: var(--sub);
+  font-size: 13px;
+}
+.gateway-id code { font: 12px var(--mono); color: var(--muted); }
+.sidebar .gateway-id { margin: 8px 12px 14px; }
+.owner-form { display: grid; gap: 14px; }
+.owner-form .remember { display: flex; align-items: center; gap: 8px; }
+.owner-form .remember input { margin: 0; }
 .token-login {
   padding: 14px;
   background: var(--raised);

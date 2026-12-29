@@ -3,7 +3,9 @@ import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 export const project = fileURLToPath(new URL("../../", import.meta.url));
-export const evidenceBase = process.env.SEENZUS_GATEWAY_OTA_TEST === "1"
+export const evidenceBase = process.env.SEENZUS_GATEWAY_OWNER_TEST === "1"
+  ? path.join(project, "output", "lan-multi-gateway-59", "tmp", "web")
+  : process.env.SEENZUS_GATEWAY_OTA_TEST === "1"
   ? path.join(project, "output", "m4", "m4b-version-ui-web")
   : path.join(project, "output", "m2-5");
 export async function browser(output, fn) {

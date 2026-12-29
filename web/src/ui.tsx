@@ -1,4 +1,4 @@
-import { feedback, toggleLanguage, tr } from "./i18n";
+import { faultMessage, feedback, toggleLanguage, tr } from "./i18n";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
@@ -95,11 +95,86 @@ export function Theme() {
     </button>
   );
 }
+export type OwnerState = {
+  phase: "migration" | "setup" | "login" | "locked";
+  name: string;
+  legacy: boolean;
+  pending: boolean;
+};
+
+function OwnerForm({ state, done }: { state: OwnerState; done: (scope: Scope, claimed?: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const setup = state.phase !== "login";
+  if (state.phase === "locked")
+    return <p>{tr("只读模式无法设置本地密码，请联系网关管理员。", "Ask the gateway administrator to enable setup outside read-only mode.")}</p>;
+  return <>
+    {setup && <p>
+      {state.phase === "migration"
+        ? tr("已有网关需要原管理员确认。补设密码会保留设备、集成和绑定。", "The original operator must approve this upgrade. Devices, integrations and pairing are preserved.")
+        : tr("首次设置需要在网关主机上确认。", "Approve first-time setup on the gateway host.")}
+      {" "}{tr("在对应数据目录的管理终端运行", "In a trusted terminal for this gateway, run")}{" "}
+      <code>seenzus-gateway owner-code</code>{tr("，确认码 5 分钟内有效。", ". The code expires in five minutes.")}
+    </p>}
+    <form class="owner-form" onSubmit={async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      const form = e.currentTarget;
+      const fields = new FormData(form);
+      const password = String(fields.get("password"));
+      if (setup && password !== fields.get("confirm")) {
+        setError(faultMessage("password_mismatch"));
+        return;
+      }
+      setBusy(true);
+      setError("");
+      try {
+        const result = await api<{scope: Scope}>(setup ? "owner-setup" : "owner-login", {
+          username: fields.get("username"), password, remember: fields.has("remember"),
+          ...(setup ? {code: fields.get("code")} : {}),
+        });
+        form.reset();
+        done(result.scope, true);
+      } catch (err) {
+        setError(message(err));
+      } finally {
+        setBusy(false);
+      }
+    }}>
+      <label>{tr("本地管理员账号", "Local administrator")}
+        <input name="username" autoComplete="username" value="owner" readOnly />
+      </label>
+      {setup && <label>{tr("一次性确认码", "One-time setup code")}
+        <input name="code" autoComplete="one-time-code" required spellcheck={false} />
+      </label>}
+      <label>{setup ? tr("新密码（至少 12 个字符）", "New password (at least 12 characters)") : tr("本地密码", "Local password")}
+        <input name="password" type="password" autoComplete={setup ? "new-password" : "current-password"} required minLength={setup ? 12 : undefined} />
+      </label>
+      {setup && <label>{tr("确认新密码", "Confirm new password")}
+        <input name="confirm" type="password" autoComplete="new-password" required />
+      </label>}
+      <label class="remember"><input name="remember" type="checkbox" />
+        {tr("在此浏览器记住登录，最长 7 天", "Remember this browser for up to 7 days")}
+      </label>
+      <Notice text={error} />
+      <button class="primary wide" disabled={busy}>
+        <LogIn size={16} />
+        {busy ? tr("正在验证…", "Verifying…") : setup ? tr("设置密码并登录", "Set password and sign in") : tr("登录网关", "Sign in to gateway")}
+      </button>
+    </form>
+    {!setup && <details><summary>{tr("忘记密码？", "Forgot password?")}</summary>
+      <p>{tr("请联系宿主管理员核对备份。恢复出厂会清除网关数据，不能用确认码重置密码。", "Ask the host administrator to verify backups. A factory reset erases gateway data. Setup codes cannot reset a password.")}</p>
+    </details>}
+  </>;
+}
+
 export function Login({
   done,
+  owner,
   notice = "",
 }: {
-  done: (scope: Scope) => void;
+  done: (scope: Scope, claimed?: boolean) => void;
+  owner?: OwnerState;
   notice?: string;
 }) {
   const [busy, setBusy] = useState(false),
@@ -119,12 +194,15 @@ export function Login({
           <span class="gate-icon">
             <LockKeyhole size={26} />
           </span>
-          <h1>{tr("登录网关", "Sign in to gateway")}</h1>
-          <p>
+          <h1>{owner?.phase === "migration" ? tr("升级本地登录", "Upgrade local sign-in") :
+            owner?.phase === "setup" ? tr("设置本地管理员", "Set up local owner") : tr("登录网关", "Sign in to gateway")}</h1>
+          {owner && <p class="gateway-id"><strong>{owner.name}</strong><code>{location.host}</code></p>}
+          {!owner && <p>
             {tr("在已配置此网关的终端运行", "On a terminal configured for this gateway, run")} <code>seenzus-gateway ui</code>{tr("，或让你的 Agent 生成一次性登录链接。", ", or ask your agent for a one-time sign-in link.")}
-          </p>
+          </p>}
           <Notice text={notice} />
-          <details class="token-login">
+          {owner && <OwnerForm state={owner} done={done} />}
+          {(!owner || owner.legacy) && <details class="token-login">
             <summary>{tr("使用网关访问令牌", "Use a gateway access token")}</summary>
             <form
               onSubmit={async (e) => {
@@ -162,12 +240,12 @@ export function Login({
                 {busy ? tr("正在登录…", "Signing in…") : tr("登录网关", "Sign in to gateway")}
               </button>
             </form>
-          </details>
+          </details>}
         </div>
-        <span class="gate-host">
+        {!owner && <span class="gate-host">
           <Radio size={13} />
           {location.host}
-        </span>
+        </span>}
       </main>
     </div>
   );
