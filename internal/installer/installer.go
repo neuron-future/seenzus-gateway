@@ -293,6 +293,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		}
 		p.backend = p.Distribution.Backend
 	}
+	if p.Distribution != nil {
+		report["runtime_sha256"] = p.Distribution.Artifact.SHA256
+	}
 	report["runtime_backend"] = p.backend
 	if p.backend == "" {
 		report["runtime_backend"] = "docker"
@@ -588,7 +591,7 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 			return err
 		}
 		expected.Backend, expected.Generation = p.backend, rand.Text()
-		if !engine.IsDocker(p.backend) {
+		if !engine.IsDocker(p.backend) && (p.Sandbox == "" || p.backend != engine.NativeBackend(runtime.GOOS)) {
 			backend, e := engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), expected.EnginePort, expected.BrokerPort), p.backend)
 			if e != nil {
 				return e

@@ -4,7 +4,13 @@
 
 ## 构建输入
 
-在现有的固定引擎摘要和包清单构建参数上，向 `scripts/release.py` 增加 `--runtime-manifest <文件>`，指定 `output/m3` 下单独的全新输出目录。输入为 JSON 对象，键须恰好为 `windows-amd64`、`darwin-arm64`、`linux-amd64`、`linux-arm64`。每项仅含 `sha256`、`bytes` 和 `sources` 三个字段，分别是小写 SHA-256、1 字节至 32 GiB 之间的整数字节数和 1 至 8 个固定 HTTPS 地址。元数据写入 `manifest.json` 的 `runtimes`，随既有分发证明覆盖，并逐目标检查二进制。省略该参数即构建原有 Docker 包。
+在现有的固定引擎摘要和包清单构建参数上，向 `scripts/release.py` 增加 `--runtime-manifest <文件>`，指定 `output/m3` 下单独的全新输出目录。输入为 JSON 对象，键须恰好为 `windows-amd64`、`darwin-arm64`、`linux-amd64`、`linux-arm64`。每项仅含 `sha256`、`bytes` 和 `sources` 三个字段，分别是小写 SHA-256、1 字节至 32 GiB 之间的整数字节数和 1 至 8 个固定 HTTPS 地址。元数据写入 `manifest.json` 的 `runtimes`，每个 `seenzus-gateway-native-<版本>-<目标>.zip` 携带本目标的 `runtime-manifest.json`。构建门禁核对二进制、归档和摘要。省略该参数即构建原有 Docker 包。
+
+受保护标签的正式构建只接受同一提交跟踪的 `release/platform-runtimes.json`。另行审批的整文件 SHA-256 来自 `SEENZUS_GATEWAY_RUNTIME_MANIFEST_SHA256`，由工作流传给 `--runtime-manifest-sha256`。清单和批准值必须成对提供且匹配。未提供时保留原有 Docker 流程。已提供时，Docker 的发布目录、恢复批次和稳定 OTA 清单保持原样，额外产物由现有构建任务独立保存为私有 Actions artifact。此路径仅适用于首次构建，恢复旧批次不会重新签发。
+
+`output/m3/native/release/SHA256SUMS.txt` 覆盖全部原生 ZIP、二进制、清单和引擎包清单。`output/m3/native/native-SHA256SUMS.sig` 是独立的 Ed25519 分发签名。用独立批准的公钥验证 `scripts/platform_runtimes.py` 的 `attestation` 所生成的字节串（固定域、完整标签和原始摘要清单），再逐项验证文件。禁止把该目录作为第二套稳定 OTA 发布。
+
+`python -B scripts/test_native_artifacts.py` 用合成载荷和固定镜像引用执行未签名四目标构建。从本平台导出的 ZIP 中取出实际程序，在有隔离标记的临时目录测试安装。沙箱只使用已校验的离线缓存，跳过系统启用、真实来宾和容器启动，以回环替身验证认证 doctor。图形入口在提交后通过 `sandbox_web` 返回原本会打开的地址，测试不会启动浏览器。
 
 构建方在同一受信二进制内用 Go 链接器 `-X` 设置以下字符串。表中包名相对于 `github.com/neuron-future/seenzus-gateway/internal/`。运行时不接受用户传入安装命令、镜像标签或任意下载地址。
 
@@ -29,7 +35,7 @@ Unix tar 路径仅允许 `bin/`、`lib/`、`share/` 下的普通文件及 Mac �
 
 同包修复在切换宿主之前从校验过的包逐文件检查载荷，首次启动和启动预检也会复核本机缓存与已发布目录。发现 `runtime_integrity` 时停止使用不匹配的文件，保留数据、凭据和现有来宾，用原始受信包恢复同一摘要下的缺失文件和权限，再重试安装。禁止通过清空数据根重建。
 
-Lima 的每次调用都使用独立的 `LIMA_HOME`。目录归当前用户私有，按网关项目和运行包隔离，拒绝默认和覆盖配置。复用前同时核对归属记录、实例文件和 `limactl list --format json` 的生效配置。仅在受管实例停止时切换网络。管理员提供的 Unix socket 需由 root 运行的 `/opt/socket_vmnet/bin/socket_vmnet --vmnet-mode=bridged --vmnet-interface=en0 /var/run/seenzus/bridged.sock` 直接监听，接口可为其他已启用并支持组播的 en 设备。缺失、shared 或无法确认服务端身份时保留默认 NAT。桥接启动失败且确认实例已停止时重试 NAT。
+Lima 的每次调用都使用独立的 `LIMA_HOME`。目录归当前用户私有，按网关项目和运行包隔离，拒绝默认和覆盖配置。归属记录和目录一起原子发布。首创前记录安装 ID、专用目录、实例名、包摘要和配置摘要，只有记录匹配且实例目录为空时才允许重建未完成的实例。没有归属依据的目录、异主记录和未知文件均保留并拒绝接管。复用前同时核对归属记录、实例文件和 `limactl list --format json` 的生效配置。仅在受管实例停止时切换网络。管理员提供的 Unix socket 需由 root 运行的 `/opt/socket_vmnet/bin/socket_vmnet --vmnet-mode=bridged --vmnet-interface=en0 /var/run/seenzus/bridged.sock` 直接监听，接口可为其他已启用并支持组播的 en 设备。缺失、shared 或无法确认服务端身份时保留默认 NAT。桥接启动失败且确认实例已停止时重试 NAT。
 
 WSL 发行版的 `/etc/wsl.conf` 必须是 root 所有的普通文件，使用以下固定内容和 LF 换行。导入前检查归档，运行前再次核验配置、互操作和挂载表。
 
@@ -44,7 +50,7 @@ appendWindowsPath=false
 systemd=true
 ```
 
-只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
+只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，限定唯一挂载并要求 `rw,nosuid,nodev`。Virtio-9p 从 `aname=drvfs;path=…` 取实际路径并检查 metadata。virtiofs 使用 `/usr/bin/readlink` 读取 `/run/wsl/virtiofs/<GUID>` 的 WSL 映射，核对设备或子共享标识对应的规范宿主目录。若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
 
 Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
 

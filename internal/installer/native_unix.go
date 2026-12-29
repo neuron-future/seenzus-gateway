@@ -8,7 +8,10 @@ import (
 	"os"
 )
 
-func (*nativePlatform) Preflight(ctx context.Context) (Prerequisite, error) {
+func (p *nativePlatform) Preflight(ctx context.Context) (Prerequisite, error) {
+	if p.plan.Sandbox != "" {
+		return Available, ctx.Err()
+	}
 	if os.Geteuid() == 0 {
 		return Available, bad("Run the personal rootless runtime as a regular user.")
 	}

@@ -144,7 +144,7 @@ func TestR1BridgePeerAndFallback(t *testing.T) {
 
 func (s *simulatedOCI) mountInfo() string {
 	src := strings.NewReplacer("\\", "\\134", " ", "\\040").Replace(s.Launch().EngineDir)
-	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p " + src + " rw,aname=drvfs;path=" + src + ";metadata"
+	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p drvfs rw,trans=virtio,aname=drvfs;path=" + src + ";metadata"
 }
 
 func TestR1WindowsGuestScope(t *testing.T) {
@@ -163,7 +163,7 @@ func TestR1WindowsGuestScope(t *testing.T) {
 	s := simulateOCI(t, "windows")
 	raw := s.mountInfo()
 	for _, bad := range []string{raw + "\n" + raw, raw + "\n50 40 0:5 / /mnt/c rw - drvfs C: rw,metadata", strings.Replace(raw, engineShare, "/mnt/c", 1), strings.ReplaceAll(raw, "engine", "private"), strings.Replace(raw, "metadata", "", 1), strings.Replace(raw, ";path=", ";path=other", 1)} {
-		if _, e := mountScope(bad, s.Launch().EngineDir); e == nil {
+		if _, e := mountScope(bad, s.Launch().EngineDir, nil); e == nil {
 			t.Fatal("unrestricted mount")
 		}
 	}

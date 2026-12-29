@@ -387,7 +387,8 @@ def check_artifacts(release, v):
     for target in TARGETS:
         record = manifest["targets"][target]
         exe = binary(target)
-        archive = f"seenzus-gateway-{v}-{target}.zip"
+        archive = (platform_runtimes.archive(v, target) if "runtimes" in manifest
+                   else f"seenzus-gateway-{v}-{target}.zip")
         required.update([exe, archive])
         data = (release / exe).read_bytes()
         check_embedded(data)
@@ -411,6 +412,8 @@ def check_artifacts(release, v):
         inner = "seenzus-gateway.exe" if exe.endswith(".exe") else "seenzus-gateway"
         with ZipFile(release / archive) as bundle:
             expected = {**public_files, inner: data, "SHA256SUMS.txt": f"{sha(data)}  {inner}\n".encode()}
+            if "runtimes" in manifest:
+                expected["runtime-manifest.json"] = platform_runtimes.metadata(target, manifest["runtimes"][target])
             require(sorted(bundle.namelist()) == sorted(expected), f"Unexpected archive entries: {target}")
             for name, contents in expected.items():
                 require(bundle.read(name) == contents, f"Package content mismatch: {target}/{name}")

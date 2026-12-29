@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,7 +24,7 @@ import (
 var ReleaseRuntimeSize, ReleaseRuntimeURL string
 
 func (p *plan) selectPackage() error {
-	if p.Distribution != nil || p.Sandbox != "" || p.Uninstall || p.Scope != "user" || engine.ReleaseRuntime == "" {
+	if p.Distribution != nil || p.Uninstall || p.Scope != "user" || engine.ReleaseRuntime == "" {
 		return nil
 	}
 	state, err := p.checkpoint()
@@ -63,8 +64,17 @@ func (p *plan) selectPackage() error {
 		return err
 	}
 	p.Distribution = &Distribution{Backend: backend, Artifact: a, Platform: &nativePlatform{plan: *p}}
+	if p.Sandbox != "" {
+		// The sandbox marker was checked in prepare. Only a verified cached
+		// payload may be used here. Never download or start a real guest.
+		p.Distribution.transport = offlineCache{}
+	}
 	return nil
 }
+
+type offlineCache struct{}
+
+func (offlineCache) RoundTrip(*http.Request) (*http.Response, error) { return nil, ErrIntegrity }
 
 type nativePlatform struct {
 	plan    plan
@@ -93,6 +103,9 @@ func (p *nativePlatform) Trial(ctx context.Context, root string, source io.Reade
 	if err = publishRuntime(ctx, root, runtime.GOOS, source, sum); err != nil {
 		return err
 	}
+	if p.plan.Sandbox != "" {
+		return nil
+	}
 	return engine.InstallGuest(ctx, engine.New(root, filepath.Join(root, "deploy"), cfg.EnginePort, cfg.BrokerPort))
 }
 
@@ -106,7 +119,7 @@ func (p *nativePlatform) Restore(ctx context.Context, root, previous string) err
 	if err != nil {
 		return err
 	}
-	if engine.IsDocker(cfg.Backend) {
+	if p.plan.Sandbox != "" || engine.IsDocker(cfg.Backend) {
 		return nil
 	} // died before publishing the trial
 	if cfg.Backend != engine.NativeBackend(runtime.GOOS) {

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"time"
@@ -36,4 +37,16 @@ func bridgeAuthorized() bool {
 		nic, err := net.InterfaceByName(name)
 		return err == nil && nic.Flags&net.FlagUp != 0 && nic.Flags&net.FlagLoopback == 0 && nic.Flags&net.FlagMulticast != 0
 	})
+}
+
+func publishHomeExclusive(stage, home string) error {
+	return unix.RenamexNp(stage, home, unix.RENAME_EXCL)
+}
+func syncLimaDir(path string) error {
+	d, e := os.Open(path)
+	if e != nil {
+		return e
+	}
+	defer d.Close()
+	return d.Sync()
 }

@@ -20,8 +20,14 @@ func InstallPackage(ctx context.Context, opts installer.Options, desktop bool) (
 }
 
 func installPackage(ctx context.Context, opts installer.Options, desktop bool, run func(context.Context, installer.Options) (any, error), doctor installer.Doctor, open func(string) error) (any, error) {
-	if opts.Uninstall || opts.Sandbox != "" {
+	if opts.Uninstall || opts.Sandbox != "" && engine.ReleaseRuntime == "" {
 		return nil, usage("Expected a local install.")
+	}
+	// Marked sandboxes use the same doctor and post-commit callback, but
+	// report the local destination instead of opening a host application.
+	var destination string
+	if opts.Sandbox != "" {
+		open = func(target string) error { destination = target; return nil }
 	}
 	opts.Doctor = doctor
 	opts.ResumeWeb = open
@@ -29,7 +35,11 @@ func installPackage(ctx context.Context, opts installer.Options, desktop bool, r
 	if desktop {
 		opts.OpenWeb = open
 	}
-	return run(ctx, opts)
+	result, err := run(ctx, opts)
+	if report, ok := result.(map[string]any); err == nil && ok && destination != "" {
+		report["sandbox_web"] = destination
+	}
+	return result, err
 }
 
 func waitLocalDoctor(ctx context.Context, root string) (any, error) {
@@ -107,7 +117,7 @@ func parseLocal(v *invocation, opts map[string]string, pos []string) error {
 		allowed["mode"] = true
 		allowed["scope"] = true
 		allowed["purge-data"] = v.cmd.Action == "uninstall"
-		allowed["open"] = v.cmd.Action == "install" && opts["sandbox"] == ""
+		allowed["open"] = v.cmd.Action == "install" && (opts["sandbox"] == "" || engine.ReleaseRuntime != "")
 	}
 	for k, val := range opts {
 		if !allowed[k] || val == "" {
@@ -135,7 +145,7 @@ func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
 	opts := installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")}
 	var data any
 	var err error
-	if !remove && sandbox == "" && (engine.ReleaseRuntime != "" || control.Bool(a, "open")) {
+	if !remove && (engine.ReleaseRuntime != "" || control.Bool(a, "open")) {
 		data, err = InstallPackage(ctx, opts, control.Bool(a, "open"))
 	} else {
 		data, err = installer.Run(ctx, opts)

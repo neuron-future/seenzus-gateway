@@ -6,6 +6,7 @@ import shutil
 import check_compliance as policy
 import engine_packages
 import engine_sources
+import platform_runtimes
 import ota_release as ota
 
 SUMS = "SHA256SUMS.txt"
@@ -14,27 +15,29 @@ SIGNATURE = "distribution-v1.sig"
 PROOFS = (ZIP_SUMS, engine_sources.SUMS, SIGNATURE)
 
 
-def archives(tag):
+def archives(tag, native=False):
     engine_sources.archive_name(tag)
+    if native:
+        return sorted(platform_runtimes.archive(tag[1:], target) for target in policy.TARGETS)
     return sorted(f"seenzus-gateway-{tag[1:]}-{target}.zip" for target in policy.TARGETS)
 
 
-def checksum(folder, tag):
+def checksum(folder, tag, native=False):
     lines = []
-    for name in archives(tag):
+    for name in archives(tag, native):
         path = folder / name
         policy.require(path.is_file() and not path.is_symlink(), "Missing or redirected installer")
         lines.append(f"{engine_sources.digest(path)}  {name}\n")
     return "".join(lines).encode("ascii")
 
 
-def export(folder, tag, dest):
+def export(folder, tag, dest, *, native=False):
     # Copy only after the complete release has passed the artifact gate.
-    sums = checksum(folder, tag)
+    sums = checksum(folder, tag, native)
     dest.mkdir()
-    for name in archives(tag):
+    for name in archives(tag, native):
         shutil.copyfile(folder / name, dest / name)
-    policy.require(checksum(dest, tag) == sums, "Installer copy differs")
+    policy.require(checksum(dest, tag, native) == sums, "Installer copy differs")
     (dest / SUMS).write_bytes(sums)
 
 

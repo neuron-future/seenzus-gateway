@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -32,6 +33,39 @@ var errLimaIdentity = errors.New("unverified Lima instance or configuration")
 
 func (r *ociRuntime) limaPath() string { return filepath.Join(r.limaHome, r.guestName(), "lima.yaml") }
 
+// Never claim an existing, markerless directory. A crash before publication
+// leaves only an unreferenced private staging directory, never a half-home.
+func publishLimaHome(home, owner string) error {
+	parent := filepath.Dir(home)
+	stage, e := os.MkdirTemp(parent, ".szgw-init-")
+	if e != nil {
+		return e
+	}
+	record := filepath.Join(stage, "owner")
+	defer os.Remove(stage)
+	defer os.Remove(record)
+	f, e := os.OpenFile(record, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if e != nil {
+		return e
+	}
+	if _, e = f.WriteString(owner); e == nil {
+		e = f.Sync()
+	}
+	if closeErr := f.Close(); e == nil {
+		e = closeErr
+	}
+	if e != nil {
+		return e
+	}
+	if e = syncLimaDir(stage); e != nil {
+		return e
+	}
+	if e = publishHomeExclusive(stage, home); e != nil {
+		return e
+	}
+	return syncLimaDir(parent)
+}
+
 func (r *ociRuntime) checkLimaHome(create bool) error {
 	if !filepath.IsAbs(r.limaHome) || !safeRuntimePath(filepath.Dir(r.limaHome), true) {
 		return errLimaIdentity
@@ -39,12 +73,12 @@ func (r *ociRuntime) checkLimaHome(create bool) error {
 	owner := filepath.Join(r.limaHome, "owner")
 	expected := r.client.Project() + "\n" + r.bundle + "\n" + r.client.Root
 	if create {
-		if e := os.Mkdir(r.limaHome, 0700); e == nil {
-			if e = os.WriteFile(owner, []byte(expected), 0600); e != nil {
-				return e
+		if _, err := os.Lstat(r.limaHome); errors.Is(err, os.ErrNotExist) {
+			if err = publishLimaHome(r.limaHome, expected); err != nil && !errors.Is(err, os.ErrExist) {
+				return err
 			}
-		} else if !errors.Is(e, os.ErrExist) {
-			return e
+		} else if err != nil {
+			return err
 		}
 	}
 	st, e := os.Lstat(r.limaHome)
@@ -129,17 +163,74 @@ func (r *ociRuntime) installLima(ctx context.Context) error {
 	if e := r.checkLimaHome(true); e != nil {
 		return e
 	}
-	if _, e := os.Lstat(filepath.Dir(r.limaPath())); e == nil {
-		_, err := r.limaRunning(ctx)
-		return err
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
-	}
-	// Always create a working NAT baseline. An optional socket is attached
-	// only after verifying the stopped instance and the live bridge peer.
 	data, e := r.limaSpec(false)
 	if e != nil {
 		return e
+	}
+	cfg, e := config.Load(r.client.Root)
+	if e != nil || r.personalRoot && cfg.InstallID == "" {
+		return errLimaIdentity
+	}
+	// The installation lock serializes creation. Publish intent only after
+	// proving the target absent, before Lima can create its empty directory.
+	type creation struct {
+		InstallID, Home, Name, Bundle string
+		Spec                          [32]byte
+	}
+	want := creation{cfg.InstallID, r.limaHome, r.guestName(), r.bundle, sha256.Sum256(data)}
+	journal := filepath.Join(r.limaHome, ".install")
+	const name = "creating.json"
+	if _, err := os.Lstat(journal); err == nil {
+		if !safeRuntimePath(journal, true) {
+			return errLimaIdentity
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var pending creation
+	e = config.ReadPrivate(journal, name, &pending)
+	retry := e == nil
+	if retry && pending != want || !retry && !errors.Is(e, os.ErrNotExist) {
+		return errLimaIdentity
+	}
+	finish := func() error {
+		if _, err := r.limaRunning(ctx); err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(journal, "private", name)); err != nil {
+			return err
+		}
+		return config.SyncPrivate(journal)
+	}
+	dir := filepath.Dir(r.limaPath())
+	if st, err := os.Lstat(dir); err == nil {
+		if !retry {
+			_, e = r.limaRunning(ctx)
+			return e
+		}
+		if !st.IsDir() || runtimeLink(st) || !ownedLimaDir(st) {
+			return errLimaIdentity
+		}
+		if _, err = os.Lstat(r.limaPath()); err == nil {
+			return finish()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return errLimaIdentity
+		}
+		// Only an empty directory from this recorded attempt may be retried.
+		// Let Lima recreate it so it also initializes its version and driver.
+		if err = os.Remove(dir); err != nil {
+			return errLimaIdentity
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !retry {
+		if e = os.MkdirAll(journal, 0700); e != nil || !safeRuntimePath(journal, true) {
+			return errLimaIdentity
+		}
+		if e = config.WritePrivate(journal, name, want); e != nil {
+			return e
+		}
 	}
 	f, e := os.CreateTemp(r.limaHome, "launch-*.yaml")
 	if e != nil {
@@ -156,8 +247,7 @@ func (r *ociRuntime) installLima(ctx context.Context) error {
 	if e = r.writeLimaSpec(false); e != nil {
 		return e
 	}
-	_, e = r.limaRunning(ctx)
-	return e
+	return finish()
 }
 
 type limaInstance struct {

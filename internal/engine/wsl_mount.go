@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -54,35 +55,95 @@ func unescapeMount(p string) string {
 	return strings.NewReplacer("\\040", " ", "\\134", "\\", "\\011", "\t", "\\012", "\n").Replace(p)
 }
 
-// 9p is also used by WSL for internal mounts. Only accept a single host
-// filesystem, rooted at the exact approved directory, never a drive or bind.
-func mountScope(raw, source string) (bool, error) {
-	found := false
-	if raw == "" {
-		return false, errWSLPolicy
+// A virtiofs tag is an opaque GUID. WSL records its canonical Windows
+// source in a symlink, not in the displayed filesystem options.
+var shareID = regexp.MustCompile("(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+
+type sourceMapping func(string) (string, error)
+
+func sameShare(actual, source string) bool {
+	normalize := func(s string) string { return strings.ReplaceAll(s, "\\", "/") }
+	return strings.EqualFold(normalize(actual), normalize(source))
+}
+
+func verifiedShare(fs, root, device, opts, source string, lookup sourceMapping) bool {
+	if fs == "virtiofs" {
+		// Aggregate shares use the GUID of the child directory. Never
+		// follow an arbitrary path from mountinfo, or accept a subdirectory.
+		tag := device
+		if root != "/" {
+			if device != "drvfs" {
+				return false
+			}
+			tag = strings.TrimPrefix(root, "/")
+		}
+		id := tag
+		if strings.HasPrefix(tag, "{") && strings.HasSuffix(tag, "}") {
+			id = tag[1 : len(tag)-1]
+		}
+		if lookup == nil || !shareID.MatchString(id) {
+			return false
+		}
+		mapped, e := lookup(tag)
+		return e == nil && sameShare(mapped, source)
 	}
+	if root != "/" {
+		return false
+	}
+	// WSL translates DrvFS metadata options into the 9p aname. A
+	// fixed virtio device label is never evidence of a host path.
+	var pathValue string
+	hasPath, drvfs, metadata := false, false, false
+	for opt := range strings.SplitSeq(opts, ",") {
+		fields := strings.Split(opt, ";")
+		if strings.HasPrefix(fields[0], "aname=") {
+			if drvfs || fields[0] != "aname=drvfs" {
+				return false
+			}
+			drvfs = true
+		}
+		for _, item := range fields {
+			if item == "metadata" {
+				metadata = true
+			}
+			if val, ok := strings.CutPrefix(item, "path="); ok {
+				if hasPath || fs == "9p" && fields[0] != "aname=drvfs" {
+					return false
+				}
+				hasPath, pathValue = true, unescapeMount(val)
+			}
+		}
+	}
+	if !metadata || hasPath && !sameShare(pathValue, source) {
+		return false
+	}
+	if sameShare(device, source) {
+		return true
+	}
+	if fs != "9p" || !hasPath || !drvfs {
+		return false
+	}
+	return device == "drvfs" || device == "virtio-9p" || len(source) > 3 && source[1] == ':' && sameShare(device, source[:3])
+}
+
+func mountScope(raw, source string, lookup sourceMapping) (bool, error) {
+	found := false
 	for line := range strings.SplitSeq(raw, "\n") {
 		fields, tail, ok := strings.Cut(line, " - ")
 		a, b := strings.Fields(fields), strings.Fields(tail)
-		if !ok || len(a) < 6 || len(b) < 3 {
+		if !ok || len(a) < 6 || len(b) != 3 {
 			return false, errWSLPolicy
 		}
 		target := unescapeMount(a[4])
-		if b[0] != "drvfs" && b[0] != "9p" {
+		if b[0] != "drvfs" && b[0] != "9p" && b[0] != "virtiofs" {
 			if target == engineShare || strings.HasPrefix(target, engineShare+"/") {
 				return false, errWSLPolicy
 			}
 			continue
 		}
-		normalize := func(p string) string { return strings.ReplaceAll(p, "\\", "/") }
-		opts := "," + strings.ReplaceAll(b[2], ";", ",") + ","
-		if found || a[3] != "/" || target != engineShare || !strings.EqualFold(normalize(unescapeMount(b[1])), normalize(source)) || !strings.Contains(","+a[5]+",", ",rw,") || !strings.Contains(opts, ",metadata,") {
+		flags := "," + a[5] + ","
+		if found || target != engineShare || !strings.Contains(flags, ",rw,") || !strings.Contains(flags, ",nosuid,") || !strings.Contains(flags, ",nodev,") || !verifiedShare(b[0], a[3], unescapeMount(b[1]), b[2], source, lookup) {
 			return false, errWSLPolicy
-		}
-		for opt := range strings.SplitSeq(opts, ",") {
-			if val, ok := strings.CutPrefix(opt, "path="); ok && !strings.EqualFold(normalize(unescapeMount(val)), normalize(source)) {
-				return false, errWSLPolicy
-			}
 		}
 		found = true
 	}
@@ -106,7 +167,9 @@ func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
 		if err != nil {
 			return false, errWSLPolicy
 		}
-		return mountScope(raw, source)
+		return mountScope(raw, source, func(tag string) (string, error) {
+			return r.guest(ctx, "/usr/bin/readlink", "--", "/run/wsl/virtiofs/"+tag)
+		})
 	}
 	ok, e := inspect()
 	if e != nil || ok {

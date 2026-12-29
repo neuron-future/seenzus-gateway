@@ -1,4 +1,5 @@
 """Trusted per-target input to the signed binary and distribution manifest."""
+import hashlib
 import json
 import re
 from urllib.parse import urlsplit
@@ -11,8 +12,28 @@ def _unique(pairs):
     return result
 
 
-def load(path):
-    return json.loads(path.read_bytes(), object_pairs_hook=_unique)
+def load(path, expected=None):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected regular runtime manifest")
+    raw = path.read_bytes()
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Unapproved runtime manifest digest")
+    return json.loads(raw, object_pairs_hook=_unique)
+
+
+def archive(version, target):
+    return f"seenzus-gateway-native-{version}-{target}.zip"
+
+
+def metadata(target, entry):
+    return (json.dumps({target: entry}, sort_keys=True, indent=2) + "\n").encode("ascii")
+
+
+def attestation(folder, tag):
+    # This is a separate installer family, never another stable OTA manifest.
+    return (b"seenzus-gateway/native-installers/v1\n" + tag.encode("ascii") + b"\n"
+            + (folder / "SHA256SUMS.txt").read_bytes())
+
 
 
 def validate(records, targets, image):

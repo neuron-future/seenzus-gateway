@@ -19,6 +19,9 @@ func (p *nativePlatform) Preflight(ctx context.Context) (Prerequisite, error) {
 	if p.waiting {
 		return WaitingForRestart, nil
 	}
+	if p.plan.Sandbox != "" {
+		return Available, ctx.Err()
+	}
 	bin, err := engine.WSLPath()
 	if err != nil {
 		return NeedsEnable, err
