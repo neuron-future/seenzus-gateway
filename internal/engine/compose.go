@@ -344,7 +344,13 @@ func prepareEngineConfig(root string, template func() (string, error)) error {
 	defer dir.Close()
 	const path = "configuration.yaml"
 	if _, err := dir.Lstat(path); err == nil {
-		return refreshDiscovery(dir)
+		// Existing configurations may link their own custom components.
+		// Skip these only on startup. Activation still requires a managed path.
+		err := refreshDiscovery(dir)
+		if errors.Is(err, errUnmanagedDirectory) {
+			return nil
+		}
+		return err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

@@ -16,6 +16,8 @@ import (
 //go:embed seenzus_loader/__init__.py seenzus_loader/manifest.json
 var discovery embed.FS
 
+var errUnmanagedDirectory = errors.New("unsafe engine configuration directory")
+
 // Open one literal path component at a time. Root.OpenRoot permits in-tree
 // symlinks, so also compare the directory handle with the Lstat result.
 func managedDirectory(parent *os.Root, name string) (*os.Root, error) {
@@ -31,7 +33,7 @@ func openManagedDirectory(parent *os.Root, name string) (*os.Root, error) {
 		return nil, err
 	}
 	if !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return nil, errors.New("unsafe engine configuration directory")
+		return nil, errUnmanagedDirectory
 	}
 	dir, err := parent.OpenRoot(name)
 	if err != nil {
