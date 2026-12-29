@@ -66,18 +66,23 @@ func (s *Server) bearer(r *http.Request, external bool) (principal, bool) {
 	}
 	return principal{}, false
 }
-func (s *Server) cookieName() string { return "seenzus_gateway_web_" + fingerprint(s.listen)[:12] }
+
+// Cookies are shared across ports. Only the origin-specific proof and
+// server-side checks authorize use of the instance's cookie.
+func (s *Server) cookieName(base string) string {
+	return "seenzus_gateway_web_" + fingerprint(s.instance + "\x00" + base)[:32]
+}
 func (b browserSession) matches(r *http.Request, base string) bool {
 	proof := r.Header.Get("X-seenzus-gateway-Session-Proof")
 	return len(proof) == 64 && b.origin == base && sameToken(b.proofHash, fingerprint(proof))
 }
 
 func (s *Server) browser(r *http.Request, base string) (browserSession, string, bool) {
-	c, e := r.Cookie(s.cookieName())
-	if e != nil || len(c.Value) != 64 {
+	cookies := r.CookiesNamed(s.cookieName(base))
+	if len(cookies) != 1 || len(cookies[0].Value) != 64 {
 		return browserSession{}, "", false
 	}
-	id := fingerprint(c.Value)
+	id := fingerprint(cookies[0].Value)
 	s.browsers.mu.Lock()
 	defer s.browsers.mu.Unlock()
 	b, ok := s.browsers.sessions[id]
@@ -85,11 +90,17 @@ func (s *Server) browser(r *http.Request, base string) (browserSession, string, 
 		return browserSession{}, "", false
 	}
 	var a config.Auth
-	if e = config.ReadPrivate(s.root, "daemon.json", &a); e != nil {
+	if e := config.ReadPrivate(s.root, "daemon.json", &a); e != nil {
 		return b, "", false
 	}
 	token := a.Read
-	if b.credentialScope == access.Admin {
+	if b.credentialScope == localOwner {
+		claimed, _, err := config.OwnerState(s.root)
+		if err != nil || !claimed {
+			return b, "", false
+		}
+		token = a.Admin
+	} else if b.credentialScope == access.Admin {
 		token = a.Admin
 	}
 	if !time.Now().Before(b.until) || !sameToken(b.credentialHash, fingerprint(token)) {
@@ -103,9 +114,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, base, token strin
 	if !ok {
 		return nil, config.NewError(3, "invalid_login", "A local gateway credential is required.")
 	}
-	return s.newBrowser(w, r, base, p, p.scope, fingerprint(token))
+	return s.newBrowser(w, r, base, p, p.scope, fingerprint(token), true)
 }
-func (s *Server) newBrowser(w http.ResponseWriter, r *http.Request, base string, p principal, credentialScope, credentialHash string) (any, error) {
+func (s *Server) newBrowser(w http.ResponseWriter, r *http.Request, base string, p principal, credentialScope, credentialHash string, remember bool) (any, error) {
 	key, e := config.Random()
 	if e != nil {
 		return nil, e
@@ -115,7 +126,15 @@ func (s *Server) newBrowser(w http.ResponseWriter, r *http.Request, base string,
 		return nil, e
 	}
 	now := time.Now()
-	until := now.Add(browserLifetime)
+	lifetime := browserLifetime
+	if credentialScope == localOwner && remember {
+		lifetime = 7 * 24 * time.Hour
+	}
+	until := now.Add(lifetime)
+	maxAge := 0
+	if remember {
+		maxAge = int(lifetime.Seconds())
+	}
 	s.browsers.mu.Lock()
 	defer s.browsers.mu.Unlock()
 	if s.browsers.sessions == nil {
@@ -129,14 +148,14 @@ func (s *Server) newBrowser(w http.ResponseWriter, r *http.Request, base string,
 	if len(s.browsers.sessions) >= 256 {
 		return nil, config.NewError(4, "session_limit", "Too many active browser sessions.")
 	}
-	if old, e := r.Cookie(s.cookieName()); e == nil {
+	if old, e := r.Cookie(s.cookieName(base)); e == nil {
 		id := fingerprint(old.Value)
 		if b, ok := s.browsers.sessions[id]; ok && b.matches(r, base) {
 			delete(s.browsers.sessions, id)
 		}
 	}
 	s.browsers.sessions[fingerprint(key)] = browserSession{principal: p, credentialScope: credentialScope, credentialHash: credentialHash, proofHash: fingerprint(proof), origin: base, until: until}
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: key, Path: "/api/web/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(browserLifetime.Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(base), Value: key, Path: "/api/web/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: maxAge})
 	return map[string]string{"scope": s.scope(p), "proof": proof, "proof_expires_at": until.UTC().Format(time.RFC3339Nano)}, nil
 }
 func (s *Server) scope(p principal) string {
@@ -153,6 +172,9 @@ func (s *Server) requestBase(r *http.Request) (string, bool) {
 	base := scheme + "://" + r.Host
 	if config.ValidateURL(base) != nil {
 		return "", false
+	}
+	if onLAN(r) {
+		return base, r.TLS != nil && base == s.lanOrigin
 	}
 	if s.publicURL != "" && base == s.publicURL {
 		return base, true
@@ -185,6 +207,9 @@ func isWildcard(s string) bool {
 	return s == "" || ip != nil && ip.IsUnspecified()
 }
 func originOK(r *http.Request, base string, required bool) bool {
+	if len(r.Header.Values("Origin")) > 1 {
+		return false
+	}
 	raw := r.Header.Get("Origin")
 	if raw == "" {
 		return !required

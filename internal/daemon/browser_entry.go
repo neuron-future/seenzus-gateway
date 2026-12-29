@@ -125,7 +125,7 @@ func (s *Server) uiLink(w http.ResponseWriter, r *http.Request, base string) {
 	readonly := s.readOnly || r.Header.Get("X-seenzus-gateway-Read-Only") == "1"
 	// Both the requesting principal and intended session scope must be preserved.
 	// Uncredentialed local bootstrap grants the machine operator's full scope.
-	if p.scope == access.Admin && !readonly && s.localSocket(r) {
+	if p.scope == access.Admin && !readonly && s.localSocket(r) && s.bootstrapAllowed() {
 		webResult(w, map[string]any{"url": base + "/"}, nil)
 		return
 	}
@@ -168,6 +168,10 @@ func (s *Server) browserEntry(w http.ResponseWriter, r *http.Request, base, path
 	}
 	s.gate.Lock()
 	defer s.gate.Unlock()
+	if path == "local-bootstrap" && !s.bootstrapAllowed() {
+		fail(w, 3, 403, "browser_origin", "Use the local owner login.")
+		return
+	}
 	var a config.Auth
 	if e := config.ReadPrivate(s.root, "daemon.json", &a); e != nil {
 		webResult(w, nil, e)
@@ -198,7 +202,7 @@ func (s *Server) browserEntry(w http.ResponseWriter, r *http.Request, base, path
 		webResult(w, nil, invalidArgs())
 		return
 	}
-	v, e := s.newBrowser(w, r, base, p, credentialScope, fingerprint(credentialsFor(credentialScope, a)))
+	v, e := s.newBrowser(w, r, base, p, credentialScope, fingerprint(credentialsFor(credentialScope, a)), true)
 	webResult(w, v, e)
 }
 func invalidTicket() error {
