@@ -42,3 +42,17 @@ func TestWaitLocalDoctor(t *testing.T) {
 		t.Fatal("used nonlocal doctor")
 	}
 }
+
+func TestR2WildcardLocalProbe(t *testing.T) {
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "fixture")
+	for _, listen := range []string{"0.0.0.0:9792", "[::]:9792"} {
+		root := t.TempDir()
+		if err := config.Init(root, config.Settings{Listen: listen, EnginePort: 2, BrokerPort: 3}); err != nil {
+			t.Fatal(err)
+		}
+		ep, err := resolve(root, "local", true)
+		if err != nil || ep.url != "https://127.0.0.1:9792" {
+			t.Fatal("wrong local probe address", err)
+		}
+	}
+}

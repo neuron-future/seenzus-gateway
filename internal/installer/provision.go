@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -41,6 +41,7 @@ type Platform interface {
 // Distribution is constructed by the trusted package entrypoint, never
 // populated from remote requests, saved state or CLI arguments.
 type Distribution struct {
+	Backend   string
 	Artifact  Artifact
 	Platform  Platform
 	transport http.RoundTripper
@@ -52,7 +53,8 @@ type Doctor func(ctx context.Context, root string) (any, error)
 
 type checkpoint struct {
 	Scope, Identity, Active, Pending, Phase string
-	PreviouslyStopped                       bool `json:",omitempty"`
+	Host                                    *hostState `json:",omitempty"`
+	Backend                                 string     `json:",omitempty"`
 }
 
 const checkpointName = "deployment.json"
@@ -90,14 +92,14 @@ func (p plan) checkpoint() (checkpoint, error) {
 // provision runs under the same per-installation lock as install/uninstall.
 // Only ready deployments become active. A crash during a trial always
 // restores the prior deployment before retrying, even if the cache was lost.
-func (p plan) provision(ctx context.Context, apply func(beginTrial func() error) error) error {
+func (p plan) provision(ctx context.Context, apply func(*trial) error) error {
 	state, err := p.checkpoint()
 	if err != nil {
 		return err
 	}
 	bundle := p.Distribution
 	if bundle == nil {
-		if state.Phase == "trial" || state.Phase == "reboot" {
+		if state.Pending != "" {
 			return bad("Resume the pending runtime installation first.")
 		}
 		if err = apply(nil); err != nil {
@@ -115,7 +117,7 @@ func (p plan) provision(ctx context.Context, apply func(beginTrial func() error)
 		return err
 	}
 	target := bundle.Artifact.SHA256
-	if state.Pending != "" && state.Pending != target {
+	if state.Pending != "" && (state.Pending != target || state.Backend != bundle.Backend) {
 		return bad("Resume the original runtime package first.")
 	}
 	dir := p.runtimeDir()
@@ -128,20 +130,15 @@ func (p plan) provision(ctx context.Context, apply func(beginTrial func() error)
 	}
 	platform := bundle.Platform
 	restore := func() error {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
-		defer cancel()
-		if err := platform.Restore(recovery, p.data, state.Active); err != nil {
-			return err
+		if state.Host == nil {
+			return bad("Missing prior host snapshot.")
 		}
-		if state.PreviouslyStopped {
-			if err := config.Update(p.data, func(s *config.Settings) {
-				if s.InstallID == state.Identity {
-					s.Desired = false
-				}
-			}); err != nil {
-				return err
-			}
+		if e := p.restoreHost(ctx, state.Identity, *state.Host, func(recovery context.Context) error {
+			return platform.Restore(recovery, p.data, state.Active)
+		}); e != nil {
+			return e
 		}
+		state.Host = nil
 		return save("preparing")
 	}
 	if state.Phase == "trial" {
@@ -153,22 +150,23 @@ func (p plan) provision(ctx context.Context, apply func(beginTrial func() error)
 	if err != nil {
 		return err
 	}
-	if state.Active == target && state.Pending == "" && requirement == Available {
-		if err = apply(nil); err != nil {
-			return err
-		}
-		return p.ready(ctx)
-	}
 	if cfg, e := config.Load(p.data); e == nil {
 		state.Identity = cfg.InstallID
-		state.PreviouslyStopped = !cfg.Desired
-		if _, e = os.Lstat(filepath.Join(p.data, "private", "daemon.json")); e != nil {
+		if cfg.Initializing {
+			r, exists, readErr := p.load()
+			if readErr != nil || !exists || !r.Installing || r.InitializingID == "" || r.InitializingID != cfg.InstallID {
+				return bad("Resume the original gateway initialization.")
+			}
+		} else if _, e = os.Lstat(filepath.Join(p.data, "private", "daemon.json")); e != nil {
 			return bad("Restore the original gateway authorization before runtime setup.")
+		}
+		if state.Active == target && state.Pending == "" && requirement == Available && cfg.Backend == bundle.Backend && cfg.Generation != "" {
+			return apply(nil)
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	state.Pending = target
+	state.Pending, state.Backend = target, bundle.Backend
 	if state.Phase != "reboot" {
 		if err = save("preparing"); err != nil {
 			return err
@@ -212,34 +210,34 @@ func (p plan) provision(ctx context.Context, apply func(beginTrial func() error)
 	}
 	// Validate the host receipt, files and root before touching any live
 	// deployment. A new gateway now has an identity to pin across restarts.
-	started := false
-	err = apply(func() error {
+	attempt := &trial{}
+	attempt.begin = func(prior hostState) error {
 		cfg, e := config.Load(p.data)
 		if e != nil || cfg.InstallID == "" || state.Identity != "" && state.Identity != cfg.InstallID {
 			return bad("Gateway identity changed before runtime trial.")
 		}
-		state.Identity = cfg.InstallID
+		state.Identity, state.Host = cfg.InstallID, &prior
 		if e = save("trial"); e != nil {
 			return e
 		}
-		started = true
-		return platform.Trial(ctx, p.data, file, target)
-	})
-	if !started {
+		attempt.restore = restore
+		if prior.Running {
+			if e = p.pause(ctx, false); e != nil {
+				return e
+			}
+		}
+		if e = platform.Trial(ctx, p.data, file, target); e != nil {
+			return e
+		}
+		if !file.complete() {
+			return ErrIntegrity
+		}
+		return nil
+	}
+	if err = apply(attempt); err != nil {
 		return err
 	}
-	if err == nil {
-		err = p.ready(ctx)
-	}
-	if err != nil {
-		return errors.Join(err, restore())
-	}
-	cfg, err := config.Load(p.data)
-	if err != nil || cfg.InstallID == "" || state.Identity != "" && state.Identity != cfg.InstallID {
-		return errors.Join(bad("Gateway identity changed during runtime trial."), restore())
-	}
-	state.Identity = cfg.InstallID
-	state.PreviouslyStopped = false
+	state.Host = nil
 	state.Active, state.Pending = target, ""
 	if err = save("ready"); err != nil {
 		// A failed directory sync can leave the new record visible. Never
@@ -254,14 +252,14 @@ func (p plan) provision(ctx context.Context, apply func(beginTrial func() error)
 	return nil
 }
 
-func (p plan) ready(ctx context.Context) error {
+func (p plan) ready(ctx context.Context, expected config.Settings) error {
 	check, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	data, err := p.Doctor(check, p.data)
 	if err != nil {
 		return err
 	}
-	if !Ready(data) {
+	if !ReadyFor(data, expected) {
 		return config.NewError(4, "startup_pending", "The local gateway is not ready.")
 	}
 	return check.Err()
@@ -274,14 +272,10 @@ func (p plan) openLocal() error {
 	if err != nil {
 		return err
 	}
-	host, port, err := net.SplitHostPort(cfg.Listen)
-	n, e := strconv.Atoi(port)
-	if err != nil || !config.Loopback(host) || e != nil || n < 1 || n > 65535 {
+	address, err := config.LocalURL(cfg.Listen)
+	u, e := url.Parse(address)
+	if err != nil || e != nil || !config.Loopback(u.Hostname()) {
 		return bad("No local Web listener available.")
 	}
-	scheme := "http"
-	if os.Getenv("SEENZUS_GATEWAY_TLS_CERT") != "" {
-		scheme = "https"
-	}
-	return p.OpenWeb(scheme + "://" + net.JoinHostPort(host, strconv.Itoa(n)) + "/")
+	return p.OpenWeb(address + "/")
 }

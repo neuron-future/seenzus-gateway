@@ -15,6 +15,7 @@ func TestRuntimeHealth(t *testing.T) {
 	}{
 		{`{"version":"1.2.3","safe_mode":true,"recovery_mode":false}`, true},
 		{`{"safe_mode":"false"}`, false},
+		{`{}`, false}, {`{"safe_mode":false}`, false}, {`{"recovery_mode":false}`, false},
 		{`[]`, false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -43,11 +44,40 @@ type Runtime interface {
 	Health(context.Context) (Health, error)
 }
 
+var factories sync.Map
+
+// RegisterRuntime is called by linked adapters at startup. A settings file
+// selects only a compiled-in implementation, never executable code or a path.
+func RegisterRuntime(name string, factory func(*Client) Runtime) {
+	if IsDocker(name) || factory == nil {
+		panic("invalid runtime adapter")
+	}
+	if _, exists := factories.LoadOrStore(name, factory); exists {
+		panic("duplicate runtime adapter")
+	}
+}
+
+func IsDocker(name string) bool { return name == "" || name == "docker" }
+
+func ResolveRuntime(c *Client, name string) (Runtime, error) {
+	if IsDocker(name) {
+		return Docker(c), nil
+	}
+	if factory, ok := factories.Load(name); ok {
+		r := factory.(func(*Client) Runtime)(c)
+		if r != nil && r.Info().Backend == name && r.Info().ContractVersion == 1 && r.Launch() == launch(c) {
+			return r, nil
+		}
+	}
+	return nil, errors.New("unknown or incompatible runtime adapter")
+}
+
 type dockerRuntime struct{ *Client }
 
 func Docker(c *Client) Runtime { return dockerRuntime{c} }
 
-func (d dockerRuntime) Launch() Launch {
+func (d dockerRuntime) Launch() Launch { return launch(d.Client) }
+func launch(d *Client) Launch {
 	return Launch{DataDir: d.Root, DeployDir: d.Deploy, EngineDir: filepath.Join(d.Root, "engine"), EnginePort: d.EnginePort, BrokerPort: d.BrokerPort}
 }
 
@@ -109,13 +139,11 @@ func (d dockerRuntime) Health(ctx context.Context) (Health, error) {
 	var h Health
 	h.Version, _ = cfg["version"].(string)
 	for name, dst := range map[string]*bool{"safe_mode": &h.SafeMode, "recovery_mode": &h.RecoveryMode} {
-		if value, found := cfg[name]; found {
-			flag, valid := value.(bool)
-			if !valid {
-				return Health{}, errors.New("invalid engine health flag")
-			}
-			*dst = flag
+		flag, valid := cfg[name].(bool)
+		if !valid {
+			return Health{}, errors.New("missing or invalid engine health flag")
 		}
+		*dst = flag
 	}
 	return h, nil
 }

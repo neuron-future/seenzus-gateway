@@ -161,3 +161,73 @@ func (p plan) deactivate(ctx context.Context) error {
 func LocalUpdate(string, string, map[string]any) (any, bool, error) {
 	return nil, false, nil
 }
+
+func (p plan) queryHost(ctx context.Context) (hostState, error) {
+	if p.Mode == "launchd" {
+		loaded, err := p.loadedAgent(ctx)
+		if !loaded || err != nil {
+			return hostState{}, err
+		}
+		out, err := exec.CommandContext(ctx, "/bin/launchctl", "print", fmt.Sprintf("gui/%d/%s", os.Getuid(), launchLabel)).Output()
+		return hostState{Registered: true, Enabled: true, Running: strings.Contains(string(out), "state = running")}, err
+	}
+	exists, err := p.checkUnit(ctx)
+	if !exists || err != nil {
+		return hostState{}, err
+	}
+	args := []string{"show", "--property=ActiveState,UnitFileState", "seenzus-gateway.service"}
+	if p.Scope == "user" {
+		args = append([]string{"--user"}, args...)
+	}
+	out, err := exec.CommandContext(ctx, "/usr/bin/systemctl", args...).Output()
+	if err != nil {
+		return hostState{}, err
+	}
+	fields := strings.Fields(string(out))
+	var active, enabled string
+	for _, f := range fields {
+		if v, ok := strings.CutPrefix(f, "ActiveState="); ok {
+			active = v
+		}
+		if v, ok := strings.CutPrefix(f, "UnitFileState="); ok {
+			enabled = v
+		}
+	}
+	if (active != "active" && active != "inactive" && active != "failed") || (enabled != "enabled" && enabled != "disabled") {
+		return hostState{}, errors.New("unsupported or transitioning unit state")
+	}
+	return hostState{Registered: true, Running: active == "active", Enabled: enabled == "enabled"}, nil
+}
+
+func (p plan) pauseHost(ctx context.Context, cur hostState, remove bool) error {
+	if remove || p.Mode == "launchd" {
+		return p.deactivate(ctx)
+	}
+	if cur.Running {
+		return p.systemctl(ctx, "stop", "seenzus-gateway.service")
+	}
+	return nil
+}
+
+func (p plan) resumeHost(ctx context.Context, prior hostState) error {
+	if p.Mode == "launchd" {
+		if err := p.activate(ctx, true); err != nil {
+			return err
+		}
+		if !prior.Running {
+			return exec.CommandContext(ctx, "/bin/launchctl", "kill", "SIGTERM", fmt.Sprintf("gui/%d/%s", os.Getuid(), launchLabel)).Run()
+		}
+		return nil
+	}
+	action := "disable"
+	if prior.Enabled {
+		action = "enable"
+	}
+	if err := p.systemctl(ctx, action, "seenzus-gateway.service"); err != nil {
+		return err
+	}
+	if prior.Running {
+		return p.systemctl(ctx, "start", "seenzus-gateway.service")
+	}
+	return nil
+}

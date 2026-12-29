@@ -2,6 +2,7 @@ package installer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -51,31 +53,129 @@ func (a Artifact) copyVerified(dst io.Writer, src io.Reader) error {
 	return nil
 }
 
-// Open a verified handle rather than letting the activator reopen a path.
-func (a Artifact) open(path string) (*os.File, error) {
-	if err := checkPath(path); err != nil {
-		return nil, err
+// Walk relative to pinned directory handles. Reject redirections even within
+// the tree, and check the identity and permissions of the opened cache.
+func cacheRoot(dir string) (*os.Root, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return nil, ErrIntegrity
 	}
-	f, err := os.Open(path)
+	base := filepath.VolumeName(dir) + string(os.PathSeparator)
+	root, err := os.OpenRoot(base)
 	if err != nil {
 		return nil, err
 	}
-	if err = a.copyVerified(io.Discard, f); err == nil {
-		_, err = f.Seek(0, io.SeekStart)
+	for _, part := range strings.Split(strings.TrimPrefix(dir, base), string(os.PathSeparator)) {
+		before, e := root.Lstat(part)
+		if e != nil || !before.IsDir() || isLink(before) {
+			root.Close()
+			return nil, ErrIntegrity
+		}
+		next, e := root.OpenRoot(part)
+		root.Close()
+		if e != nil {
+			return nil, e
+		}
+		current, e := next.Stat(".")
+		if e != nil || !os.SameFile(before, current) {
+			next.Close()
+			return nil, ErrIntegrity
+		}
+		root = next
 	}
+	f, err := root.Open(".")
 	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	defer f.Close()
+	if !safeCacheHandle(f, true) {
+		root.Close()
+		return nil, ErrIntegrity
+	}
+	return root, nil
+}
+
+// A read-only descriptor does not prevent writes through another descriptor.
+// Authenticate each private buffer against the original full-file pass before
+// exposing any bytes. The platform receives no path, writable handle or seek.
+type verifiedReader struct {
+	f          *os.File
+	hashes     [][sha256.Size]byte
+	buf, ready []byte
+	remaining  int64
+}
+
+func (v *verifiedReader) Close() error   { return v.f.Close() }
+func (v *verifiedReader) complete() bool { return v.remaining == 0 && len(v.ready) == 0 }
+func (v *verifiedReader) Read(dst []byte) (int, error) {
+	if v.complete() {
+		return 0, io.EOF
+	}
+	if len(v.ready) == 0 {
+		chunk := v.buf[:min(int64(len(v.buf)), v.remaining)]
+		if _, err := io.ReadFull(v.f, chunk); err != nil || sha256.Sum256(chunk) != v.hashes[0] {
+			return 0, ErrIntegrity
+		}
+		v.hashes = v.hashes[1:]
+		v.remaining -= int64(len(chunk))
+		v.ready = chunk
+	}
+	n := copy(dst, v.ready)
+	v.ready = v.ready[n:]
+	return n, nil
+}
+
+func (a Artifact) open(root *os.Root) (*verifiedReader, error) {
+	st, err := root.Lstat(a.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	if isLink(st) || !st.Mode().IsRegular() {
+		return nil, bad("Unsafe runtime cache entry.")
+	}
+	f, err := root.OpenFile(a.SHA256, os.O_RDONLY|cacheFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	after, e := root.Lstat(a.SHA256)
+	if err != nil || e != nil || isLink(after) || !info.Mode().IsRegular() || !os.SameFile(st, info) || !os.SameFile(after, info) || !safeCacheHandle(f, false) {
+		f.Close()
+		return nil, bad("Runtime cache identity changed.")
+	}
+	v := &verifiedReader{f: f, remaining: a.Size, buf: make([]byte, 1<<20)}
+	sum := sha256.New()
+	for left := a.Size; left > 0; {
+		chunk := v.buf[:min(left, int64(len(v.buf)))]
+		if _, err = io.ReadFull(f, chunk); err != nil {
+			f.Close()
+			return nil, ErrIntegrity
+		}
+		sum.Write(chunk)
+		v.hashes = append(v.hashes, sha256.Sum256(chunk))
+		left -= int64(len(chunk))
+	}
+	if info.Size() != a.Size || hex.EncodeToString(sum.Sum(nil)) != a.SHA256 {
+		f.Close()
+		return nil, ErrIntegrity
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
 		return nil, err
 	}
-	return f, nil
+	return v, nil
 }
 
-func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTripper) (*os.File, error) {
+func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTripper) (*verifiedReader, error) {
 	if err := a.validate(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, a.SHA256)
-	if f, e := a.open(path); !errors.Is(e, os.ErrNotExist) && !errors.Is(e, ErrIntegrity) {
+	root, err := cacheRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if f, e := a.open(root); !errors.Is(e, os.ErrNotExist) && !errors.Is(e, ErrIntegrity) {
 		return f, e
 	}
 	if transport == nil {
@@ -101,7 +201,7 @@ func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTri
 			res.Body.Close()
 			continue
 		}
-		err = a.store(path, res.Body)
+		err = a.store(root, res.Body)
 		res.Body.Close()
 		if errors.Is(err, ErrIntegrity) {
 			continue
@@ -109,7 +209,7 @@ func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTri
 		if err != nil {
 			return nil, err
 		}
-		return a.open(path)
+		return a.open(root)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -117,20 +217,33 @@ func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTri
 	return nil, ErrIntegrity
 }
 
-func (a Artifact) store(path string, body io.Reader) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".runtime-*")
+func (a Artifact) store(root *os.Root, body io.Reader) error {
+	name := ".runtime-" + rand.Text()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer root.Remove(name)
+	if !safeCacheHandle(f, false) {
+		f.Close()
+		return bad("Unsafe runtime staging handle.")
+	}
 	if err = a.copyVerified(f, body); err == nil {
+		err = f.Chmod(0400)
+	}
+	if err == nil {
 		err = f.Sync()
 	}
-	if e := f.Close(); err == nil {
-		err = e
+	original, e := f.Stat()
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	st, err := root.Lstat(name)
+	if e != nil || err != nil || isLink(st) || !os.SameFile(original, st) {
+		return ErrIntegrity
+	}
+	return root.Rename(name, a.SHA256)
 }

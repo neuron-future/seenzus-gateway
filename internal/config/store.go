@@ -28,16 +28,19 @@ func NewError(exit int, code, message string) error { return &Fault{exit, code, 
 var BuildVersion = "0.3.4"
 
 type Settings struct {
-	InstallID   string         `json:"install_id"`
-	Update      UpdateSettings `json:"update"`
-	EngineImage string         `json:"engine_image,omitempty"`
-	Language    string         `json:"language,omitempty"`
-	MachineName string         `json:"machine_name,omitempty"`
-	Listen      string         `json:"listen"`
-	EnginePort  int            `json:"engine_port"`
-	BrokerPort  int            `json:"broker_port"`
-	Connectors  []string       `json:"connectors"`
-	Desired     bool           `json:"desired_running"`
+	Backend      string         `json:"runtime_backend,omitempty"`
+	Generation   string         `json:"runtime_generation,omitempty"`
+	Initializing bool           `json:"initializing,omitempty"`
+	InstallID    string         `json:"install_id"`
+	Update       UpdateSettings `json:"update"`
+	EngineImage  string         `json:"engine_image,omitempty"`
+	Language     string         `json:"language,omitempty"`
+	MachineName  string         `json:"machine_name,omitempty"`
+	Listen       string         `json:"listen"`
+	EnginePort   int            `json:"engine_port"`
+	BrokerPort   int            `json:"broker_port"`
+	Connectors   []string       `json:"connectors"`
+	Desired      bool           `json:"desired_running"`
 	// Only a local edit of config.json sets this. No API, agent, remote
 	// command or restored backup can.
 	OfferDeferred bool `json:"offer_deferred_integrations,omitempty"`
@@ -232,6 +235,12 @@ type Auth struct {
 }
 
 func Init(root string, defaults Settings) error {
+	return InitInstall(root, defaults, "")
+}
+
+// InitInstall can finish a partially published first install only when the
+// installer holds the matching reservation. Completed roots never re-key.
+func InitInstall(root string, defaults Settings, reservation string) error {
 	// Refuse broad or already populated directories before applying owner-only permissions.
 	abs, e := filepath.Abs(root)
 	if e != nil {
@@ -248,13 +257,19 @@ func Init(root string, defaults Settings) error {
 		return NewError(4, "restore_pending", "Gateway restore is in progress.")
 	}
 	if existing, err := Load(abs); err == nil {
+		if existing.Initializing && (reservation == "" || reservation != existing.InstallID) {
+			return errors.New("resume the original gateway installation")
+		}
 		var auth Auth
 		if err = ReadPrivate(abs, "daemon.json", &auth); err == nil {
 			if auth.Admin == "" || auth.Read == "" || auth.Admin == auth.Read {
 				return errors.New("invalid daemon credential store")
 			}
-			if existing.Language == "" || existing.InstallID == "" {
+			if existing.Initializing || existing.Language == "" || existing.InstallID == "" {
 				return Update(abs, func(s *Settings) {
+					if s.InstallID == reservation {
+						s.Initializing = false
+					}
 					if s.InstallID == "" {
 						s.InstallID = "seenzus-gateway-" + rand.Text()
 					}
@@ -297,12 +312,21 @@ func Init(root string, defaults Settings) error {
 			return NewError(4, "restore_pending", "Gateway restore is in progress.")
 		}
 		existing, e := Load(abs)
-		if e == nil && existing.InstallID == "" {
-			existing.InstallID = "seenzus-gateway-" + rand.Text()
-			e = atomicJSON(filepath.Join(abs, "config.json"), existing)
+		fresh := errors.Is(e, os.ErrNotExist)
+		if e == nil && (!existing.Initializing || reservation == "" || existing.InstallID != reservation) {
+			// Another initializer may have completed while we waited for the lock.
+			var auth Auth
+			if ReadPrivate(abs, "daemon.json", &auth) == nil && auth.Admin != "" && auth.Read != "" && auth.Admin != auth.Read && !existing.Initializing {
+				return nil
+			}
+			return errors.New("restore the original gateway authorization")
 		}
-		if errors.Is(e, os.ErrNotExist) {
+		if fresh {
 			defaults.InstallID = "seenzus-gateway-" + rand.Text()
+			defaults.Initializing = false
+			if reservation != "" {
+				defaults.InstallID, defaults.Initializing = reservation, true
+			}
 			if defaults.Language == "" {
 				defaults.Language = defaultLanguage()
 			} else if lang, ok := NormalizeLanguage(defaults.Language); ok {
@@ -344,7 +368,14 @@ func Init(root string, defaults Settings) error {
 		if auth.Read, e = Random(); e != nil {
 			return e
 		}
-		return WritePrivate(abs, "daemon.json", auth)
+		if e = WritePrivate(abs, "daemon.json", auth); e != nil || reservation == "" {
+			return e
+		}
+		if fresh {
+			existing = defaults
+		}
+		existing.Initializing = false
+		return atomicJSON(filepath.Join(abs, "config.json"), existing)
 	})
 }
 

@@ -153,7 +153,11 @@ func systemPlan(p *plan) error {
 		if p.Scope == "system" {
 			p.Mode = "service"
 		} else {
-			p.Mode = detectMode(p.Uninstall)
+			if p.Distribution != nil && !engine.IsDocker(p.Distribution.Backend) {
+				p.Mode = "task"
+			} else {
+				p.Mode = detectMode(p.Uninstall)
+			}
 		}
 	}
 	switch p.Mode {

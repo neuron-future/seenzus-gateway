@@ -28,6 +28,9 @@ func artifact(data string) Artifact {
 func TestArtifactSourcesAndCache(t *testing.T) {
 	a := artifact("verified")
 	dir := t.TempDir()
+	if err := config.RestrictDir(dir); err != nil {
+		t.Fatal(err)
+	}
 	var calls []string
 	tr := roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Cache-Control") != "no-cache, no-store" || r.Method != "GET" {
@@ -52,6 +55,9 @@ func TestArtifactSourcesAndCache(t *testing.T) {
 	}
 	if !slices.Equal(calls, a.Sources) {
 		t.Fatal("unexpected source order or cache miss")
+	}
+	if err := os.Chmod(filepath.Join(dir, a.SHA256), 0600); err != nil {
+		t.Fatal(err)
 	}
 	writeFixture(t, filepath.Join(dir, a.SHA256), "corrupt!")
 	for _, payload := range []string{"corrupt!", "verified-extra", "short", "redirect"} {
@@ -120,8 +126,12 @@ func (f *fakePlatform) Restore(ctx context.Context, root, prior string) error {
 	return ctx.Err()
 }
 
-func doctorReady(context.Context, string) (any, error) {
-	return map[string]any{"engine": map[string]any{"managed": true}, "pool": map[string]any{"ready": true}, "runtime_recovery_pending": false, "checks": map[string]any{"control_api": "ready", "engine_api": "ready", "recovery_mode": false, "safe_mode": false}}, nil
+func doctorReady(_ context.Context, root string) (any, error) {
+	cfg, _ := config.Load(root)
+	if cfg.Backend == "" {
+		cfg.Backend = "docker"
+	}
+	return map[string]any{"install_id": cfg.InstallID, "runtime_backend": cfg.Backend, "runtime_generation": cfg.Generation, "engine": map[string]any{"managed": true}, "pool": map[string]any{"ready": true}, "runtime_recovery_pending": false, "checks": map[string]any{"control_api": "ready", "engine_api": "ready", "recovery_mode": false, "safe_mode": false}}, nil
 }
 func distribution(f *fakePlatform, data string) *Distribution {
 	return &Distribution{Platform: f, Artifact: artifact(data), transport: roundTrip(func(*http.Request) (*http.Response, error) { return response(data), nil })}

@@ -28,6 +28,10 @@ func InstallPackage(ctx context.Context, opts installer.Options, desktop bool) (
 }
 
 func waitLocalDoctor(ctx context.Context, root string) (any, error) {
+	cfg, err := config.Load(root)
+	if err != nil {
+		return nil, err
+	}
 	ep, err := resolve(root, "local", true)
 	if err != nil {
 		return nil, err
@@ -44,7 +48,7 @@ func waitLocalDoctor(ctx context.Context, root string) (any, error) {
 		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
 		res, code := ep.request(probe, cmd, map[string]any{}, true)
 		cancel()
-		if code == 0 && installer.Ready(res.Data) {
+		if code == 0 && installer.ReadyFor(res.Data, cfg) {
 			return res.Data, nil
 		}
 		if code != 0 && code != 4 {
