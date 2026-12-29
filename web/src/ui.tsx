@@ -13,7 +13,7 @@ import {
   Sun,
   X,
 } from "lucide-preact";
-import { api, message, type Scope } from "./api";
+import { api, ApiError, message, type Scope } from "./api";
 
 export function Brand() {
   return (
@@ -102,7 +102,11 @@ export type OwnerState = {
   pending: boolean;
 };
 
-function OwnerForm({ state, done }: { state: OwnerState; done: (scope: Scope, claimed?: boolean) => void }) {
+function OwnerForm({ state, done, onOwner }: {
+  state: OwnerState;
+  done: (scope: Scope, claimed?: boolean) => void;
+  onOwner: (state: OwnerState) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const setup = state.phase !== "login";
@@ -136,6 +140,11 @@ function OwnerForm({ state, done }: { state: OwnerState; done: (scope: Scope, cl
         form.reset();
         done(result.scope, true);
       } catch (err) {
+          // A different gateway origin may already have completed enrollment.
+          if (setup && err instanceof ApiError && err.status === 401) {
+            const fresh = await api<OwnerState>("owner-state", {}).catch(() => null);
+            if (fresh && form.isConnected) onOwner(fresh);
+          }
         setError(message(err));
       } finally {
         setBusy(false);
@@ -171,10 +180,12 @@ function OwnerForm({ state, done }: { state: OwnerState; done: (scope: Scope, cl
 export function Login({
   done,
   owner,
+  onOwner,
   notice = "",
 }: {
   done: (scope: Scope, claimed?: boolean) => void;
   owner?: OwnerState;
+  onOwner: (state: OwnerState) => void;
   notice?: string;
 }) {
   const [busy, setBusy] = useState(false),
@@ -201,7 +212,7 @@ export function Login({
             {tr("在已配置此网关的终端运行", "On a terminal configured for this gateway, run")} <code>seenzus-gateway ui</code>{tr("，或让你的 Agent 生成一次性登录链接。", ", or ask your agent for a one-time sign-in link.")}
           </p>}
           <Notice text={notice} />
-          {owner && <OwnerForm state={owner} done={done} />}
+          {owner && <OwnerForm key={owner.phase} state={owner} done={done} onOwner={onOwner} />}
           {(!owner || owner.legacy) && <details class="token-login">
             <summary>{tr("使用网关访问令牌", "Use a gateway access token")}</summary>
             <form

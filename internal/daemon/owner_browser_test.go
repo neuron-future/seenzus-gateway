@@ -42,6 +42,7 @@ func TestOwnerChromium(t *testing.T) {
 		t.Fatal(e)
 	}
 	var sites []map[string]any
+	var localURL string
 	for i, origin := range []string{siteA, siteB, siteC} {
 		name := []string{"Alpha", "Bravo", "Charlie"}[i]
 		entity := "sensor." + strings.ToLower(name)
@@ -77,7 +78,18 @@ func TestOwnerChromium(t *testing.T) {
 			return app
 		}
 		var current atomic.Pointer[Server]
-		current.Store(newServer())
+		if i == 0 {
+			local := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				current.Load().serveClients(w, r)
+			}))
+			s.listen = local.Listener.Addr().String()
+			current.Store(newServer())
+			local.Start()
+			t.Cleanup(local.Close)
+			localURL = local.URL
+		} else {
+			current.Store(newServer())
+		}
 		u, _ := url.Parse(origin)
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -154,7 +166,7 @@ func TestOwnerChromium(t *testing.T) {
 		t.Cleanup(server.Close)
 		sites = append(sites, map[string]any{"origin": origin, "name": name, "code": code, "port": server.Listener.Addr().(*net.TCPAddr).Port})
 	}
-	data, e := json.Marshal(map[string]any{"ca": der, "sites": sites, "temp": t.TempDir()})
+	data, e := json.Marshal(map[string]any{"ca": der, "sites": sites, "localURL": localURL, "temp": t.TempDir()})
 	if e != nil {
 		t.Fatal(e)
 	}

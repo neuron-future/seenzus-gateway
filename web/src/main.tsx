@@ -62,6 +62,12 @@ function App() {
       try {
         return await api<{ scope: Scope }>("me", {}, ctrl.signal);
       } catch (e) {
+        if (e instanceof ApiError && e.status === 401 && state && state.phase !== "login") {
+          const fresh = await api<OwnerState>("owner-state", {}, ctrl.signal);
+          if (ctrl.signal.aborted) return { scope: null };
+          setOwner(fresh);
+          if (fresh.pending || fresh.phase === "login") return { scope: null };
+        }
         if (
           !(e instanceof ApiError) ||
           e.status !== 401 ||
@@ -86,7 +92,6 @@ function App() {
     return () => ctrl.abort();
   }, [attempt]);
   useEffect(() => {
-    const expired = () => setScope(null);
     const changed = () => {
       mayBootstrap.current = false;
       setScope(undefined);
@@ -100,11 +105,11 @@ function App() {
       retry((n) => n + 1);
     };
     window.addEventListener("hashchange", link);
-    window.addEventListener("seenzus-gateway:expired", expired);
+    window.addEventListener("seenzus-gateway:expired", changed);
     window.addEventListener("seenzus-gateway:session-changed", changed);
     return () => {
       window.removeEventListener("hashchange", link);
-      window.removeEventListener("seenzus-gateway:expired", expired);
+      window.removeEventListener("seenzus-gateway:expired", changed);
       window.removeEventListener("seenzus-gateway:session-changed", changed);
     };
   }, []);
@@ -120,6 +125,7 @@ function App() {
     return (
       <Login
         owner={owner}
+        onOwner={setOwner}
         notice={error}
         done={(v, claimed) => {
           if (claimed && owner) setOwner({ ...owner, pending: false, phase: "login", legacy: false });

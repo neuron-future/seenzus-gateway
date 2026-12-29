@@ -18,7 +18,7 @@ if (process.argv[2] !== "--driver") {
 const { DatabaseSync } = await import("node:sqlite");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-const { ca, sites, temp } = JSON.parse(input);
+const { ca, sites, localURL, temp } = JSON.parse(input);
 const endpoints = new Map(sites.map(s => [new URL(s.origin).host, s.port]));
 const proxy = createServer((_, res) => { res.writeHead(403); res.end(); });
 proxy.on("connect", (req, client, head) => {
@@ -42,9 +42,12 @@ for (const candidate of [process.env.SEENZUS_GATEWAY_CHROMIUM, "C:/Program Files
   if (await access(candidate).then(() => true, () => false)) { executablePath = candidate; break; }
 }
 const profile = path.join(temp, "profile");
+// Preserve a direct loopback socket for the local tab, with the proxy
+// handling the synthetic private IPs only.
+process.env.PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK = "1";
 const launch = () => chromium.launchPersistentContext(profile, {
   executablePath, headless: true, locale: "zh-CN", ignoreHTTPSErrors: false,
-  proxy: { server: "http://127.0.0.1:" + proxy.address().port },
+  proxy: { server: "http://127.0.0.1:" + proxy.address().port, bypass: new URL(localURL).host },
   args: ["--disable-background-networking", "--disable-component-update", "--disable-quic",
     "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1"],
 });
@@ -66,6 +69,7 @@ async function check(s) {
 }
 async function login(s, setup = false, remember = true) {
   const p = s.page;
+  await p.bringToFront();
   const form = p.locator(".owner-form");
   await form.waitFor();
   if (setup) {
@@ -99,7 +103,26 @@ try {
   console.log("Chromium", ctx.browser().version());
   await openTabs();
   const [a,b,c] = sites;
+  const stale = await ctx.newPage();
+  await stale.goto(localURL);
+  const staleForm = stale.locator(".owner-form");
+  await staleForm.locator("[name=code]").waitFor(wait);
+  const navigationCount = await stale.evaluate(() => performance.timeOrigin);
   for (const s of sites) await login(s,true);
+  // This tab cannot receive a storage event from the other origin.
+  await stale.bringToFront();
+  const candidate = randomBytes(18).toString("hex");
+  await staleForm.locator("[name=code]").fill("expired");
+  await staleForm.locator("[name=password]").fill(candidate);
+  await staleForm.locator("[name=confirm]").fill(candidate);
+  const rejected = stale.waitForResponse(r => r.url().endsWith("/owner-setup"));
+  await staleForm.locator("button").click();
+  assert.equal((await rejected).status(), 401);
+  await stale.getByRole("heading", {name:"登录网关"}).waitFor(wait);
+  assert.equal(await staleForm.locator("[name=code]").count(), 0);
+  assert.equal(await staleForm.locator("[name=password]").inputValue(), "");
+  assert.equal(await stale.evaluate(() => performance.timeOrigin), navigationCount);
+  await stale.close();
   const cookies = await ctx.cookies();
   assert.equal(new Set(cookies.map(x => x.name)).size,3);
   assert.ok(cookies.every(x => x.httpOnly && x.secure && x.sameSite === "Strict"));
@@ -124,8 +147,11 @@ try {
   await a.page.reload();
   await login(a);
   for (const s of [b,c]) { await s.page.reload(); await check(s); }
+  await c.page.bringToFront();
   await c.page.evaluate(() => fetch("/fixture/expire",{method:"POST"}).then(r => r.status));
-  await c.page.reload();
+  const freshState = c.page.waitForResponse(r => r.url().endsWith("/owner-state"), wait);
+  await c.page.locator(".device-row").click();
+  assert.equal((await freshState).status(), 200);
   await login(c, false, false);
   await c.page.reload();
   await check(c);
@@ -134,7 +160,7 @@ try {
   await openTabs();
   await c.page.locator(".owner-form").waitFor();
   for (const s of [a,b]) await check(s);
-  console.log("PASS: three origins, approved setup + migration, zh/en, local readings, logout, reopen, A restart, C expiry and session-only login");
+  console.log("PASS: three TLS origins, stale loopback form to login after 401, offline headless setup + migration, zh/en, local readings, logout, reopen, A restart, C expiry refresh and session-only login");
 } catch (e) {
   // Form values and protocol traces never enter test output.
   console.error(e.name, e.message.split("\n")[0].slice(0,160),
