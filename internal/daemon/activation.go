@@ -2,12 +2,10 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/catalog"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
-	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 type discoveryClient interface {
@@ -39,11 +37,8 @@ func flowImported(ctx context.Context, client discoveryClient, domain string, af
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	reply, err := client.WS(ctx, command, map[string]any{"domain": domain})
-	// Existing managed configurations keep their original helper. Only an
-	// explicit unsupported command after a full restart permits the legacy check.
-	if afterRestart && errors.Is(err, engine.ErrUnknownCommand) {
-		return flowAvailable(ctx, client, domain)
-	}
+	// A legacy or missing helper cannot prove that importing the flow worked.
+	// The handler list alone only proves that a manifest was discovered.
 	result, _ := reply.(map[string]any)
 	return err == nil && result["domain"] == domain && result["ready"] == true &&
 		result["flow_imported"] == true && flowAvailable(ctx, client, domain)
@@ -74,7 +69,7 @@ func activatePublished(ctx context.Context, a catalog.Activation, client discove
 		}
 	}
 	if a.ConfigFlow && !flowImported(ctx, client, a.Domain, true) {
-		return config.NewError(4, "activation_pending", "The installed configuration flow is still unavailable after engine restart.")
+		return config.NewError(4, "activation_pending", "Integration not activated. Could not verify configuration flow import and registration after restart. Check the discovery helper and integration dependencies before retrying.")
 	}
 	return nil
 }

@@ -88,9 +88,13 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		restart, change bool
+		legacy          bool
 	}{
-		{"probe changed", false, true}, {"restart and resync changed", true, true},
-		{"probe clean", false, false}, {"restart and resync clean", true, false},
+		{name: "probe changed", change: true},
+		{name: "restart and resync changed", restart: true, change: true},
+		{name: "probe clean"},
+		{name: "restart and resync clean", restart: true},
+		{name: "legacy loader then missing dependency", restart: true, legacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -120,6 +124,8 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 			if !tc.restart {
 				f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": true}
 				f.onREST = complete
+			} else if tc.legacy {
+				f.response = map[string]any{"domain": domain, "ready": true}
 			}
 			restarted := false
 			c.Activate = func(a catalog.Activation) error {
@@ -129,7 +135,11 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 				return activatePublished(a.Context, a, f, func(context.Context) error {
 					restarted = true
 					f.restarted = true
-					f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": true}
+					if tc.legacy && a.FirstInstall {
+						f.wsErr = engine.ErrUnknownCommand
+					} else if !tc.legacy {
+						f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": true}
+					}
 					complete()
 					return nil
 				})
@@ -139,6 +149,22 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 				t.Fatal("engine lock not released")
 			}
 			s.client.ServiceMu.Unlock()
+			if tc.legacy {
+				// REST always advertises the domain. Neither an unsupported
+				// command nor an upgraded helper's failed import consumes pending.
+				for attempt := range 2 {
+					pending, statErr := catalog.ActivationPending(root, domain)
+					var fault *config.Fault
+					if result != nil || !errors.As(err, &fault) || fault.Code != "activation_pending" ||
+						!pending || statErr != nil || !restarted || f.rest != 0 || f.ws != 2+attempt {
+						t.Fatalf("attempt %d: pending=%v (%v), WS %d REST %d: %v", attempt, pending, statErr, f.ws, f.rest, err)
+					}
+					f.wsErr = nil
+					f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": attempt == 1}
+					restarted = false
+					result, err = c.Do(t.Context(), "install", args)
+				}
+			}
 			wantWS, wantREST := 1, 1
 			if tc.restart {
 				if tc.change {
@@ -146,6 +172,9 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 				} else {
 					wantWS = 2
 				}
+			}
+			if tc.legacy {
+				wantWS = 4
 			}
 			if f.ws != wantWS || f.rest != wantREST || restarted != tc.restart || request.Err() == nil {
 				t.Fatalf("unexpected activation path: WS %d REST %d restart %v err %v", f.ws, f.rest, restarted, err)
@@ -176,7 +205,8 @@ func TestDiscoverOrRestart(t *testing.T) {
 	}{
 		{name: "new", response: ready, wantWS: 1, wantREST: 1},
 		{name: "manifest only", response: legacy, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1},
-		{name: "legacy helper", response: legacy, afterErr: engine.ErrUnknownCommand, wantWS: 2, wantREST: 1, wantRestart: 1},
+		{name: "legacy helper", response: legacy, afterErr: engine.ErrUnknownCommand, wantWS: 2, wantRestart: 1, wantErr: true},
+		{name: "manifest only after restart", response: legacy, after: legacy, wantWS: 2, wantRestart: 1, wantErr: true},
 		{name: "cold import fixed by restart", response: failed, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1},
 		{name: "missing dependency after restart", response: failed, after: failed, wantWS: 2, wantRestart: 1, wantErr: true},
 		{name: "transport failure after restart", afterErr: errors.New("timeout"), wantWS: 2, wantRestart: 1, wantErr: true},
