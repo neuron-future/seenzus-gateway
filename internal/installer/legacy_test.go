@@ -62,6 +62,9 @@ func init() {
 		json.NewEncoder(os.Stdout).Encode(info)
 	case args[0] == "ps" && slices.Contains(args, "label=com.docker.compose.service=seenzus-gateway-engine") && slices.Contains(args, "label=com.docker.compose.project="+os.Getenv("GATEWAY_TEST_PROJECT")):
 		if os.Getenv("GATEWAY_STOPPED") == "" {
+			if marker := os.Getenv("GATEWAY_RETAIN_CHECK"); marker != "" && os.WriteFile(marker, []byte("running"), 0600) != nil {
+				os.Exit(11)
+			}
 			fmt.Println(strings.Repeat("f", 64))
 		}
 	case args[0] == "container" && args[len(args)-1] == strings.Repeat("f", 64):
@@ -123,7 +126,7 @@ func TestSignedPersonalRetainedRoot(t *testing.T) {
 		t.Skip("personal fixture requires non-elevated Docker lookup; never run a system Docker binary")
 	}
 	for _, eol := range []string{"lf", "crlf"} {
-		t.Run(eol, func(t *testing.T) { retainedRoot(t, eol) })
+		t.Run(eol, func(t *testing.T) { retainedRoot(t, eol, false) })
 	}
 }
 func fixtureDocker(t *testing.T, sandboxDir string) {
@@ -145,7 +148,7 @@ func fixtureDocker(t *testing.T, sandboxDir string) {
 	}
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 }
-func retainedRoot(t *testing.T, eol string) {
+func retainedRoot(t *testing.T, eol string, replay bool) {
 	p := sandbox(t)
 	p.NoHosts = true
 	fixtureDocker(t, p.Sandbox)
@@ -230,6 +233,11 @@ func retainedRoot(t *testing.T, eol string) {
 	run(preview, false)
 	id := "sha256:" + strings.Repeat("b", 64)
 	t.Setenv("SEENZUS_GATEWAY_RETAIN_LOCAL_ID", id)
+	if replay {
+		run(preview, true)
+		retainedRetry(t, p)
+		return
+	}
 	for _, reason := range []string{"missing", "denied"} {
 		t.Setenv("GATEWAY_TARGET_ERROR", reason)
 		run(preview, false)

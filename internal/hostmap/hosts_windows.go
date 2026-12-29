@@ -70,8 +70,8 @@ func update(ctx context.Context, remove bool, guard BeforeReplace) (string, erro
 //go:embed helper.ps1
 var helper string
 
-func helperCommand(raw, next []byte, remove bool) string {
-	return fmt.Sprintf("$before='%x';$after='%x';$remove=$%t;\n", sha256.Sum256(raw), sha256.Sum256(next), remove) + helper
+func (l *writeLease) helperCommand(raw, next []byte, remove bool) string {
+	return fmt.Sprintf("$lease='%s';", l.id) + fmt.Sprintf("$before='%x';$after='%x';$remove=$%t;\n", sha256.Sum256(raw), sha256.Sum256(next), remove) + helper
 }
 
 type shellExecuteInfo struct {
@@ -128,7 +128,12 @@ func system(ctx context.Context, remove bool, guard BeforeReplace) (string, erro
 	verb, _ := windows.UTF16PtrFromString("runas")
 	file, _ := windows.UTF16PtrFromString(exe)
 	dir, _ := windows.UTF16PtrFromString(sys)
-	script := helperCommand(raw, next, remove)
+	lease, err := newWriteLease()
+	if err != nil {
+		return "", err
+	}
+	defer lease.close()
+	script := lease.helperCommand(raw, next, remove)
 	if check != nil {
 		script = check.directive() + script
 	}
@@ -139,7 +144,7 @@ func system(ctx context.Context, remove bool, guard BeforeReplace) (string, erro
 	// SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI.
 	info := shellExecuteInfo{Mask: 0x40 | 0x100 | 0x400, Verb: verb, File: file, Parameters: args, Directory: dir}
 	info.Size = uint32(unsafe.Sizeof(info))
-	if err = guard.check(raw, next); err != nil {
+	if err = guard.check(raw, next, lease.id); err != nil {
 		return "", err
 	}
 	ok, _, err := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
@@ -155,7 +160,7 @@ func system(ctx context.Context, remove bool, guard BeforeReplace) (string, erro
 	}
 	wait, err := windows.WaitForSingleObject(info.Process, 30000)
 	if err != nil || wait != windows.WAIT_OBJECT_0 {
-		return "", errors.New("hosts update timed out")
+		return "", errors.Join(errors.New("hosts update timed out"), Revoke(lease.id))
 	}
 	var code uint32
 	if err = windows.GetExitCodeProcess(info.Process, &code); err != nil {

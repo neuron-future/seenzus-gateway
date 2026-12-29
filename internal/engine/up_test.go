@@ -26,8 +26,28 @@ func TestMain(m *testing.M) {
 		if slices.Equal(args, []string{"version", "--format", "{{.Server.Version}}"}) || slices.Equal(args, []string{"compose", "version"}) {
 			return
 		}
+		marker := filepath.Join(dir, "engine-running")
+		if args[0] == "ps" && slices.Contains(args, "label=com.docker.compose.project="+project) {
+			fmt.Println("mosquitto|false|running")
+			if _, err := os.Stat(marker); err == nil {
+				fmt.Println("seenzus-gateway-engine|false|running")
+			}
+			return
+		}
 		if len(args) < 4 || !slices.Equal(args[:3], []string{"compose", "--project-name", project}) || os.Getenv("SEENZUS_GATEWAY_PORT") != "18124" || os.Getenv("SEENZUS_GATEWAY_MQTT_PORT") != "1884" {
 			os.Exit(2)
+		}
+		if slices.Equal(args[len(args)-2:], []string{"stop", "seenzus-gateway-engine"}) {
+			if os.Remove(marker) != nil {
+				os.Exit(4)
+			}
+			return
+		}
+		if slices.Equal(args[len(args)-4:], []string{"up", "--detach", "--no-deps", "seenzus-gateway-engine"}) {
+			if os.WriteFile(marker, nil, 0600) != nil {
+				os.Exit(5)
+			}
+			return
 		}
 		for _, tail := range [][]string{{"restart", "--no-deps", "seenzus-gateway-engine"}, {"down", "--remove-orphans"}, {"ps", "--status", "running", "-q", "seenzus-gateway-engine"}} {
 			if len(args) >= len(tail) && slices.Equal(args[len(args)-len(tail):], tail) {
@@ -199,7 +219,27 @@ func TestDockerRuntimeLifecycle(t *testing.T) {
 	if e := rt.Stop(t.Context()); e != nil {
 		t.Fatal(e)
 	}
+	prior, err := engine.CaptureRuntime(t.Context(), rt)
+	if err != nil || prior.Running || !slices.Equal(prior.Services, []string{"mosquitto"}) {
+		t.Fatal("stopped engine and companion", err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "engine-running"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	active, err := engine.CaptureRuntime(t.Context(), rt)
+	if err != nil || !active.Running {
+		t.Fatal("running engine", err)
+	}
+	if err = prior.RestoreRuntime(t.Context(), rt); err != nil {
+		t.Fatal("stop trial without removing companion", err)
+	}
+	if err = active.RestoreRuntime(t.Context(), rt); err != nil {
+		t.Fatal("restore running engine", err)
+	}
 	other := engine.New(t.TempDir(), dir, 18124, 1884)
+	if err = prior.RestoreRuntime(t.Context(), engine.Docker(other)); err == nil {
+		t.Fatal("cross-gateway rollback")
+	}
 	if e := engine.Docker(other).Restart(t.Context()); e == nil {
 		t.Fatal("cross-gateway restart")
 	}

@@ -25,14 +25,14 @@ func Apply(ctx context.Context, sandbox string, remove bool) (string, error) {
 }
 
 // BeforeReplace runs after deciding an edit is necessary and before the
-// compare-and-replace. Expose only fingerprints, never arbitrary hosts data.
-type BeforeReplace func(before, after string) error
+// compare-and-replace. Expose only fingerprints and the optional Windows lease ID.
+type BeforeReplace func(before, after, lease string) error
 
-func (guard BeforeReplace) check(raw, next []byte) error {
+func (guard BeforeReplace) check(raw, next []byte, lease string) error {
 	if guard == nil {
 		return nil
 	}
-	return guard(fmt.Sprintf("%x", sha256.Sum256(raw)), fmt.Sprintf("%x", sha256.Sum256(next)))
+	return guard(fmt.Sprintf("%x", sha256.Sum256(raw)), fmt.Sprintf("%x", sha256.Sum256(next)), lease)
 }
 func ApplyGuarded(ctx context.Context, sandbox string, remove bool, guard BeforeReplace) (string, error) {
 	if sandbox == "" {
@@ -147,7 +147,7 @@ func edit(ctx context.Context, path string, remove bool, clear func(context.Cont
 	if e != nil {
 		return "", e
 	}
-	if e = guard.check(raw, next); e != nil {
+	if e = guard.check(raw, next, ""); e != nil {
 		return "", e
 	}
 	current, e := os.Lstat(path)

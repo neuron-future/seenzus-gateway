@@ -30,6 +30,7 @@ type Options struct {
 	Distribution                               *Distribution
 	Doctor                                     Doctor
 	OpenWeb                                    func(string) error
+	sandboxRuntime                             engine.Runtime
 }
 
 type plan struct {
@@ -198,6 +199,51 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.Mode == "service" {
 		report["autostart"] = "SeenzusGateway"
 	}
+	// A stopped retained container or a provisional receipt may be the
+	// result of the interrupted trial itself. Replay under the install lock
+	// before deriving the backend, retention identity or live image checks.
+	if !p.DryRun {
+		if !p.Yes {
+			return nil, config.NewError(3, "confirmation_required", "Review --dry-run and pass --yes to apply changes.")
+		}
+		// Check ancestors before even creating bin or opening the receipt lock.
+		// Revalidate under the lock below before consuming existing state.
+		if p.Mode == "service" {
+			if err = config.ValidateSystemData(p.data); err != nil {
+				return nil, err
+			}
+		}
+		if p.Uninstall && !p.PurgeData {
+			if _, err = os.Stat(filepath.Dir(p.binary)); errors.Is(err, os.ErrNotExist) && !p.PurgeData {
+				return report, nil
+			}
+		} else if err = os.MkdirAll(filepath.Dir(p.binary), 0755); err != nil {
+			return nil, err
+		}
+		lock := flock.New(p.state + ".lock")
+		locked, err := lock.TryLock()
+		if err != nil || !locked {
+			return nil, config.NewError(4, "install_busy", "Cannot lock this installation. Check permissions and concurrent installs.")
+		}
+		// Keep the empty lock file so a concurrent installer cannot acquire a
+		// different inode between Unlock and Remove.
+		defer lock.Unlock()
+		if p.Scope == "system" {
+			if err = config.ValidateSystemData(p.data); err != nil {
+				return nil, err
+			}
+		}
+		// Recovery must precede loading the receipt: an interrupted install may
+		// have published a provisional or final receipt for an uncommitted host.
+		if err = p.recoverInstall(ctx); err != nil {
+			return nil, err
+		}
+
+	} else if state, e := p.checkpoint(); e != nil {
+		return nil, e
+	} else if state.Host != nil || state.Changes != nil {
+		return nil, bad("Resume the interrupted installation before previewing another operation.")
+	}
 	cfg, loadErr := config.Load(p.data)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 		return nil, loadErr
@@ -264,41 +310,6 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	}
 	if p.DryRun {
 		return report, nil
-	}
-	if !p.Yes {
-		return nil, config.NewError(3, "confirmation_required", "Review --dry-run and pass --yes to apply changes.")
-	}
-	// Check ancestors before even creating bin or opening the receipt lock.
-	// Revalidate under the lock below before consuming existing state.
-	if p.Mode == "service" {
-		if err = config.ValidateSystemData(p.data); err != nil {
-			return nil, err
-		}
-	}
-	if p.Uninstall && !p.PurgeData {
-		if _, err = os.Stat(filepath.Dir(p.binary)); errors.Is(err, os.ErrNotExist) && !p.PurgeData {
-			return report, nil
-		}
-	} else if err = os.MkdirAll(filepath.Dir(p.binary), 0755); err != nil {
-		return nil, err
-	}
-	lock := flock.New(p.state + ".lock")
-	locked, err := lock.TryLock()
-	if err != nil || !locked {
-		return nil, config.NewError(4, "install_busy", "Cannot lock this installation. Check permissions and concurrent installs.")
-	}
-	// Keep the empty lock file so a concurrent installer cannot acquire a
-	// different inode between Unlock and Remove.
-	defer lock.Unlock()
-	if p.Scope == "system" {
-		if err = config.ValidateSystemData(p.data); err != nil {
-			return nil, err
-		}
-	}
-	// Recovery must precede loading the receipt: an interrupted install may
-	// have published a provisional or final receipt for an uncommitted host.
-	if err = p.recoverInstall(ctx); err != nil {
-		return nil, err
 	}
 	if p.Mode != "service" && updater.HasPending(p.data) {
 		if _, installed, loadErr := p.load(); loadErr != nil || !installed {
@@ -496,6 +507,19 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		return bad("Installation registration already exists.")
 	}
 	prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
+	if p.tx.switchRuntime == nil {
+		backend, e := p.hostRuntime(expected)
+		if e != nil {
+			return e
+		}
+		if backend != nil {
+			prior.Engine, e = engine.CaptureRuntime(ctx, backend)
+			if e != nil {
+				return e
+			}
+			prior.EnginePort, prior.BrokerPort = expected.EnginePort, expected.BrokerPort
+		}
+	}
 	journal := p.tx.state
 	if expected.InstallID == "" || journal.Identity != "" && expected.InstallID != journal.Identity {
 		return bad("Gateway changed before activation.")
@@ -558,7 +582,8 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		}
 	}
 	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {
-		result, e := hostmap.ApplyGuarded(ctx, p.Sandbox, false, func(before, after string) error {
+		result, e := hostmap.ApplyGuarded(ctx, p.Sandbox, false, func(before, after, lease string) error {
+			journal.Changes.HostsLease = lease
 			journal.Changes.Hosts = &fingerprints{Before: before, After: after}
 			return p.tx.save()
 		})

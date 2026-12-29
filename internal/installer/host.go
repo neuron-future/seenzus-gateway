@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 // Snapshot before the first stop, registration or change to Desired. Runtime
@@ -16,6 +18,41 @@ type hostState struct {
 	Registered, Running, Enabled bool
 	Desired                      bool
 	Backend, Generation          string
+	Engine                       *engine.RuntimeState `json:",omitempty"`
+	EnginePort, BrokerPort       int                  `json:",omitempty"`
+}
+
+func (p plan) hostRuntime(cfg config.Settings) (engine.Runtime, error) {
+	if p.Sandbox != "" {
+		return p.sandboxRuntime, nil
+	}
+	return engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort), cfg.Backend)
+}
+
+func (p plan) restoreEngine(ctx context.Context, id string, prior hostState) error {
+	// Wait until the daemon has finished its startup/shutdown work, even
+	// for service managers whose stop command can return early.
+	lock := flock.New(filepath.Join(p.data, ".daemon.lock"))
+	ok, err := lock.TryLockContext(ctx, 100*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return bad("Gateway is still shutting down.")
+	}
+	defer lock.Unlock()
+	cfg, err := config.Load(p.data)
+	if err != nil || cfg.InstallID != id || cfg.Backend != prior.Backend || cfg.Generation != prior.Generation || cfg.EnginePort != prior.EnginePort || cfg.BrokerPort != prior.BrokerPort {
+		return bad("Gateway changed before engine rollback.")
+	}
+	backend, err := p.hostRuntime(cfg)
+	if err != nil {
+		return err
+	}
+	if backend == nil {
+		return bad("Runtime unavailable for rollback.")
+	}
+	return prior.Engine.RestoreRuntime(ctx, backend)
 }
 
 func (p plan) hostState(ctx context.Context) (hostState, error) {

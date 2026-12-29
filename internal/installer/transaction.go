@@ -26,6 +26,7 @@ type hostChanges struct {
 	Files       map[string]*fileChange
 	Path, Hosts *fingerprints
 	MissingPath bool
+	HostsLease  string `json:",omitempty"`
 }
 
 type transaction struct {
@@ -139,6 +140,11 @@ func (p plan) saveCheckpoint(state *checkpoint) error {
 func (p plan) restoreInstall(ctx context.Context, state *checkpoint) error {
 	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
+	if state.Changes != nil {
+		if err := hostmap.Revoke(state.Changes.HostsLease); err != nil {
+			return err
+		}
+	}
 	if state.Phase == "staging" {
 		// The initial settings may have been published just before power loss.
 		// Finish only our own reserved identity before retiring the intent.
@@ -166,6 +172,8 @@ func (p plan) restoreInstall(ctx context.Context, state *checkpoint) error {
 				return bad("Resume the original runtime package first.")
 			}
 			restore = func(c context.Context) error { return bundle.Platform.Restore(c, p.data, state.Active) }
+		} else if state.Host.Engine != nil {
+			restore = func(c context.Context) error { return p.restoreEngine(c, state.Identity, *state.Host) }
 		}
 		if err := p.restoreHost(recovery, state.Identity, *state.Host, restore); err != nil {
 			return err
@@ -181,11 +189,12 @@ func (p plan) restoreInstall(ctx context.Context, state *checkpoint) error {
 	}
 	if changes := state.Changes; changes != nil {
 		if hosts := changes.Hosts; hosts != nil {
-			_, err := hostmap.ApplyGuarded(recovery, p.Sandbox, true, func(before, after string) error {
+			_, err := hostmap.ApplyGuarded(recovery, p.Sandbox, true, func(before, after, lease string) error {
 				if before != hosts.After || after != hosts.Before {
 					return bad("Hosts file changed during installation.")
 				}
-				return nil
+				changes.HostsLease = lease
+				return p.saveCheckpoint(state)
 			})
 			if err != nil {
 				return err
