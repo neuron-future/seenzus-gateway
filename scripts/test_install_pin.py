@@ -30,6 +30,7 @@ class InstallerPins(unittest.TestCase):
         # Replace every external probe. Each failed attempt costs ten seconds plus sleep.
         script = """set -eu
 now=1000
+dashboard=http://127.0.0.1:19445/
 date() { echo "$now"; }
 curl() { echo '<title>seenzus-gateway'; }
 binary=probe
@@ -39,6 +40,45 @@ sleep() { now=$((now+$1)); }
         result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
                                 capture_output=True, check=True, timeout=10)
         self.assertIn(int(result.stdout), range(1230, 1241))
+
+    def test_installed_dashboard_address(self):
+        source = Path(__file__).with_name("install.sh").read_text("utf-8")
+        tail = source[source.index('    report=$("$binary" install'):]
+        bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
+        script = """set -eu
+scope=user
+client=
+dry=
+binary=probe
+fail() { echo "$*" >&2; exit 1; }
+probe() {
+    if [ "$1" = install ]; then
+        printf '{"ok":true,"data":{"dashboard_url":"%s","gateway_name":"fixture"}}\\n' "$FIXTURE_URL"
+    else
+        [ "$*" = "doctor --target local --require-ready --json" ]
+    fi
+}
+curl() {
+    for url do :; done
+    echo "probe=$url" >&3
+    echo '<title>seenzus-gateway'
+}
+sleep() { exit 2; }
+exec 3>&1
+if true; then
+""" + tail
+        for url in ("http://127.0.0.1:19445", "https://[::1]:9901", "http://localhost:17000",
+                    "http://outside.invalid:9792"):
+            run = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                                 env=dict(os.environ, FIXTURE_URL=url, SEENZUS_GATEWAY_LISTEN="127.0.0.1:5555"),
+                                 text=True, capture_output=True, timeout=10)
+            if "outside" in url:
+                self.assertNotEqual(run.returncode, 0)
+                self.assertNotIn("probe=", run.stdout)
+            else:
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("probe=" + url + "/", run.stdout)
+                self.assertIn("ready at " + url + "/", run.stdout)
 
     def test_resolvers(self):
         root = Path(__file__).resolve().parent

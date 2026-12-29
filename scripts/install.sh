@@ -145,14 +145,25 @@ if [ -z "$dry" ] && [ -z "$pinned" ]; then
     fi
     docker image inspect "$engine" --format '{{.Id}}' >/dev/null
 fi
-"$binary" install --scope "$scope" --yes $dry
-if [ -z "$dry" ]; then
+if [ -n "$dry" ]; then
+    "$binary" install --scope "$scope" --yes "$dry"
+else
+    # Use the persisted endpoint in the install result. The caller's environment
+    # may specify a different port when an existing installation is retained.
+    report=$("$binary" install --scope "$scope" --yes --json) || {
+        result=$?
+        printf '%s\n' "$report" >&2
+        exit "$result"
+    }
+    printf '%s\n' "$report"
+    dashboard=$(printf '%s\n' "$report" | sed -nE 's@^.*"dashboard_url":"(https?://(127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|localhost|\[::1\]):[0-9]{1,5})".*$@\1/@p')
+    [ -n "$dashboard" ] || fail "Installation finished without a loopback dashboard URL. Check local status before registering clients."
     if [ "$scope" = system ]; then export SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway; fi
     ready=
     # Reserve the final ten seconds for the bounded page and doctor probes.
     deadline=$(( $(date +%s) + 240 ))
     while [ "$(( $(date +%s) + 10 ))" -le "$deadline" ]; do
-        if curl -q --noproxy '*' --max-time 4 -fsS http://127.0.0.1:9792/ 2>/dev/null | grep -q '<title>seenzus-gateway' &&
+        if curl -q --noproxy '*' --max-time 4 -fsS "$dashboard" 2>/dev/null | grep -q '<title>seenzus-gateway' &&
            "$binary" doctor --target local --require-ready --json >/dev/null; then
             [ "$(date +%s)" -lt "$deadline" ] || break
             ready=1
@@ -167,7 +178,7 @@ if [ -n "$client" ]; then
     "$binary" agent install --client "$client" --yes $mode $dry
 fi
 if [ -z "$dry" ]; then
-    printf 'seenzus-gateway ready at http://127.0.0.1:9792/\n'
+    printf 'seenzus-gateway ready at %s\n' "$dashboard"
     printf 'For a local password, run seenzus-gateway owner-code in a trusted terminal using the installed data directory. Check the gateway name and LAN URL with seenzus-gateway status --target local.\n'
     if [ -n "$client" ]; then printf 'MCP and skill installed for %s. Restart the client.\n' "$client"; fi
     printf 'Uninstall with scripts/uninstall.sh --yes --scope %s and the same --client selection.\n' "$scope"
