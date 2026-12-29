@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+const (
+	maxCatalogBytes     = 4 << 20
+	catalogTooLarge     = "catalog_frame_too_large"
+	catalogRejectedSize = "catalog_http_413"
+)
+
 type catalogMember struct {
 	DeviceID   string `json:"deviceId"`
 	InstanceID string `json:"instanceId"`
@@ -56,6 +62,10 @@ func statusBody(bridge string) []byte {
 // Do not use the unbind client or its credentials. The saved pairing API
 // has already been checked against the local HTTPS origin policy.
 func catalogPost(ctx context.Context, r removalCredential, raw []byte) (int, object) {
+	// Also fence requests recovered from older versions.
+	if len(raw) > maxCatalogBytes {
+		return http.StatusRequestEntityTooLarge, nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.API+"/mote/catalog-removal/v1", bytes.NewReader(raw))
 	if err != nil {
 		return 0, nil

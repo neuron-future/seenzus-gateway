@@ -39,7 +39,7 @@ func (c *Connector) catalogLoop(ctx context.Context) {
 }
 
 func stopCatalog(code int) bool {
-	return code == 400 || code == 401 || code == 403 || code == 409
+	return code == 400 || code == 401 || code == 403 || code == 409 || code == 413
 }
 
 // Caller holds life on entry and return. Never apply a response to another
@@ -47,11 +47,14 @@ func stopCatalog(code int) bool {
 func (c *Connector) catalogRequest(ctx context.Context, b Binding, raw []byte) (bindingRecord, int, object, error) {
 	req, cancel := context.WithCancel(ctx)
 	c.catalogCancel = cancel
+	c.catalogDone = make(chan struct{})
 	c.life.Unlock()
 	code, o := catalogPost(req, b.CatalogRemoval, raw)
 	c.life.Lock()
 	cancel()
 	c.catalogCancel = nil
+	close(c.catalogDone)
+	c.catalogDone = nil
 	rec, err := readRecordFile(c.root)
 	if ctx.Err() != nil || err != nil || rec.BindingID != b.BindingID || rec.BridgeID != b.BridgeID ||
 		rec.CatalogRemoval != b.CatalogRemoval || !c.removalAuthorized(rec.Binding) {
@@ -60,17 +63,38 @@ func (c *Connector) catalogRequest(ctx context.Context, b Binding, raw []byte) (
 	return rec, code, o, nil
 }
 
-func (c *Connector) haltCatalog(rec bindingRecord) {
+type catalogStop struct {
+	binding, epoch string
+	code           int
+}
+
+func (c *Connector) haltCatalog(rec bindingRecord, code int) {
 	c.catalogEpoch = ""
 	if rec.Catalog != nil {
 		rec.Catalog.Stopped = true
-		_ = c.publishBinding(rec)
+		if code == 413 {
+			rec.Catalog.Reason = catalogRejectedSize
+		}
+		// A failed private write must not turn a permanent rejection into
+		// a transient transport error. Retry only the local stop marker.
+		if c.publishBinding(rec) != nil {
+			c.catalogStop = &catalogStop{rec.BindingID, rec.Catalog.Epoch, code}
+		} else {
+			c.catalogStop = nil
+		}
 	}
 }
 
 func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 	c.life.Lock()
 	defer c.life.Unlock()
+	if c.flowWrites != 0 || c.catalogDone != nil {
+		return false, false
+	}
+	return c.catalogRoundLocked(ctx, false)
+}
+
+func (c *Connector) catalogRoundLocked(ctx context.Context, cancelOnly bool) (again, retry bool) {
 	b, err := c.load()
 	if err != nil || ctx.Err() != nil || !c.removalAuthorized(b) || b.BindingID == "" {
 		c.catalogEpoch = ""
@@ -84,7 +108,10 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 		return false, true
 	}
 	if stopCatalog(code) {
-		c.haltCatalog(rec)
+		c.haltCatalog(rec, code)
+		return false, false
+	}
+	if c.flowWrites != 0 && !cancelOnly {
 		return false, false
 	}
 	epoch, next, ok := readCatalogStatus(reply, b.BridgeID)
@@ -97,8 +124,11 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 		c.catalogEpoch = ""
 		if l != nil || len(rec.Removals) != 0 {
 			rec.Catalog, rec.Removals = nil, nil
-			return false, c.publishBinding(rec) != nil
+			if c.publishBinding(rec) != nil {
+				return false, true
+			}
 		}
+		c.catalogStop = nil
 		c.projectCatalog(rec)
 		return false, false
 	}
@@ -110,17 +140,28 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 			return false, true
 		}
 	}
+	if stop := c.catalogStop; stop != nil {
+		if stop.binding == b.BindingID && stop.epoch == epoch {
+			c.haltCatalog(rec, stop.code)
+			return false, false
+		}
+		c.catalogStop = nil
+	}
 	if l.Stopped {
 		c.catalogEpoch = ""
+		c.projectCatalog(rec)
 		return false, false
 	}
 	// S+1 can mean a lost ACK. It never settles S. Recover only by
 	// replaying the exact same bytes or querying through cancellation.
 	if next != l.Next && (l.Flight == nil || next != l.Next+1) {
-		c.haltCatalog(rec)
+		c.haltCatalog(rec, 0)
 		return false, false
 	}
 	c.catalogEpoch = epoch
+	if cancelOnly && (l.Flight == nil || !l.Flight.Cancel) {
+		return false, false
+	}
 	snap, _ := c.pool.View()
 	if snap.Ready && snap.Owners != nil {
 		if c.pruneRemovals(&rec, snap.Owners) != nil {
@@ -128,7 +169,14 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 		}
 	}
 	if l.Flight == nil {
+		previous := l.Reason
+		if snap.Ready && snap.Owners != nil {
+			l.Reason = ""
+		}
 		if !rec.planFrame(snap, uuid) {
+			if l.Reason != previous {
+				return false, c.publishBinding(rec) != nil
+			}
 			c.projectCatalog(rec)
 			return false, false
 		}
@@ -138,7 +186,7 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 	}
 	f, valid := l.decode()
 	if !valid {
-		c.haltCatalog(rec)
+		c.haltCatalog(rec, 0)
 		return false, false
 	}
 	if c.syncBindingRecord() != nil {
@@ -163,7 +211,7 @@ func (c *Connector) catalogRound(ctx context.Context) (again, retry bool) {
 		return false, true
 	}
 	if stopCatalog(code) {
-		c.haltCatalog(rec)
+		c.haltCatalog(rec, code)
 		return false, false
 	}
 	if code != 200 || !rec.settle(f, x.Digest, reply) {

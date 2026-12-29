@@ -20,7 +20,7 @@ func WithRemoteCreate(ctx context.Context, detach func()) context.Context {
 // A cancelled POST can still have created a flow. Give just this request a
 // short grace period to receive its ID, without holding the session, daemon
 // or flow lock. The normal HTTP client timeout still bounds an active POST.
-func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, body map[string]any, retiring map[string]bool, detach func()) (any, error) {
+func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, body map[string]any, retiring map[string]bool, detach, release func()) (any, error) {
 	type reply struct {
 		value any
 		err   error
@@ -28,6 +28,7 @@ func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, bod
 	result := make(chan reply, 1)
 	post, stop := context.WithCancel(context.Background())
 	go func() {
+		defer release()
 		if err := ctx.Err(); err != nil {
 			result <- reply{err: err}
 			return

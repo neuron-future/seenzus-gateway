@@ -10,6 +10,8 @@ import (
 type catalogProjection struct {
 	binding string
 	ids     map[string]string
+	blocked map[string]bool
+	reason  string
 }
 
 // Called under life only after a durable write or a startup barrier. The
@@ -17,7 +19,8 @@ type catalogProjection struct {
 func (c *Connector) projectCatalog(rec bindingRecord) {
 	var next *catalogProjection
 	if l := rec.Catalog; l.current(rec.Binding) {
-		next = &catalogProjection{binding: rec.BindingID, ids: map[string]string{}}
+		next = &catalogProjection{binding: rec.BindingID, ids: map[string]string{}, blocked: map[string]bool{}, reason: l.Reason}
+		maps.Copy(next.blocked, l.Protected)
 		for _, m := range l.Members {
 			if l.Instances[m.DeviceID] == m.InstanceID {
 				next.ids[m.DeviceID] = m.InstanceID
@@ -26,13 +29,13 @@ func (c *Connector) projectCatalog(rec bindingRecord) {
 		for _, e := range rec.Removals {
 			if e.State == readyToSend {
 				for _, id := range e.DeviceIDs {
-					delete(next.ids, id)
+					next.blocked[id] = true
 				}
 			}
 		}
 	}
 	old := c.catalogView.Load()
-	if old == nil && next == nil || old != nil && next != nil && old.binding == next.binding && maps.Equal(old.ids, next.ids) {
+	if old == nil && next == nil || old != nil && next != nil && old.binding == next.binding && old.reason == next.reason && maps.Equal(old.ids, next.ids) && maps.Equal(old.blocked, next.blocked) {
 		return
 	}
 	c.catalogView.Store(next)
@@ -64,13 +67,17 @@ func (p projectedPool) View() (pool.Snapshot, <-chan struct{}) {
 	}
 	devices := make([]pool.Device, 0, len(v.Devices))
 	for _, d := range v.Devices {
-		d.InstanceID = view.ids[d.ID]
-		if d.InstanceID == "" {
+		if view.blocked[d.ID] {
 			continue
 		}
-		d.Entities = slices.Clone(d.Entities)
-		for i := range d.Entities {
-			d.Entities[i].InstanceID = d.InstanceID
+		// Absence from the HTTPS ledger is not a removal. Carry ordinary
+		// MQTT traffic without optional tags until its first committed ACK.
+		if id := view.ids[d.ID]; id != "" {
+			d.InstanceID = id
+			d.Entities = slices.Clone(d.Entities)
+			for i := range d.Entities {
+				d.Entities[i].InstanceID = id
+			}
 		}
 		devices = append(devices, d)
 	}

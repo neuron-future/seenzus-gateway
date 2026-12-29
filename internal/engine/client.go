@@ -33,6 +33,9 @@ type Client struct {
 	ServiceMu  sync.Mutex
 	Companions *CompanionView // daemon display only, installed before serving
 	FlowMu     sync.Mutex
+	// Installed by the writable daemon before serving. The returned release
+	// belongs to the actual configuration POST, including a detached reader.
+	BeforeFlowWrite func(context.Context) (release func(), err error)
 }
 
 func New(root, deploy string, enginePort, brokerPort int) *Client {

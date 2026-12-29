@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -25,13 +26,14 @@ type catalogStep struct {
 }
 
 type catalogHarness struct {
-	t        *testing.T
-	c        *Connector
-	p        *syncFixturePool
-	b        Binding
-	epoch    string
-	steps    chan catalogStep
-	requests chan []byte
+	t           *testing.T
+	c           *Connector
+	p           *syncFixturePool
+	b           Binding
+	epoch       string
+	steps       chan catalogStep
+	requests    chan []byte
+	pauseCancel chan (<-chan struct{})
 }
 
 func newCatalogHarness(t *testing.T) *catalogHarness {
@@ -41,6 +43,7 @@ func newCatalogHarness(t *testing.T) *catalogHarness {
 	c := testPairConnector(t)
 	c.parent = nil
 	h := &catalogHarness{t: t, c: c, epoch: uuid(), steps: make(chan catalogStep, 8), requests: make(chan []byte, 8)}
+	h.pauseCancel = make(chan (<-chan struct{}), 1)
 	root := c.root
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || r.URL.RequestURI() != "/api/seenzus/mote/catalog-removal/v1" || r.Method != "POST" ||
@@ -93,6 +96,17 @@ func newCatalogHarness(t *testing.T) *catalogHarness {
 				step.body = object{"version": 1, "bridgeId": "bridge", "epoch": o["epoch"], "seq": o["seq"], "operationId": o["operationId"], "frameSha256": x.Digest, "state": state}
 			}
 			h.requests <- raw
+			if x.Cancel {
+				select {
+				case release := <-h.pauseCancel:
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+				default:
+				}
+			}
 		}
 		if step.code == 0 {
 			<-r.Context().Done()
@@ -206,16 +220,20 @@ func TestCatalogRemovalTransport(t *testing.T) {
 }
 
 func TestCatalogRemovalPermanentRejection(t *testing.T) {
-	for _, code := range []int{400, 401, 403, 409} {
+	for _, code := range []int{400, 401, 403, 409, 413} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			h := newCatalogHarness(t)
 			h.round(1, "baseline", 200, nil)
 			h.remove()
 			raw := h.round(2, "integration_removed", code, nil)
+			h.restart()
 			h.round(2, "", 0, nil)
 			l := removalRecord(t, h.c).Catalog
 			if !l.Stopped || l.Next != 2 || l.Flight == nil || !bytes.Equal(l.Flight.Raw, raw) {
 				t.Fatal("lost quarantine")
+			}
+			if code == 413 && (h.c.status(h.b)["catalog_removal_reason"] != catalogRejectedSize || len(h.requests) != 0) {
+				t.Fatal("413 retried or not visible")
 			}
 			h.round(0, "", 0, nil)
 			rec := removalRecord(t, h.c)
@@ -225,6 +243,31 @@ func TestCatalogRemovalPermanentRejection(t *testing.T) {
 			h.epoch = uuid()
 			h.round(1, "baseline", 200, nil)
 		})
+	}
+}
+
+func TestCatalogRemoval413StopWriteFailure(t *testing.T) {
+	h := newCatalogHarness(t)
+	h.round(1, "baseline", 200, nil)
+	h.remove()
+	h.round(2, "integration_removed", 503, nil)
+	before := removalRecord(t, h.c)
+	h.c.cloud.barrier = func(root string) error {
+		if removalRecord(t, h.c).Catalog.Stopped {
+			// Simulate a failed replacement leaving the old slot visible.
+			if err := config.WritePrivate(root, bindingFile, before); err != nil {
+				t.Fatal(err)
+			}
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	h.round(2, "integration_removed", 413, nil)
+	h.c.cloud.barrier = nil
+	h.round(2, "", 0, nil)
+	l := removalRecord(t, h.c).Catalog
+	if !l.Stopped || l.Next != 2 || l.Reason != catalogRejectedSize || l.Flight == nil || !bytes.Equal(l.Flight.Raw, before.Catalog.Flight.Raw) {
+		t.Fatal("413 stop lost after storage failure")
 	}
 }
 

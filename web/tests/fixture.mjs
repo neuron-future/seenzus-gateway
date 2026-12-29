@@ -84,6 +84,7 @@ let autoLogin = false,
   ticketCount = 0,
   independent = false,
   paired = false,
+  removalReason = "pairing_missing_catalog_removal_proof",
   cleanupPending = false,
   bridgeID = "bridge-fixture",
   bindingID = "a".repeat(64),
@@ -278,7 +279,7 @@ const handleRequest = async (req, res) => {
             binding_id: paired ? (replaceBeforeUnbind ? "c".repeat(64) : bindingID) : undefined,
             catalog_ready: paired && !cleanupPending,
             catalog_removal_enabled: false,
-            catalog_removal_reason: paired ? "pairing_missing_catalog_removal_proof" : undefined,
+            catalog_removal_reason: paired ? removalReason : undefined,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -1268,13 +1269,18 @@ try {
       assert.equal(unbindCalls, 3);
       // A status refresh invalidates the open dialog, including its force action.
       bindingID = "b".repeat(64);
+      removalReason = "catalog_frame_too_large";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText(/设备目录请求超过 4 MiB/).waitFor();
       await localOnly.waitFor({ state: "detached" });
       assert.equal(unbindCalls, 3);
       await click("解除绑定");
       await localOnly.waitFor();
       bridgeID = "bridge-replacement";
+      removalReason = "catalog_http_413";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText(/云端拒绝了设备目录请求（413）/).waitFor();
+      removalReason = "pairing_missing_catalog_removal_proof";
       await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
       await localOnly.waitFor({ state: "detached" });
       assert.equal(unbindCalls, 3);

@@ -101,6 +101,12 @@ func (s *Server) reset() error {
 		s.agents = access.New(s.root)
 	}
 	s.connector = seenzus.NewWithAgentsAndUpdates(s.root, s.pool, s.agents, s.updates)
+	if s.readOnly {
+		// The pool also runs without the connector in read-only mode.
+		s.pool.OnRegistry = nil
+	} else {
+		s.client.BeforeFlowWrite = s.connector.BeforeFlowWrite
+	}
 	if s.callbackURL != "" {
 		s.connector.SetPublicURL(s.callbackURL)
 	} else {

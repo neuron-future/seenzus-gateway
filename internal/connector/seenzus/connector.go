@@ -38,6 +38,9 @@ type Connector struct {
 	catalogEpoch           string // verified in this process, protected by life
 	catalogWake            chan struct{}
 	catalogCancel          context.CancelFunc
+	catalogDone            chan struct{} // closed under life when the HTTP request returns
+	catalogStop            *catalogStop  // permanent rejection awaiting a durable stop
+	flowWrites             int           // configuration POSTs holding back deletion planning
 	catalogView            atomic.Pointer[catalogProjection]
 	catalogChanged         func()
 	cloud                  cloudSync
@@ -288,11 +291,15 @@ func (c *Connector) status(b Binding) object {
 	// A recorded refusal suppresses suggestions, never an explicit future bind.
 	if b.Broker != "" && b.Pending == nil {
 		result["catalog_removal_enabled"] = false
+		projection := c.catalogView.Load()
 		switch {
 		case b.CatalogRemoval.Proof == "":
 			result["catalog_removal_reason"] = "pairing_missing_catalog_removal_proof"
 		case !c.removalAuthorized(b):
 			result["catalog_removal_reason"] = "pairing_not_authorized"
+		case projection != nil && projection.binding == b.BindingID && projection.reason != "":
+			result["catalog_removal_reason"] = projection.reason
+			result["catalog_removal_limit_bytes"] = maxCatalogBytes
 		case c.catalogEpoch == "":
 			result["catalog_removal_reason"] = "disabled_or_unverified"
 		default:

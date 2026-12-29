@@ -236,6 +236,15 @@ func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare 
 	return out, nil
 }
 
+// Only writes may create an entry. Keep polls, dry runs and validation local
+// even when a catalog operation cannot be resolved.
+func beforeWrite(ctx context.Context, c *engine.Client) (func(), error) {
+	if c.BeforeFlowWrite != nil {
+		return c.BeforeFlowWrite(ctx)
+	}
+	return func() {}, nil
+}
+
 func run(ctx context.Context, c *engine.Client, action string, args map[string]any, managed bool, verify func(context.Context, string) error) (any, error) {
 	if action == "list" {
 		return List(ctx, c)
@@ -389,9 +398,14 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			saved.Before = domainEntries(live, domain)
 		}
 		body := map[string]any{"handler": domain, "show_advanced_options": false}
-		if detach, ok := ctx.Value(remoteCreateKey{}).(func()); ok && !managed && requestKey != "" {
-			return remoteCreate(ctx, c, key, domain, body, retiring, detach)
+		release, err := beforeWrite(ctx, c)
+		if err != nil {
+			return nil, err
 		}
+		if detach, ok := ctx.Value(remoteCreateKey{}).(func()); ok && !managed && requestKey != "" {
+			return remoteCreate(ctx, c, key, domain, body, retiring, detach, release)
+		}
+		defer release()
 		return c.REST(ctx, "POST", path, body)
 	}
 	if !saved.Completed && saved.FlowID != "" {
@@ -512,7 +526,12 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		}
 		switch str(m, "type") {
 		case "form", "menu":
+			release, e := beforeWrite(ctx, c)
+			if e != nil {
+				return nil, e
+			}
 			current, err = c.REST(ctx, "POST", path+"/"+flowID, fields)
+			release()
 			if engine.StatusIs(err, 400) {
 				view, e := describe(ctx, c, m, flowID)
 				if e != nil {

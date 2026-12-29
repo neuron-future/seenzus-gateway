@@ -368,6 +368,12 @@ export function AccessPanel({
               connector.catalog_removal_reason === "pairing_missing_catalog_removal_proof" && (
                 <small>{tr("当前配对缺少同步删除授权。移除集成时，云端设备不会自动删除。", "This pairing lacks permission to delete cloud devices automatically when you remove an integration.")}</small>
               )}
+            {connector.bound && connector.catalog_removal_reason === "catalog_frame_too_large" && (
+              <small>{tr("设备目录请求超过 4 MiB，已暂停同步删除。请核对设备清单。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. Review the device list.")}</small>
+            )}
+            {connector.bound && connector.catalog_removal_reason === "catalog_http_413" && (
+              <small>{tr("云端拒绝了设备目录请求（413）。同步删除已停止，请核对请求大小限制。", "The server rejected the catalog request (413). Automatic deletion has stopped. Check the request size limit.")}</small>
+            )}
           </div>
           {admin && !connector.pending_commit &&
             (connector.bound ? (
