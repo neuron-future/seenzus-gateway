@@ -24,6 +24,26 @@ const (
 
 var errModified = errors.New("modified machine deployment template")
 
+// ManagedTemplates returns the exact files Materialize owns. A rollback
+// must never derive destination paths from a saved update record.
+func ManagedTemplates() (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	err := fs.WalkDir(templates, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		files[name], err = templates.ReadFile(name)
+		return err
+	})
+	return files, err
+}
+
+// RestorableTemplate limits replacement to the one historical file
+// Materialize refreshes. Other existing templates are never overwritten.
+func RestorableTemplate(name string, data []byte) bool {
+	return name == fullName && fmt.Sprintf("%x", sha256.Sum256(data)) == full034
+}
+
 // An existing installation or imported backup must not be able to substitute
 // a host-published first-run service or remove its ownership guard.
 func VerifyMachine(dir string) error {

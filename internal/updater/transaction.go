@@ -247,10 +247,15 @@ func (m *Manager) restoreImage(i *install, t transaction, s state, live bool) er
 	if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return unsafe
 	}
+	if now != t.PreviousSHA && (now != "" && now != t.SHA || !match(i.Root, backup, t.PreviousSHA)) {
+		return unsafe
+	}
+	// Even a restart between these steps must not expose the old program
+	// to a template it cannot validate.
+	if e = m.restoreTemplates(t, s, false); e != nil {
+		return e
+	}
 	if now != t.PreviousSHA {
-		if now != "" && now != t.SHA || !match(i.Root, backup, t.PreviousSHA) {
-			return unsafe
-		}
 		if e = replaceStopped(i.Root, backup, i.name); e != nil {
 			// A live Windows image can only be renamed. Never open this gap
 			// during offline repair or for a dead trial.
@@ -294,6 +299,10 @@ func (m *Manager) restoreImage(i *install, t transaction, s state, live bool) er
 		}
 	} else {
 		s.Previous = nil
+	}
+	s.TrialTemplates = nil
+	if s.Previous == nil {
+		s.PreviousTemplates = nil
 	}
 	s.Signed = proof{}
 	if e = m.save(s); e != nil {
@@ -410,6 +419,10 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 		if hash != t.SHA || (values != nil) != t.Receipt || !match(i.Root, t.backup(i.name), t.PreviousSHA) {
 			return nil, failure("no_backup")
 		}
+		if m.restoreTemplates(t, disk, true) != nil {
+			return nil, failure("no_backup")
+		}
+		s.PreviousTemplates = disk.PreviousTemplates
 	} else {
 		id, e := config.Random()
 		if e != nil {
@@ -418,6 +431,10 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 		t = transaction{id, hash, doc.Targets[target].SHA, m.current, doc.Version, values != nil}
 		if !t.valid() {
 			return nil, failure("verification")
+		}
+		s.TrialTemplates, e = m.backupTemplates(t)
+		if e != nil {
+			return nil, failure("storage")
 		}
 		if _, e = i.Lstat(t.backup(i.name)); !errors.Is(e, os.ErrNotExist) {
 			old := s.Previous
@@ -453,7 +470,10 @@ func (m *Manager) apply(ctx context.Context, args map[string]any, rollback bool)
 		return nil, failure("storage")
 	}
 	if rollback {
-		if m.restoreImage(i, t, s, true) != nil {
+		// Distinguish interrupted rollback from a committed upgrade whose
+		// pending marker has not yet been removed.
+		s.Transaction = "rolling_back"
+		if m.save(s) != nil || m.restoreImage(i, t, s, true) != nil {
 			return nil, failure("rollback")
 		}
 	} else {

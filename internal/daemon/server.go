@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
-	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/access"
 	"github.com/neuron-future/seenzus-gateway/internal/authsession"
 	"github.com/neuron-future/seenzus-gateway/internal/availability"
@@ -427,7 +426,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if !observed {
 				return nil
 			}
-			if err := deploy.Materialize(s.templates); err != nil {
+			if err := updater.PrepareTemplates(s.root); err != nil {
 				return err
 			}
 			if err := s.reset(); err != nil {
@@ -759,7 +758,7 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 	if e = s.configurePublicURL(); e != nil {
 		return e
 	}
-	if e = deploy.Materialize(s.templates); e != nil {
+	if e = updater.PrepareTemplates(s.root); e != nil {
 		return e
 	}
 	// Recover before constructing the scheduler or starting any configured

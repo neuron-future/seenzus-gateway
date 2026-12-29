@@ -44,14 +44,16 @@ func containerHint(version string) string {
 }
 
 type state struct {
-	Phase       string       `json:"state"`
-	Signed      proof        `json:"proof"`
-	Checked     string       `json:"checked_at"`
-	Error       string       `json:"last_error,omitempty"`
-	Transaction string       `json:"transaction,omitempty"`
-	LastGood    string       `json:"last_successful_version,omitempty"`
-	Failed      []string     `json:"failed_versions,omitempty"`
-	Previous    *transaction `json:"previous,omitempty"`
+	Phase             string          `json:"state"`
+	Signed            proof           `json:"proof"`
+	Checked           string          `json:"checked_at"`
+	Error             string          `json:"last_error,omitempty"`
+	Transaction       string          `json:"transaction,omitempty"`
+	LastGood          string          `json:"last_successful_version,omitempty"`
+	Failed            []string        `json:"failed_versions,omitempty"`
+	Previous          *transaction    `json:"previous,omitempty"`
+	TrialTemplates    *templateBackup `json:"trial_templates,omitempty"`
+	PreviousTemplates *templateBackup `json:"previous_templates,omitempty"`
 }
 type Manager struct {
 	dlDone, dlTotal                      atomic.Int64

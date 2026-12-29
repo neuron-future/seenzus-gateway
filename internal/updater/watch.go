@@ -137,6 +137,13 @@ func (m *Manager) commit(t transaction) error {
 	if e != nil || doc.Version != t.Version || doc.Targets[target].SHA != t.SHA || s.blocked(t.Version) {
 		return unsafe
 	}
+	// A pre-upgrade guardian may predate template backups. Trials never
+	// refresh in place, so we can capture the original tree here too.
+	original, e := m.backupTemplates(t)
+	if e != nil || s.TrialTemplates != nil && (s.TrialTemplates.SHA != original.SHA || s.TrialTemplates.digest() != original.SHA) {
+		return unsafe
+	}
+	s.PreviousTemplates, s.TrialTemplates = original, nil
 	s.Transaction = "committed"
 	s.LastGood = t.Version
 	s.Previous = &t
@@ -149,6 +156,11 @@ func (m *Manager) commit(t transaction) error {
 		return e
 	}
 	m.clearStage(t.Version)
+	// The old guardian can no longer undo a successful trial. A failed
+	// refresh can be retried at startup with the rollback record intact.
+	if e = PrepareTemplates(m.root); e != nil {
+		return m.fail(s, "storage")
+	}
 	return nil
 }
 
