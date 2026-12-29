@@ -20,6 +20,8 @@ import (
 type discoveryFixture struct {
 	t         *testing.T
 	response  any
+	restarted bool
+	wsErr     error
 	available bool
 	ws, rest  int
 	onREST    func()
@@ -27,8 +29,15 @@ type discoveryFixture struct {
 
 func (f *discoveryFixture) WS(ctx context.Context, cmd string, fields map[string]any) (any, error) {
 	f.ws++
-	if _, ok := ctx.Deadline(); !ok || cmd != "seenzus_loader/discover" || len(fields) != 1 || fields["domain"] != "fixture_light" {
+	want := "seenzus_loader/discover"
+	if f.restarted {
+		want = "seenzus_loader/verify_flow"
+	}
+	if _, ok := ctx.Deadline(); !ok || cmd != want || len(fields) != 1 || fields["domain"] != "fixture_light" {
 		f.t.Fatal("unexpected discovery request")
+	}
+	if f.wsErr != nil {
+		return nil, f.wsErr
 	}
 	if f.response == nil {
 		return nil, errors.New("old engine")
@@ -109,7 +118,7 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 			}
 			f := &discoveryFixture{t: t, available: true}
 			if !tc.restart {
-				f.response = map[string]any{"domain": domain, "ready": true}
+				f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": true}
 				f.onREST = complete
 			}
 			restarted := false
@@ -119,6 +128,8 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 				}
 				return activatePublished(a.Context, a, f, func(context.Context) error {
 					restarted = true
+					f.restarted = true
+					f.response = map[string]any{"domain": domain, "ready": true, "flow_imported": true}
 					complete()
 					return nil
 				})
@@ -128,7 +139,15 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 				t.Fatal("engine lock not released")
 			}
 			s.client.ServiceMu.Unlock()
-			if f.ws != 1 || f.rest != 1 || restarted != tc.restart || request.Err() == nil {
+			wantWS, wantREST := 1, 1
+			if tc.restart {
+				if tc.change {
+					wantREST = 0
+				} else {
+					wantWS = 2
+				}
+			}
+			if f.ws != wantWS || f.rest != wantREST || restarted != tc.restart || request.Err() == nil {
 				t.Fatalf("unexpected activation path: WS %d REST %d restart %v err %v", f.ws, f.rest, restarted, err)
 			}
 			pending, statErr := catalog.ActivationPending(root, domain)
@@ -145,36 +164,42 @@ func TestActivationCompletionIntegrity(t *testing.T) {
 }
 
 func TestDiscoverOrRestart(t *testing.T) {
-	ready := map[string]any{"domain": "fixture_light", "ready": true}
+	ready := map[string]any{"domain": "fixture_light", "ready": true, "flow_imported": true}
+	legacy := map[string]any{"domain": "fixture_light", "ready": true}
+	failed := map[string]any{"domain": "fixture_light", "ready": false, "flow_imported": false}
 	for _, tc := range []struct {
-		name                                               string
-		response                                           any
-		missing, retry, noFlow, restartFails, stillMissing bool
-		wantWS, wantREST, wantRestart                      int
+		name                                                        string
+		response, after                                             any
+		afterErr                                                    error
+		missing, retry, noFlow, restartFails, stillMissing, wantErr bool
+		wantWS, wantREST, wantRestart                               int
 	}{
 		{name: "new", response: ready, wantWS: 1, wantREST: 1},
-		{name: "old engine", wantWS: 1, wantREST: 1, wantRestart: 1},
-		{name: "already loaded", response: map[string]any{"domain": "fixture_light", "ready": false}, wantWS: 1, wantREST: 1, wantRestart: 1},
-		{name: "wrong domain", response: map[string]any{"domain": "other", "ready": true}, wantWS: 1, wantREST: 1, wantRestart: 1},
-		{name: "not discovered", response: ready, missing: true, wantWS: 1, wantREST: 2, wantRestart: 1},
-		{name: "pending", retry: true, wantREST: 1, wantRestart: 1},
+		{name: "manifest only", response: legacy, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1},
+		{name: "legacy helper", response: legacy, afterErr: engine.ErrUnknownCommand, wantWS: 2, wantREST: 1, wantRestart: 1},
+		{name: "cold import fixed by restart", response: failed, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1},
+		{name: "missing dependency after restart", response: failed, after: failed, wantWS: 2, wantRestart: 1, wantErr: true},
+		{name: "transport failure after restart", afterErr: errors.New("timeout"), wantWS: 2, wantRestart: 1, wantErr: true},
+		{name: "wrong domain", response: map[string]any{"domain": "other", "ready": true, "flow_imported": true}, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1},
+		{name: "not discovered", response: ready, missing: true, after: ready, wantWS: 2, wantREST: 2, wantRestart: 1},
+		{name: "pending", retry: true, after: ready, wantWS: 1, wantREST: 1, wantRestart: 1},
 		{name: "no config flow", noFlow: true, wantRestart: 1},
-		{name: "restart failed", restartFails: true, wantWS: 1, wantRestart: 1},
-		{name: "still unavailable", stillMissing: true, wantWS: 1, wantREST: 1, wantRestart: 1},
+		{name: "restart failed", restartFails: true, wantWS: 1, wantRestart: 1, wantErr: true},
+		{name: "still unavailable", stillMissing: true, after: ready, wantWS: 2, wantREST: 1, wantRestart: 1, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &discoveryFixture{t: t, response: tc.response, available: !tc.missing}
 			a := catalog.Activation{Domain: "fixture_light", ConfigFlow: !tc.noFlow, FirstInstall: !tc.retry}
 			restarts := 0
-			err := activatePublished(t.Context(), a, f, func(ctx context.Context) error {
+			err := activatePublished(t.Context(), a, f, func(context.Context) error {
 				restarts++
 				if tc.restartFails {
 					return errors.New("restart failed")
 				}
-				f.available = !tc.stillMissing
+				f.restarted, f.response, f.wsErr, f.available = true, tc.after, tc.afterErr, !tc.stillMissing
 				return nil
 			})
-			if (err != nil) != (tc.restartFails || tc.stillMissing) || f.ws != tc.wantWS || f.rest != tc.wantREST || restarts != tc.wantRestart {
+			if (err != nil) != tc.wantErr || f.ws != tc.wantWS || f.rest != tc.wantREST || restarts != tc.wantRestart {
 				t.Fatalf("WS %d REST %d restart %d: %v", f.ws, f.rest, restarts, err)
 			}
 		})

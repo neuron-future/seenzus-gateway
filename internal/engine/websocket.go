@@ -10,12 +10,17 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
+var ErrUnknownCommand = errors.New("engine WebSocket command unavailable")
+
 type frame struct {
 	ID      int    `json:"id"`
 	Type    string `json:"type"`
 	Success bool   `json:"success"`
 	Result  any    `json:"result"`
 	Event   any    `json:"event"`
+	Error   struct {
+		Code string `json:"code"`
+	} `json:"error"`
 }
 
 func (c *Client) dial(ctx context.Context, token string) (*websocket.Conn, func(), error) {
@@ -67,7 +72,13 @@ func (c *Client) wsToken(ctx context.Context, token, typ string, fields map[stri
 		return nil, errors.New("engine WebSocket request failed")
 	}
 	var f frame
-	if ws.ReadJSON(&f) != nil || f.Type != "result" || f.ID != 1 || !f.Success {
+	if ws.ReadJSON(&f) != nil || f.Type != "result" || f.ID != 1 {
+		return nil, errors.New("engine WebSocket command failed")
+	}
+	if !f.Success {
+		if f.Error.Code == "unknown_command" {
+			return nil, ErrUnknownCommand
+		}
 		return nil, errors.New("engine WebSocket command failed")
 	}
 	return f.Result, nil
