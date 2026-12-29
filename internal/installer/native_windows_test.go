@@ -20,6 +20,10 @@ func TestNativeWSLResume(t *testing.T) {
 	if phase, e := platform.Preflight(t.Context()); e != nil || phase != WaitingForRestart {
 		t.Fatal("restart lost", e)
 	}
+	platform.plan.OpenWeb = func(string) error { return nil }
+	if _, c, e := platform.resumeCommand(); e != nil || !strings.HasSuffix(c, " install --mode task --yes --open --no-hosts") {
+		t.Fatal("lost desktop intent")
+	}
 	platform.plan.Scope = "system"
 	if _, _, e := platform.resumeCommand(); e == nil {
 		t.Fatal("system continuation accepted")

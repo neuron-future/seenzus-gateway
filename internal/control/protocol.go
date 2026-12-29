@@ -49,6 +49,10 @@ func (cmd Command) DeviceWrite(args map[string]any) bool {
 func Failure(exit int, code, message string) (Envelope, int) {
 	suggestion := map[int]string{1: "Run seenzus-gateway doctor to inspect local service health.", 2: "Consult seenzus-gateway --help --json for valid inputs.", 3: "Complete the requested confirmation or authorization.", 4: "Check the target and retry when the gateway is ready."}[exit]
 	switch code {
+	case "runtime_restart_required":
+		suggestion = "Restart Windows, then sign in with this account. If setup does not resume, launch the original installer."
+	case "runtime_integrity":
+		suggestion = "Keep the gateway data. Restore the verified runtime package before retrying."
 	case "readback_timeout", "control_outcome_unknown", "outcome_unknown":
 		suggestion = UnconfirmedControl
 	case "unbind_operator_required":

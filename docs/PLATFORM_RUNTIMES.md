@@ -4,6 +4,8 @@
 
 ## 构建输入
 
+在现有的固定引擎摘要和包清单构建参数上，向 `scripts/release.py` 增加 `--runtime-manifest <文件>`，指定 `output/m3` 下单独的全新输出目录。输入为 JSON 对象，键须恰好为 `windows-amd64`、`darwin-arm64`、`linux-amd64`、`linux-arm64`。每项仅含 `sha256`、`bytes` 和 `sources` 三个字段，分别是小写 SHA-256、1 字节至 32 GiB 之间的整数字节数和 1 至 8 个固定 HTTPS 地址。元数据写入 `manifest.json` 的 `runtimes`，随既有分发证明覆盖，并逐目标检查二进制。省略该参数即构建原有 Docker 包。
+
 构建方在同一受信二进制内用 Go 链接器 `-X` 设置以下字符串。表中包名相对于 `github.com/neuron-future/seenzus-gateway/internal/`。运行时不接受用户传入安装命令、镜像标签或任意下载地址。
 
 | 字段 | 内容 |
@@ -13,22 +15,43 @@
 | `installer.ReleaseRuntimeSize` | 运行包精确字节数，十进制 |
 | `installer.ReleaseRuntimeURL` | 一个或多个固定 HTTPS 下载地址，以逗号分隔，按顺序尝试，禁止携带凭据或重定向 |
 
-用户安装经 `cli.InstallPackage` 或同一二进制的 `install` 进入。安装器沿用下载校验、重启检查点和本机认证 doctor。只有当前安装 ID、启动代次、后端、引擎 API 和设备池均通过，且没有安全模式、恢复模式或待恢复事务，才提交安装。GUI 在成功后打开本机 Web。独立使用无需云端配对。
+个人版用已验证二进制的 `install --yes` 安装，图形入口使用 `install --yes --open`，两者经 `cli.InstallPackage` 进入。安装器沿用下载校验、重启检查点和本机认证 doctor。只有当前安装 ID、启动代次、后端、引擎 API 和设备池均通过，且没有安全模式、恢复模式或待恢复事务，才提交安装。GUI 在成功后打开本机 Web。独立使用无需云端配对。
 
 ## 载荷与宿主条件
 
 | 后端 | 载荷 | 宿主和来宾约定 |
 | --- | --- | --- |
-| Linux `podman` | 未压缩 tar，含 `bin/podman`、所需的 OCI 运行程序、conmon 和配套文件 | 个人 systemd 用户服务，需要非 root 账号、用户命名空间、从属 UID/GID 分配及系统映射助手。容器禁用提权，使用 host 网络 |
+| Linux `podman` | 未压缩 tar，含 `bin/podman`、所需的 OCI 运行程序、conmon 和配套文件 | 个人 systemd 用户服务，需要非 root 账号、用户命名空间、从属 UID/GID 分配及系统映射助手。容器禁用提权，使用 host 网络。SELinux enforcing 下仅给实例专用 `/config` 绑定挂载增加私有 `Z` 标签 |
 | macOS `lima-vz` | 未压缩 tar，含 `bin/limactl`、Lima 配套文件与匹配架构的 `base.img` | VZ 客体预置供 Lima 登录用户运行的 rootless `/usr/bin/podman`、`/usr/sbin/ip` 和所需系统依赖。仅共享实例 engine 目录，使用 VirtioFS。端口转发限同端口回环 |
-| Windows `wsl2` | 可供 WSL2 导入的 Linux rootfs tar | 预置普通用户 `gateway`、rootless `/usr/bin/podman` 和 `/usr/bin/wslpath`。客体须支持宿主目录的 Linux 属主和权限语义（含 DrvFS metadata）、用户命名空间和 localhost 转发。使用独立发行版，核对名称、版本和安装路径 |
+| Windows `wsl2` | 可供 WSL2 导入的 Linux rootfs tar | 预置普通用户 `gateway`（1000:1000）、rootless `/usr/bin/podman`、mount、coreutils 与空目录 `/mnt/seenzus-engine`。客体须支持宿主目录的 Linux 属主和权限语义（含 DrvFS metadata）、用户命名空间和 localhost 转发。使用独立发行版，核对名称、版本和安装路径 |
 
 Unix tar 路径仅允许 `bin/`、`lib/`、`share/` 下的普通文件及 Mac 的 `base.img`。构建方应展开软链接并验证工具可在解包后的目录运行。安装器按摘要隔离目录、校验后原子发布，重试时比对原文件。保留已有镜像、配置与身份。当前只接受新装和同包修复，拒绝直接覆盖不同版本的运行包。失败后保留已验证载荷和已创建的专用来宾，方便重试。
 
-Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。不会自动重启、修改全局网络模式或关闭其他发行版。
+同包修复在切换宿主之前从校验过的包逐文件检查载荷，首次启动和启动预检也会复核本机缓存与已发布目录。发现 `runtime_integrity` 时停止使用不匹配的文件，保留数据、凭据和现有来宾，用原始受信包恢复同一摘要下的缺失文件和权限，再重试安装。禁止通过清空数据根重建。
+
+Lima 的每次调用都使用独立的 `LIMA_HOME`。目录归当前用户私有，按网关项目和运行包隔离，拒绝默认和覆盖配置。复用前同时核对归属记录、实例文件和 `limactl list --format json` 的生效配置。仅在受管实例停止时切换网络。管理员提供的 Unix socket 需由 root 运行的 `/opt/socket_vmnet/bin/socket_vmnet --vmnet-mode=bridged --vmnet-interface=en0 /var/run/seenzus/bridged.sock` 直接监听，接口可为其他已启用并支持组播的 en 设备。缺失、shared 或无法确认服务端身份时保留默认 NAT。桥接启动失败且确认实例已停止时重试 NAT。
+
+WSL 发行版的 `/etc/wsl.conf` 必须是 root 所有的普通文件，使用以下固定内容和 LF 换行。导入前检查归档，运行前再次核验配置、互操作和挂载表。
+
+```ini
+[automount]
+enabled=false
+mountFsTab=false
+[interop]
+enabled=false
+appendWindowsPath=false
+[boot]
+systemd=true
+```
+
+只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
+
+Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
 
 ## 诊断与验收
 
-`status` 和 `doctor` 的 `runtime` 字段区分容器状态、网络类型、手动 IP、厂商云和局域网发现能力。Linux host 具备组播网络条件。Mac 如需桥接，管理员须预先将已授权的桥接模式 socket_vmnet 服务绑定到受 root 保护的 `/var/run/seenzus/bridged.sock`，在创建实例前准备好。还须确认 VZ 运行中、专用接口 `szbridge0` 已启用并具有有效 IPv4 地址。未确认时按 NAT 或未知处理。Windows 即使使用 mirrored 模式也不声明组播通过。
+已提交的个人原生部署重启时若引擎离线，本机 Web 和认证 API 继续在线。用 `doctor` 检查离线状态，修复运行环境后由管理员执行 `up`。初装、试装、升级仍要求就绪才能提交。
+
+`status` 和 `doctor` 的 `runtime` 字段区分容器状态、网络类型、手动 IP、厂商云和局域网发现能力。Linux host 具备组播网络条件。Mac 如需桥接，管理员须预先将已授权的桥接模式 socket_vmnet 服务绑定到受 root 保护的 `/var/run/seenzus/bridged.sock`。还须确认 VZ 运行中、专用接口 `szbridge0` 已启用并具有有效 IPv4 地址。未确认时按 NAT 或未知处理。Windows 即使使用 mirrored 模式也不声明组播通过。
 
 能力标记只反映网络条件。正式验收还要验证镜像内协议实际加载、同机回环可达、真实发现、接入、设备读数变化和重启恢复。既有用户配置原样保留。host 网络下若不能直接证明 HTTP 仅监听 127.0.0.1 且端口匹配，入口会阻止启动。

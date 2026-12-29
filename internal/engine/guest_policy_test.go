@@ -1,0 +1,224 @@
+package engine
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func (s *simulatedOCI) vm(status string) string {
+	data, e := os.ReadFile(s.limaPath())
+	if e != nil {
+		s.t.Fatal(e)
+	}
+	out, e := json.Marshal(map[string]any{"name": s.guestName(), "dir": filepath.Dir(s.limaPath()), "vmType": "vz", "status": status, "config": json.RawMessage(data)})
+	if e != nil {
+		s.t.Fatal(e)
+	}
+	return string(out)
+}
+
+func TestR1LimaCreation(t *testing.T) {
+	s := simulateOCI(t, "darwin")
+	s.limaHome = filepath.Join(t.TempDir(), "dedicated")
+	want, e := s.limaSpec(false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	created := false
+	s.run = func(_ context.Context, bin string, a ...string) (string, error) {
+		if bin != "/usr/bin/env" || a[0] != "LIMA_HOME="+s.limaHome || a[1] != s.bin("limactl") {
+			t.Fatal("unscoped Lima")
+		}
+		switch a[2] {
+		case "create":
+			if created || a[3] != "--tty=false" || a[4] != "--name="+s.guestName() || filepath.Dir(a[5]) != s.limaHome {
+				t.Fatal("unexpected creation")
+			}
+			data, err := os.ReadFile(a[5])
+			if err != nil || !bytes.Equal(data, want) || os.Mkdir(filepath.Dir(s.limaPath()), 0700) != nil {
+				t.Fatal("unexpected initial configuration")
+			}
+			created = true
+			return "", nil
+		case "list":
+			if !slices.Equal(a[3:], []string{"--format", "json"}) {
+				t.Fatal("effective configuration required")
+			}
+			return s.vm("Stopped"), nil
+		}
+		t.Fatal("unexpected Lima action")
+		return "", errors.ErrUnsupported
+	}
+	for range 2 {
+		if e := s.installLima(t.Context()); e != nil || !created {
+			t.Fatal("creation or replay failed", e)
+		}
+	}
+}
+
+func TestR1LimaIsolation(t *testing.T) {
+	s := simulateOCI(t, "darwin")
+	t.Setenv("LIMA_HOME", t.TempDir())
+	if e := s.installLima(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	for _, bad := range []string{"owner", "_config/default.yaml", "_config/override.yaml", s.guestName() + "/lima.yaml"} {
+		x := simulateOCI(t, "darwin")
+		p := filepath.Join(x.limaHome, bad)
+		if os.MkdirAll(filepath.Dir(p), 0700) != nil || os.WriteFile(p, []byte("{}"), 0600) != nil {
+			t.Fatal("fixture")
+		}
+		if x.installLima(t.Context()) == nil || len(x.commands) != 0 {
+			t.Fatal("accepted unrelated instance or global config", bad)
+		}
+	}
+	for _, change := range [][2]string{{"szbridge0", "shared"}, {"virtiofs", "9p"}, {"127.0.0.1", "0.0.0.0"}, {engineShare, "/home"}, {s.guestName(), "other"}} {
+		if e := s.writeLimaSpec(true); e != nil {
+			t.Fatal(e)
+		}
+		s.run = func(context.Context, string, ...string) (string, error) {
+			return strings.ReplaceAll(s.vm("Running"), change[0], change[1]), nil
+		}
+		if _, e := s.limaRunning(t.Context()); e == nil {
+			t.Fatal("accepted different effective configuration", change)
+		}
+	}
+}
+
+func TestR1BridgePeerAndFallback(t *testing.T) {
+	line := "0 " + bridgeBinary + " --vmnet-mode=bridged --vmnet-interface=en0 " + bridgeSocket
+	active := func(iface string) bool { return iface == "en0" }
+	if !bridgePeer(line, active) {
+		t.Fatal("authorized bridge")
+	}
+	for _, bad := range []string{strings.Replace(line, "=bridged", "=shared", 1), strings.Replace(line, "en0", "en1", 1), "1" + line, line + " --vmnet-mode=shared", strings.Replace(line, bridgeBinary, "/tmp/helper", 1)} {
+		if bridgePeer(bad, active) {
+			t.Fatal("unverified socket")
+		}
+	}
+	for _, authorized := range []bool{false, true} {
+		s := simulateOCI(t, "darwin")
+		s.authorized = authorized
+		if e := s.writeLimaSpec(true); e != nil {
+			t.Fatal(e)
+		}
+		status := "Stopped"
+		starts := 0
+		s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
+			if bin != "/usr/bin/env" || a[0] != "LIMA_HOME="+s.limaHome || a[1] != s.bin("limactl") {
+				t.Fatal("unscoped invocation")
+			}
+			switch a[2] {
+			case "list":
+				return s.vm(status), nil
+			case "start":
+				starts++
+				bridged, e := s.diskBridge()
+				if e != nil {
+					t.Fatal(e)
+				}
+				if bridged {
+					return "", errors.New("socket disappeared")
+				}
+				status = "Running"
+				return "", nil
+			}
+			return s.command(ctx, bin, a...)
+		}
+		if e := s.Start(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+		if info := Diagnostics(t.Context(), s.ociRuntime); !s.running || info.LANDiscovery || !info.ManualIP || !info.VendorCloud || authorized != (starts == 2) {
+			t.Fatal(info, starts)
+		}
+	}
+}
+
+func (s *simulatedOCI) mountInfo() string {
+	src := strings.NewReplacer("\\", "\\134", " ", "\\040").Replace(s.Launch().EngineDir)
+	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p " + src + " rw,aname=drvfs;path=" + src + ";metadata"
+}
+
+func TestR1WindowsGuestScope(t *testing.T) {
+	for _, policy := range []string{wslPolicy, "", strings.Replace(wslPolicy, "enabled=false", "enabled=true", 1), wslPolicy + "\n[interop]\nenabled=true"} {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		if tw.WriteHeader(&tar.Header{Name: "./etc/wsl.conf", Mode: 0644, Size: int64(len(policy))}) != nil {
+			t.Fatal("header")
+		}
+		tw.Write([]byte(policy))
+		tw.Close()
+		if (checkRootFS(&b) == nil) != (policy == wslPolicy) {
+			t.Fatal("rootfs policy")
+		}
+	}
+	s := simulateOCI(t, "windows")
+	raw := s.mountInfo()
+	for _, bad := range []string{raw + "\n" + raw, raw + "\n50 40 0:5 / /mnt/c rw - drvfs C: rw,metadata", strings.Replace(raw, engineShare, "/mnt/c", 1), strings.ReplaceAll(raw, "engine", "private"), strings.Replace(raw, "metadata", "", 1), strings.Replace(raw, ";path=", ";path=other", 1)} {
+		if _, e := mountScope(bad, s.Launch().EngineDir); e == nil {
+			t.Fatal("unrestricted mount")
+		}
+	}
+	mounted := false
+	s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
+		if slices.Contains(a, "root") {
+			want := []string{"--distribution", s.guestName(), "--user", "root", "--cd", "/", "--exec", "/usr/bin/mount", "-t", "drvfs", s.Launch().EngineDir, engineShare, "-o", "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev"}
+			if mounted || !slices.Equal(a, want) {
+				t.Fatal("unexpected privileged guest command")
+			}
+			mounted = true
+			return "", nil
+		}
+		if slices.Contains(a, "/usr/bin/realpath") {
+			return engineShare, nil
+		}
+		if !mounted && slices.Contains(a, "/proc/self/mountinfo") {
+			return "1 2 0:1 / / rw - ext4 /dev/sda rw", nil
+		}
+		return s.command(ctx, bin, a...)
+	}
+	if e := s.Preflight(t.Context()); e != nil || !mounted {
+		t.Fatal(e)
+	}
+	for _, bad := range []string{"/usr/bin/test", "/etc/wsl.conf", "/proc/self/mountinfo"} {
+		s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
+			if slices.Contains(a, bad) {
+				return "", errors.New("unsafe guest")
+			}
+			return s.command(ctx, bin, a...)
+		}
+		if s.Start(t.Context()) == nil || s.created {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestR1SELinux(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		s := simulateOCI(t, "linux")
+		s.selinux = func() (bool, error) { return active, nil }
+		if err := s.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		want := s.Launch().EngineDir + ":/config:rw"
+		if active {
+			want += ",Z"
+		}
+		if !slices.ContainsFunc(s.commands, func(c []string) bool { return slices.Contains(c, "--detach") && slices.Contains(c, want) }) {
+			t.Fatal("incorrect private label")
+		}
+	}
+	s := simulateOCI(t, "linux")
+	s.selinux = func() (bool, error) { return false, os.ErrPermission }
+	if s.Start(t.Context()) == nil || s.created {
+		t.Fatal("unknown enforcement")
+	}
+}

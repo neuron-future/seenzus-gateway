@@ -24,7 +24,7 @@ const (
 	WaitingForRestart
 )
 
-var ErrRestartRequired = errors.New("restart required to continue runtime setup")
+var ErrRestartRequired = config.NewError(4, "runtime_restart_required", "Restart Windows and sign in to the same account to continue runtime setup automatically.")
 
 type Platform interface {
 	Preflight(context.Context) (Prerequisite, error)
@@ -55,6 +55,7 @@ type checkpoint struct {
 	Host                                    *hostState   `json:",omitempty"`
 	Changes                                 *hostChanges `json:",omitempty"`
 	Backend                                 string       `json:",omitempty"`
+	OpenWeb                                 bool         `json:",omitempty"`
 }
 
 const checkpointName = "deployment.json"
@@ -176,6 +177,24 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 			return bad("Restore the original gateway authorization before runtime setup.")
 		}
 		repair = state.Active == target && cfg.Backend == bundle.Backend && cfg.Generation != ""
+		if repair {
+			if verify, ok := platform.(interface {
+				Verify(string, io.Reader, string) error
+			}); ok {
+				file, e := bundle.Artifact.stage(ctx, dir, bundle.transport)
+				if e != nil {
+					return e
+				}
+				e = verify.Verify(p.data, file, target)
+				file.Close()
+				if e != nil {
+					return e
+				}
+				if !file.complete() {
+					return ErrIntegrity
+				}
+			}
+		}
 		if repair && state.Pending == "" && requirement == Available {
 			return p.transact(ctx, state, nil, apply)
 		}
@@ -190,6 +209,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	}
 	defer file.Close()
 	if requirement == NeedsEnable || requirement == WaitingForRestart {
+		state.OpenWeb = p.OpenWeb != nil
 		if err = save("reboot"); err != nil {
 			return err
 		}
@@ -216,6 +236,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 		if err = platform.DisarmResume(ctx); err != nil {
 			return err
 		}
+		state.OpenWeb = false
 	}
 	if err = ctx.Err(); err != nil {
 		return err

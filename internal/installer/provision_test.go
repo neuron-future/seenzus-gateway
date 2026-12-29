@@ -168,10 +168,11 @@ func TestProvisionRebootAndDesktop(t *testing.T) {
 	absent(t, p.data)
 	absent(t, p.binary)
 	state, err := p.checkpoint()
-	if err != nil || state.Phase != "reboot" || !slices.Equal(f.events, []string{"arm", "enable"}) || len(opened) != 0 {
+	if err != nil || state.Phase != "reboot" || !state.OpenWeb || !slices.Equal(f.events, []string{"arm", "enable"}) || len(opened) != 0 {
 		t.Fatal("no durable reboot checkpoint", err)
 	}
 	// A new installer process reconstructs the trusted plan. No network is needed.
+	p.ResumeWeb, p.OpenWeb = p.OpenWeb, nil
 	f = &fakePlatform{}
 	p.Distribution = distribution(f, "runtime")
 	p.Distribution.transport = roundTrip(func(*http.Request) (*http.Response, error) { t.Fatal("redownloaded verified content"); return nil, nil })
@@ -184,6 +185,9 @@ func TestProvisionRebootAndDesktop(t *testing.T) {
 	p.OpenWeb = nil
 	if _, err = Run(t.Context(), p.Options); err != nil {
 		t.Fatal(err)
+	}
+	if state, e := p.checkpoint(); e != nil || state.OpenWeb {
+		t.Fatal("stale desktop intent")
 	}
 	if len(f.events) != 2 || len(opened) != 1 {
 		t.Fatal("agent repeated trial or launched browser")

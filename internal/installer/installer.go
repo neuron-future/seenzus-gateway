@@ -30,6 +30,7 @@ type Options struct {
 	Distribution                               *Distribution
 	Doctor                                     Doctor
 	OpenWeb                                    func(string) error
+	ResumeWeb                                  func(string) error
 	sandboxRuntime                             engine.Runtime
 }
 
@@ -265,6 +266,25 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	}
 	p.backend = cfg.Backend
 	if p.Distribution != nil {
+		if !p.Uninstall && !p.DryRun {
+			state, e := p.checkpoint()
+			if e != nil {
+				return nil, e
+			}
+			if state.Phase == "reboot" && state.Pending == p.Distribution.Artifact.SHA256 && state.Backend == p.Distribution.Backend {
+				if !state.OpenWeb {
+					p.OpenWeb = nil
+				} else if p.OpenWeb == nil {
+					if p.ResumeWeb == nil {
+						return nil, bad("Resume the original desktop installer.")
+					}
+					p.OpenWeb = p.ResumeWeb
+				}
+				if native, ok := p.Distribution.Platform.(*nativePlatform); ok {
+					native.plan.OpenWeb = p.OpenWeb
+				}
+			}
+		}
 		if loadErr == nil && engine.IsDocker(cfg.Backend) && !engine.IsDocker(p.Distribution.Backend) {
 			state, e := p.checkpoint()
 			if e != nil || state.Identity != cfg.InstallID || state.Backend != p.Distribution.Backend || state.Pending != p.Distribution.Artifact.SHA256 {

@@ -335,6 +335,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			if e := config.Update(s.root, func(c *config.Settings) { c.Desired = true; c.ResumeServices = nil }); e != nil {
 				return nil, e
 			}
+			s.startupReady.Store(true)
 			return s.info(ctx)
 		case "down":
 			if e := s.stop(ctx); e != nil {
@@ -886,7 +887,7 @@ func RunWithOptions(parent context.Context, root string, readOnly, allowDestruct
 			}
 			if startupErr == nil {
 				s.startupReady.Store(true)
-			} else if ctx.Err() == nil && (updater.HasPending(root) || config.ExternalEngine(root) || managedStartup(root)) {
+			} else if ctx.Err() == nil && fatalStartup(root, cfg, updater.HasPending(root)) {
 				done <- startupErr
 			}
 		}()

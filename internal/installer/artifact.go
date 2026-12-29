@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
+	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
 // Artifact is an immutable entry from the trusted installer or an already
@@ -25,7 +26,7 @@ type Artifact struct {
 	Sources []string
 }
 
-var ErrIntegrity = errors.New("runtime package integrity check failed")
+var ErrIntegrity = engine.ErrRuntimeIntegrity
 
 func validDigest(s string) bool {
 	sum, e := hex.DecodeString(s)

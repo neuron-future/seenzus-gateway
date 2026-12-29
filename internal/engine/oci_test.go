@@ -43,6 +43,7 @@ func simulateOCI(t *testing.T, platform string) *simulatedOCI {
 	c := New(root, filepath.Join(root, "deploy"), 18123, 1883)
 	r := newOCI(c)
 	r.personalRoot = false
+	r.selinux = func() (bool, error) { return false, nil }
 	r.platform = platform
 	r.pin = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
 	r.bundle = strings.Repeat("b", 64)
@@ -54,6 +55,17 @@ func simulateOCI(t *testing.T, platform string) *simulatedOCI {
 			t.Fatal("wrong guest")
 		}
 		return nil
+	}
+	if platform == "darwin" {
+		r.limaHome = filepath.Join(root, "lima")
+		if r.checkLimaHome(true) != nil || os.Mkdir(filepath.Dir(r.limaPath()), 0700) != nil || r.writeLimaSpec(false) != nil {
+			t.Fatal("fixture home")
+		}
+	}
+	if platform == "windows" {
+		if err := os.Mkdir(s.Launch().EngineDir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r.bridgeAllowed = func() bool { return s.authorized }
 	return s
@@ -74,18 +86,22 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 			s.t.Fatal("unsafe WSL invocation")
 		}
 		a = a[len(prefix):]
-		if a[0] == "/usr/bin/wslpath" {
-			if a[3] != s.Launch().EngineDir {
-				s.t.Fatal("wrong mount")
+		if a[0] == "/usr/bin/test" {
+			return "", nil
+		}
+		if a[0] == "/usr/bin/cat" {
+			if a[1] == "/etc/wsl.conf" {
+				return wslPolicy, nil
 			}
-			return "/mnt/c/instance/engine", nil
+			return s.mountInfo(), nil
 		}
 	case "darwin":
-		if bin != s.bin("limactl") {
+		if bin != "/usr/bin/env" || a[0] != "LIMA_HOME="+s.limaHome || a[1] != s.bin("limactl") {
 			s.t.Fatal("unexpected Mac helper")
 		}
+		a = a[2:]
 		if a[0] == "list" {
-			return fmt.Sprintf(`{"name":%q,"vmType":"vz","status":"Running"}`, s.guestName()), nil
+			return s.vm("Running"), nil
 		}
 		if !slices.Equal(a[:4], []string{"shell", "--workdir=/", "--", s.guestName()}) {
 			s.t.Fatal("wrong Lima instance")
@@ -259,6 +275,9 @@ func TestOCIDiscovery(t *testing.T) {
 		{false, liveBridge, false}, {true, liveBridge, true}, {true, "[]", false}, {true, strings.Replace(liveBridge, "UP", "DOWN", 1), false}, {true, strings.Replace(liveBridge, "192.0.2.5", "127.0.0.1", 1), false},
 	} {
 		mac.authorized, mac.link = tc.allowed, tc.link
+		if err := mac.writeLimaSpec(tc.allowed); err != nil {
+			t.Fatal(err)
+		}
 		info := Diagnostics(t.Context(), mac.ociRuntime)
 		if info.LANDiscovery != tc.want || !info.ManualIP || !info.VendorCloud || !tc.want && !strings.Contains(info.DiscoveryNote, "桥接授权") {
 			t.Fatal(info)
@@ -281,11 +300,14 @@ func TestOCIStoppedGuest(t *testing.T) {
 	for _, platform := range []string{"windows", "darwin"} {
 		s := simulateOCI(t, platform)
 		s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
+			if platform == "darwin" {
+				args = args[2:]
+			}
 			switch args[0] {
 			case "--list":
 				return "unrelated", nil
 			case "list":
-				return fmt.Sprintf(`{"name":%q,"vmType":"vz","status":"Stopped"}`, s.guestName()), nil
+				return s.vm("Stopped"), nil
 			default:
 				t.Fatal("woke a stopped guest")
 				return "", errors.ErrUnsupported

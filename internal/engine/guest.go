@@ -42,7 +42,12 @@ func RuntimeDir(root, digest string) string { return filepath.Join(root, "runtim
 func (r *ociRuntime) bin(name string) string {
 	return filepath.Join(RuntimeDir(r.client.Root, r.bundle), "bin", name)
 }
-func (r *ociRuntime) guestName() string { return r.client.Project() + "-" + r.bundle[:12] }
+func (r *ociRuntime) guestName() string {
+	if r.platform == "darwin" {
+		return "gw-" + r.bundle[:12]
+	}
+	return r.client.Project() + "-" + r.bundle[:12]
+}
 
 func (r *ociRuntime) guest(ctx context.Context, args ...string) (string, error) {
 	switch r.platform {
@@ -53,7 +58,7 @@ func (r *ociRuntime) guest(ctx context.Context, args ...string) (string, error) 
 		}
 		return r.run(ctx, bin, append([]string{"--distribution", r.guestName(), "--user", "gateway", "--cd", "/", "--exec"}, args...)...)
 	case "darwin":
-		return r.run(ctx, r.bin("limactl"), append([]string{"shell", "--workdir=/", "--", r.guestName()}, args...)...)
+		return r.lima(ctx, append([]string{"shell", "--workdir=/", "--", r.guestName()}, args...)...)
 	}
 	return "", errors.ErrUnsupported
 }
@@ -66,17 +71,11 @@ func (r *ociRuntime) podman(ctx context.Context, args ...string) (string, error)
 	return r.guest(ctx, append([]string{"/usr/bin/podman"}, args...)...)
 }
 
-func (r *ociRuntime) mountPath(ctx context.Context) (string, error) {
+func (r *ociRuntime) mountPath() (string, error) {
 	dir := r.Launch().EngineDir
 	switch r.platform {
-	case "darwin":
-		dir = "/mnt/seenzus-engine"
-	case "windows":
-		var err error
-		dir, err = r.guest(ctx, "/usr/bin/wslpath", "-a", "-u", dir)
-		if err != nil {
-			return "", err
-		}
+	case "darwin", "windows":
+		dir = engineShare
 	}
 	if r.platform == "linux" && filepath.IsAbs(dir) && !strings.ContainsAny(strings.TrimPrefix(dir, filepath.VolumeName(dir)), ":\x00\r\n") {
 		return dir, nil
@@ -109,7 +108,7 @@ func (r *ociRuntime) guestRunning(ctx context.Context) (bool, error) {
 		raw = strings.ReplaceAll(strings.TrimPrefix(raw, "\xff\xfe"), "\x00", "")
 		for name := range strings.SplitSeq(raw, "\n") {
 			if strings.EqualFold(strings.TrimSpace(name), r.guestName()) {
-				return true, nil
+				return true, r.checkMount(ctx, false)
 			}
 		}
 		return false, nil
@@ -118,32 +117,10 @@ func (r *ociRuntime) guestRunning(ctx context.Context) (bool, error) {
 	}
 }
 
-func (r *ociRuntime) limaRunning(ctx context.Context) (bool, error) {
-	out, err := r.run(ctx, r.bin("limactl"), "list", "--json")
-	if err != nil {
-		return false, err
-	}
-	for line := range strings.SplitSeq(out, "\n") {
-		if line == "" {
-			continue
-		}
-		var vm struct{ Name, Status, VMType string }
-		if json.Unmarshal([]byte(line), &vm) != nil {
-			return false, errors.New("invalid Lima status")
-		}
-		if vm.Name == r.guestName() {
-			if vm.VMType != "vz" || vm.Status != "Running" && vm.Status != "Stopped" {
-				return false, errors.New("expected a managed VZ guest")
-			}
-			return vm.Status == "Running", nil
-		}
-	}
-	return false, errors.New("managed VZ guest not installed")
-}
-
 func (r *ociRuntime) refreshBridge(ctx context.Context) {
 	ok, err := r.limaRunning(ctx)
-	if err != nil || !ok || !r.bridgeAllowed() {
+	bridge, e := r.diskBridge()
+	if err != nil || !ok || e != nil || !bridge || !r.bridgeAllowed() {
 		r.bridge.Store(false)
 		return
 	}
@@ -171,16 +148,9 @@ func bridgeOnline(raw string) bool {
 func (r *ociRuntime) ensureGuest(ctx context.Context) error {
 	switch r.platform {
 	case "darwin":
-		running, err := r.limaRunning(ctx)
-		if err != nil {
-			return err
-		}
-		if !running {
-			if _, err = r.run(ctx, r.bin("limactl"), "start", "--tty=false", r.guestName()); err != nil {
-				return err
-			}
-		}
-		r.refreshBridge(ctx)
+		return r.startLima(ctx)
+	case "windows":
+		return r.checkMount(ctx, true)
 	}
 	return nil
 }
@@ -196,7 +166,7 @@ func (r *ociRuntime) limaSpec(bridge bool) ([]byte, error) {
 	spec := map[string]any{
 		"vmType": "vz", "arch": arch, "mountType": "virtiofs",
 		"images":       []any{map[string]any{"location": filepath.Join(RuntimeDir(r.client.Root, r.bundle), "base.img"), "arch": arch}},
-		"mounts":       []any{map[string]any{"location": r.Launch().EngineDir, "mountPoint": "/mnt/seenzus-engine", "writable": true}},
+		"mounts":       []any{map[string]any{"location": r.Launch().EngineDir, "mountPoint": engineShare, "writable": true}},
 		"containerd":   map[string]bool{"system": false, "user": false},
 		"portForwards": []any{map[string]any{"guestIP": "127.0.0.1", "hostIP": "127.0.0.1", "guestPort": port, "hostPort": port, "proto": "tcp"}, map[string]any{"guestPortRange": []int{1, 65535}, "ignore": true}},
 	}
@@ -215,9 +185,7 @@ func InstallGuest(ctx context.Context, c *Client) error {
 	}
 	root := RuntimeDir(c.Root, r.bundle)
 	switch r.platform {
-	case "windows":
-		return installWSL(ctx, r.guestName(), root)
-	case "darwin":
+	case "windows", "darwin":
 		base, err := openGatewayRoot(c.Root)
 		if err != nil {
 			return err
@@ -228,32 +196,10 @@ func InstallGuest(ctx context.Context, c *Client) error {
 			return err
 		}
 		dir.Close()
-		spec, err := r.limaSpec(bridgeAuthorized())
-		if err != nil {
-			return err
+		if r.platform == "windows" {
+			return installWSL(ctx, r.guestName(), root)
 		}
-		path := filepath.Join(root, "lima.yaml")
-		if data, e := config.ReadManagedFile(path); e == nil {
-			if string(data) != string(spec) {
-				return errors.New("Lima launch configuration changed")
-			}
-			if _, err = r.limaRunning(ctx); err == nil {
-				return nil
-			}
-		} else if !errors.Is(e, os.ErrNotExist) {
-			return e
-		} else {
-			f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if e != nil {
-				return e
-			}
-			_, e = f.Write(spec)
-			if closeErr := f.Close(); e != nil || closeErr != nil {
-				return errors.New("cannot stage Lima launch configuration")
-			}
-		}
-		_, err = r.run(ctx, r.bin("limactl"), "create", "--tty=false", "--name="+r.guestName(), path)
-		return err
+		return r.installLima(ctx)
 	}
 	return nil
 }

@@ -16,15 +16,20 @@ import (
 // InstallPackage is the in-process entry for trusted graphical and unattended
 // installers. No package location or launch hook is exposed over HTTP or MCP.
 func InstallPackage(ctx context.Context, opts installer.Options, desktop bool) (any, error) {
+	return installPackage(ctx, opts, desktop, installer.Run, waitLocalDoctor, openBrowser)
+}
+
+func installPackage(ctx context.Context, opts installer.Options, desktop bool, run func(context.Context, installer.Options) (any, error), doctor installer.Doctor, open func(string) error) (any, error) {
 	if opts.Uninstall || opts.Sandbox != "" {
 		return nil, usage("Expected a local install.")
 	}
-	opts.Doctor = waitLocalDoctor
+	opts.Doctor = doctor
+	opts.ResumeWeb = open
 	opts.OpenWeb = nil
 	if desktop {
-		opts.OpenWeb = openBrowser
+		opts.OpenWeb = open
 	}
-	return installer.Run(ctx, opts)
+	return run(ctx, opts)
 }
 
 func waitLocalDoctor(ctx context.Context, root string) (any, error) {
@@ -102,6 +107,7 @@ func parseLocal(v *invocation, opts map[string]string, pos []string) error {
 		allowed["mode"] = true
 		allowed["scope"] = true
 		allowed["purge-data"] = v.cmd.Action == "uninstall"
+		allowed["open"] = v.cmd.Action == "install" && opts["sandbox"] == ""
 	}
 	for k, val := range opts {
 		if !allowed[k] || val == "" {
@@ -127,10 +133,13 @@ func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
 		return control.Result(agentcfg.Run(ctx, agentcfg.Options{Client: control.Str(a, "client"), Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, ReadOnly: v.readOnly}))
 	}
 	opts := installer.Options{Sandbox: sandbox, Uninstall: remove, DryRun: dry, Yes: yes, PurgeData: control.Bool(a, "purge-data"), NoHosts: control.Bool(a, "no-hosts"), Mode: control.Str(a, "mode"), Scope: control.Str(a, "scope")}
-	if !remove && sandbox == "" && engine.ReleaseRuntime != "" {
-		opts.Doctor = waitLocalDoctor
+	var data any
+	var err error
+	if !remove && sandbox == "" && (engine.ReleaseRuntime != "" || control.Bool(a, "open")) {
+		data, err = InstallPackage(ctx, opts, control.Bool(a, "open"))
+	} else {
+		data, err = installer.Run(ctx, opts)
 	}
-	data, err := installer.Run(ctx, opts)
 	res, exit := control.Result(data, err)
 	var missing *engine.MissingImage
 	if dry && errors.As(err, &missing) {

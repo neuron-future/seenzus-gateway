@@ -6,12 +6,24 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-func bridgeAuthorized() bool { return false }
+func runtimeLink(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Win32FileAttributeData)
+	return !ok || st.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+func validPayloadMode(os.FileInfo, bool) bool { return true }
+func runtimeCache() (string, error) {
+	base, e := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	return filepath.Join(base, "Programs", "seenzus-gateway", "bin", "seenzus-gateway.exe.install.json.runtime"), e
+}
+
+func ownedLimaDir(os.FileInfo) bool { return true }
+func bridgeAuthorized() bool        { return false }
 func WSLPath() (string, error) {
 	dir, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -46,6 +58,9 @@ func checkWSL(name, root string) error {
 		version, _, e := k.GetIntegerValue("Version")
 		location, _, pathErr := k.GetStringValue("BasePath")
 		k.Close()
+		if !safeRuntimePath(filepath.Join(root, "guest"), true) {
+			return ErrRuntimeIntegrity
+		}
 		if e != nil || version != 2 || pathErr != nil || !strings.EqualFold(filepath.Clean(strings.TrimPrefix(location, `\\?\`)), filepath.Join(root, "guest")) {
 			return errors.New("unexpected WSL guest version or installation path")
 		}
@@ -55,12 +70,18 @@ func checkWSL(name, root string) error {
 }
 
 func installWSL(ctx context.Context, name, root string) error {
+	if e := verifyRootFS(root); e != nil {
+		return e
+	}
 	if err := checkWSL(name, root); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	bin, err := WSLPath()
 	if err != nil {
 		return err
+	}
+	if _, e := os.Lstat(filepath.Join(root, "guest")); !errors.Is(e, os.ErrNotExist) {
+		return ErrRuntimeIntegrity
 	}
 	if _, err = runLocal(ctx, bin, "--import", name, filepath.Join(root, "guest"), filepath.Join(root, "rootfs.tar"), "--version", "2"); err != nil {
 		return err

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,18 +43,23 @@ func init() {
 }
 
 func newOCI(c *Client) *ociRuntime {
-	return &ociRuntime{client: c, platform: runtime.GOOS, pin: ReleaseEngine, bundle: ReleaseRuntime, run: runLocal, bridgeAllowed: bridgeAuthorized, wsl: WSLPath, verifyWSL: checkWSL, personalRoot: true}
+	home, _ := os.UserHomeDir()
+	return &ociRuntime{limaHome: filepath.Join(home, ".szgw-"+strings.TrimPrefix(c.Project(), "seenzus-gateway-")+"-"+ReleaseRuntime[:min(len(ReleaseRuntime), 10)]), client: c, platform: runtime.GOOS, pin: ReleaseEngine, bundle: ReleaseRuntime, run: runLocal, bridgeAllowed: bridgeAuthorized, wsl: WSLPath, verifyWSL: checkWSL, personalRoot: true, selinux: selinuxEnforcing}
 }
 
 type ociRuntime struct {
 	client                *Client
 	platform, pin, bundle string
+	limaHome              string
 	run                   localRunner
 	bridgeAllowed         func() bool
 	wsl                   func() (string, error)
 	verifyWSL             func(string, string) error
 	bridge                atomic.Bool
 	personalRoot          bool
+	payloadMu             sync.Mutex
+	checked               bool
+	selinux               func() (bool, error)
 }
 
 func (r *ociRuntime) Launch() Launch { return launch(r.client) }
@@ -121,6 +127,16 @@ func (r *ociRuntime) validate() error {
 	if err != nil || cfg.EnginePort != r.client.EnginePort || (cfg.EngineImage != "" && cfg.EngineImage != r.pin) {
 		return errors.New("runtime settings differ from the installed engine")
 	}
+	if r.personalRoot {
+		r.payloadMu.Lock()
+		defer r.payloadMu.Unlock()
+		if !r.checked {
+			if err := r.verifyPayload(); err != nil {
+				return err
+			}
+			r.checked = true
+		}
+	}
 	if r.platform == "windows" {
 		return r.verifyWSL(r.guestName(), RuntimeDir(r.client.Root, r.bundle))
 	}
@@ -128,6 +144,9 @@ func (r *ociRuntime) validate() error {
 }
 
 func (r *ociRuntime) Preflight(ctx context.Context) error {
+	r.payloadMu.Lock()
+	r.checked = false
+	r.payloadMu.Unlock()
 	if err := r.validate(); err != nil {
 		return err
 	}
@@ -277,7 +296,7 @@ func (r *ociRuntime) start(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	dir, err := r.mountPath(ctx)
+	dir, err := r.mountPath()
 	if err != nil {
 		return err
 	}
@@ -289,11 +308,38 @@ func (r *ociRuntime) start(ctx context.Context) error {
 		return r.confirmStart(ctx, state.id, id, err)
 	}
 	name := r.client.Project()
+	mount := dir + ":/config:rw"
+	if r.platform == "linux" {
+		label, e := r.selinux()
+		if e != nil {
+			return e
+		}
+		if label {
+			mount += ",Z"
+		}
+	}
 	args := []string{"run", "--detach", "--pull=never", "--name", name, "--label", ownerLabel + "=" + name, "--label", "ai.seenzus.runtime=" + r.bundle,
 		"--network", "host", "--userns", "keep-id:uid=1000,gid=1000", "--user", "1000:1000", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
-		"--volume", dir + ":/config:rw", "--env", "SEENZUS_LOOPBACK_PORT=" + port, id}
+		"--volume", mount, "--env", "SEENZUS_LOOPBACK_PORT=" + port, id}
 	cid, err := r.podman(ctx, args...)
 	return r.confirmStart(ctx, cid, id, err)
+}
+
+func selinuxEnforcing() (bool, error) {
+	data, e := os.ReadFile("/sys/fs/selinux/enforce")
+	if errors.Is(e, os.ErrNotExist) {
+		return false, nil
+	}
+	if e != nil {
+		return false, e
+	}
+	switch strings.TrimSpace(string(data)) {
+	case "0":
+		return false, nil
+	case "1":
+		return true, nil
+	}
+	return false, errors.New("cannot determine SELinux enforcement")
 }
 
 // A failed command can leave a running container if the receipt was lost.

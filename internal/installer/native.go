@@ -72,6 +72,13 @@ type nativePlatform struct {
 	enabled bool
 }
 
+func (p *nativePlatform) Verify(root string, source io.Reader, sum string) error {
+	if root != p.plan.data || sum != engine.ReleaseRuntime {
+		return engine.ErrRuntimeIntegrity
+	}
+	return engine.VerifyPayload(root, runtime.GOOS, sum, source)
+}
+
 func (p *nativePlatform) Trial(ctx context.Context, root string, source io.Reader, sum string) error {
 	if root != p.plan.data || sum != engine.ReleaseRuntime || !validDigest(sum) {
 		return ErrIntegrity

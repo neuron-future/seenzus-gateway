@@ -74,9 +74,28 @@ func TestNativeAtomicPayload(t *testing.T) {
 			if readFixture(t, path) != "test" {
 				t.Fatal("wrong bytes")
 			}
+			verify := func() error { return engine.VerifyPayload(root, tc.platform, sum, bytes.NewReader(tc.data)) }
+			if e := verify(); e != nil {
+				t.Fatal(e)
+			}
 			writeFixture(t, path, "owner")
+			if !errors.Is(verify(), engine.ErrRuntimeIntegrity) {
+				t.Fatal("modified payload accepted")
+			}
 			if !errors.Is(publish(t.Context(), tc.data), ErrIntegrity) || readFixture(t, path) != "owner" {
 				t.Fatal("overwrote modified package")
+			}
+			if e := os.Rename(path, path+".held"); e != nil {
+				t.Fatal(e)
+			}
+			if !errors.Is(verify(), engine.ErrRuntimeIntegrity) {
+				t.Fatal("missing file accepted")
+			}
+			if e := os.Mkdir(path, 0700); e != nil {
+				t.Fatal(e)
+			}
+			if !errors.Is(verify(), engine.ErrRuntimeIntegrity) {
+				t.Fatal("directory accepted")
 			}
 		})
 	}

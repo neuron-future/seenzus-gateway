@@ -74,6 +74,9 @@ func (p *nativePlatform) resumeCommand() (string, string, error) {
 		return "", "", err
 	}
 	args := []string{path, "install", "--mode", "task", "--yes"}
+	if p.plan.OpenWeb != nil {
+		args = append(args, "--open")
+	}
 	if p.plan.NoHosts {
 		args = append(args, "--no-hosts")
 	}

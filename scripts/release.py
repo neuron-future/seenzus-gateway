@@ -12,6 +12,7 @@ import check_compliance as policy
 import ota_release
 import engine_packages
 import distribution
+import platform_runtimes
 
 
 def add_file(archive, name, data, executable=False):
@@ -21,8 +22,10 @@ def add_file(archive, name, data, executable=False):
     archive.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
 
 
-def build(folder, version, engine_image=None, *, key=None, base=None, channel="stable", inventory=None, include_engine_version=False):
+def build(folder, version, engine_image=None, *, key=None, base=None, channel="stable", inventory=None, include_engine_version=False, runtimes=None):
     manifest = {"version": version, "engine": policy.ENGINE, "targets": {}}
+    if runtimes is not None:
+        manifest["runtimes"] = platform_runtimes.validate(runtimes, policy.TARGETS, engine_image)
     if include_engine_version:
         policy.require(key is not None and engine_image, "Engine version requires signed OTA with a pinned engine")
         manifest["engine_version"] = policy.ENGINE
@@ -40,6 +43,8 @@ def build(folder, version, engine_image=None, *, key=None, base=None, channel="s
                  f"-X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion={version}")
         if engine_image:
             flags += " -X github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngine=" + engine_image
+        if runtimes is not None:
+            flags += platform_runtimes.flags(runtimes[target])
         if key is not None:
             flags += " -X github.com/neuron-future/seenzus-gateway/internal/updater.publicKeyHex=" + ota_release.public_hex(key)
         env = dict(os.environ, CGO_ENABLED="0", GOOS=system, GOARCH=arch, GOFLAGS="")
@@ -108,6 +113,7 @@ def main():
                         help="Include signed Core version on an isolated compatible OTA channel")
     parser.add_argument("--engine-image", help="Immutable GHCR digest from the multi-platform build")
     parser.add_argument("--engine-packages", type=Path, help="Debian package inventory for --engine-image")
+    parser.add_argument("--runtime-manifest", type=Path, help="Trusted native runtime metadata keyed by target (use a separate output)")
     parser.add_argument("--ota-sign-stdin", action="store_true", help="Read a 32-byte Ed25519 seed from binary stdin")
     parser.add_argument("--ota-base-url", help="Direct HTTPS artifact root without a trailing slash")
     parser.add_argument("--ota-channel", choices=("stable", "beta"), help="Signed release channel (default stable)")
@@ -124,6 +130,11 @@ def main():
     elif args.ota_base_url is not None or args.ota_channel is not None:
         parser.error("Update options require --ota-sign-stdin")
     out = args.output.resolve()
+    runtimes = None
+    if args.runtime_manifest:
+        policy.require(args.output != policy.OUTPUT and out != policy.OUTPUT and not (out / "release").exists(),
+                       "Use a fresh dedicated output for native packages")
+        runtimes = platform_runtimes.validate(platform_runtimes.load(args.runtime_manifest), policy.TARGETS, args.engine_image)
     policy.require(out.is_relative_to(policy.OUTPUT) and policy.OUTPUT.resolve() == policy.OUTPUT,
                    "Output must be inside output/m3")
     if args.installer_output:
@@ -145,7 +156,7 @@ def main():
         folder.mkdir()
         build(folder, version, args.engine_image, key=key, base=args.ota_base_url,
               channel=args.ota_channel or "stable", include_engine_version=args.include_engine_version,
-              inventory=args.engine_packages.read_bytes() if args.engine_packages else None)
+              inventory=args.engine_packages.read_bytes() if args.engine_packages else None, runtimes=runtimes)
         policy.check_artifacts(folder, version)
         if args.proof_dir:
             distribution.sign(folder, args.tag, args.engine_packages.parent, args.proof_dir, key)
