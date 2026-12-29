@@ -28,6 +28,7 @@ type Source struct {
 	Title  string `json:"title"`
 }
 type Entity struct {
+	InstanceID  string `json:"-"`
 	ID          string `json:"id"`
 	StableID    string `json:"stable_id,omitempty"`
 	MainFeature bool   `json:"main_feature,omitempty"`
@@ -47,6 +48,7 @@ type Entity struct {
 	track       string
 }
 type Device struct {
+	InstanceID            string   `json:"-"`
 	ID                    string   `json:"id"`
 	Name                  string   `json:"name"`
 	Manufacturer          string   `json:"manufacturer,omitempty"`
@@ -311,6 +313,17 @@ func (p *Pool) RequestRefresh() {
 
 // AfterRemoval fences both the old view and any refresh begun before DELETE.
 func (p *Pool) AfterRemoval() { p.invalidate(true) }
+
+// ProjectionChanged fences queued MQTT observations when the connector
+// rotates device instance IDs without an engine registry change.
+func (p *Pool) ProjectionChanged() {
+	p.mu.Lock()
+	p.generation++
+	p.signal()
+	p.mu.Unlock()
+	// A concurrent refresh may have lost the publication race.
+	p.RequestRefresh()
+}
 
 func (p *Pool) invalidate(refresh bool) {
 	p.mu.Lock()

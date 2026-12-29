@@ -46,9 +46,10 @@ func uuid() string {
 }
 
 type Binding struct {
-	Cloud                                               *cloudBinding `json:"binding_unbind_v1,omitempty"`
-	BindingID                                           string        `json:"binding_id,omitempty"`
-	PairOwner                                           string        `json:",omitempty"`
+	CatalogRemoval                                      removalCredential `json:"catalog_removal,omitempty,omitzero"`
+	Cloud                                               *cloudBinding     `json:"binding_unbind_v1,omitempty"`
+	BindingID                                           string            `json:"binding_id,omitempty"`
+	PairOwner                                           string            `json:",omitempty"`
 	WorldID, WorldName                                  string
 	Pending                                             *pendingCommit `json:",omitempty"`
 	Environment                                         string         `json:",omitempty"`
@@ -193,6 +194,9 @@ func state(b Binding, e pool.Entity, source, msg string) object {
 }
 func stateAt(b Binding, e pool.Entity, source, msg, ts string) object {
 	p := object{"bridgeId": b.BridgeID, "eventId": uuid(), "entityId": e.ID, "state": e.State, "attributes": e.Attributes, "available": e.Available, "ts": ts, "source": source}
+	if e.InstanceID != "" {
+		p["deviceId"], p["instanceId"] = e.DeviceID, e.InstanceID
+	}
 	if msg != "" {
 		p["correlationMsgId"] = msg
 	}
@@ -224,7 +228,7 @@ func catalogStructureDigest(s pool.Snapshot) string {
 	}
 	for _, d := range orderedByID(s.Devices, func(d pool.Device) string { return d.ID }) {
 		sources := orderedByID(d.Sources, func(src pool.Source) string { return src.ID })
-		if enc.Encode([]any{d.ID, d.Name, d.AreaID, d.Manufacturer, d.Model, d.ModelID, d.ViaDeviceID, sources, len(d.Entities)}) != nil {
+		if enc.Encode([]any{d.ID, d.InstanceID, d.Name, d.AreaID, d.Manufacturer, d.Model, d.ModelID, d.ViaDeviceID, sources, len(d.Entities)}) != nil {
 			return ""
 		}
 		for _, e := range orderedByID(d.Entities, func(e pool.Entity) string { return e.ID }) {
@@ -284,6 +288,9 @@ func catalog(b Binding, s pool.Snapshot, source, msg string) object {
 			}
 		}
 		item := object{"deviceId": d.ID, "name": d.Name, "displayName": d.Name, "configEntries": d.Sources, "entities": ents, "entityCount": len(ents), "availableEntityCount": avail, "primaryDomain": primary, "online": avail > 0, "primaryAvailable": domains[primary]}
+		if d.InstanceID != "" {
+			item["instanceId"] = d.InstanceID
+		}
 		for k, v := range map[string]string{"areaId": d.AreaID, "manufacturer": d.Manufacturer, "model": d.Model, "modelId": d.ModelID, "viaDeviceId": d.ViaDeviceID} {
 			if v != "" {
 				item[k] = v

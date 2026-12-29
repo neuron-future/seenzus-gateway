@@ -35,6 +35,11 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	catalogEpoch           string // verified in this process, protected by life
+	catalogWake            chan struct{}
+	catalogCancel          context.CancelFunc
+	catalogView            atomic.Pointer[catalogProjection]
+	catalogChanged         func()
 	cloud                  cloudSync
 	origins                map[string]string // Immutable administrator policy for new relay invitations.
 	trust                  map[string]bool   // nil keeps the original environment-only policy.
@@ -89,7 +94,9 @@ func NewWithAgentsAndUpdates(root string, p *pool.Pool, agents *access.Store, up
 	if p != nil {
 		p.OnRegistry = c.observeRegistry
 		c.afterRemoval = p.AfterRemoval
+		c.catalogChanged = p.ProjectionChanged
 	}
+	c.catalogWake = make(chan struct{}, 1)
 	return c
 }
 
@@ -191,6 +198,10 @@ func (c *Connector) stop() {
 }
 func (c *Connector) Run(ctx context.Context) {
 	c.life.Lock()
+	c.catalogEpoch = ""
+	if rec, err := readRecordFile(c.root); err == nil && rec.Catalog != nil && c.syncBindingRecord() == nil {
+		c.projectCatalog(rec)
+	}
 	c.resetChecks()
 	c.parent = ctx
 	b, e := c.load()
@@ -209,6 +220,7 @@ func (c *Connector) Run(ctx context.Context) {
 	c.life.Unlock()
 	var receipts sync.WaitGroup
 	receipts.Go(func() { c.receiptLoop(ctx) })
+	receipts.Go(func() { c.catalogLoop(ctx) })
 	defer receipts.Wait()
 	c.reconcile(ctx, "")
 	c.life.Lock()
@@ -274,6 +286,19 @@ func (c *Connector) status(b Binding) object {
 	cfg, cfgErr := config.Load(c.root)
 	result := object{"machine_name": first(cfg.MachineName, c.defaultName()), "pending_commit": b.Pending != nil, "ha_instance_id": cfg.InstallID, "world_name": b.WorldName, "world_id": b.WorldID, "source_name": b.SourceName, "source_id": b.SourceID, "device_count": count, "catalog_ready": connected && ready, "environment": first(b.Environment, b.SourceName), "kind": "seenzus", "suggest": cfgErr == nil && b.Broker == "" && cfg.SeenzusTip != TipDeclined, "bound": b.Broker != "" && b.Pending == nil, "pending_cleanup": b.Retiring, "connected": connected, "bridge_id": b.BridgeID, "topic_root": b.TopicRoot, "request_count": c.requests.Load(), "error_count": c.errors.Load()}
 	// A recorded refusal suppresses suggestions, never an explicit future bind.
+	if b.Broker != "" && b.Pending == nil {
+		result["catalog_removal_enabled"] = false
+		switch {
+		case b.CatalogRemoval.Proof == "":
+			result["catalog_removal_reason"] = "pairing_missing_catalog_removal_proof"
+		case !c.removalAuthorized(b):
+			result["catalog_removal_reason"] = "pairing_not_authorized"
+		case c.catalogEpoch == "":
+			result["catalog_removal_reason"] = "disabled_or_unverified"
+		default:
+			result["catalog_removal_enabled"] = true
+		}
+	}
 	switch {
 	case b.Broker != "" || b.Pending != nil:
 		result["setup_choice"] = "seenzus"
@@ -482,6 +507,7 @@ func (c *Connector) storeBinding(b, next Binding) (any, error) {
 	}
 	if next.Pending == nil {
 		c.wakeBinding(next)
+		c.wakeCatalog()
 	}
 	c.notify()
 	return c.status(next), nil

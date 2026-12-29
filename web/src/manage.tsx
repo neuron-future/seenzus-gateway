@@ -364,6 +364,10 @@ export function AccessPanel({
                   tr(" · 心跳 ", " · heartbeat ") + connector.heartbeat_seconds + tr(" 秒前", connector.heartbeat_seconds === 1 ? " second ago" : " seconds ago")}
               </small>
             )}
+            {connector.bound && connector.catalog_removal_enabled === false &&
+              connector.catalog_removal_reason === "pairing_missing_catalog_removal_proof" && (
+                <small>{tr("当前配对缺少同步删除授权。移除集成时，云端设备不会自动删除。", "This pairing lacks permission to delete cloud devices automatically when you remove an integration.")}</small>
+              )}
           </div>
           {admin && !connector.pending_commit &&
             (connector.bound ? (

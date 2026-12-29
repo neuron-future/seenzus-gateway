@@ -31,13 +31,28 @@ func removalFixture(t *testing.T) (*Connector, *syncFixturePool, Binding) {
 	t.Helper()
 	c := testPairConnector(t)
 	c.parent = nil
-	b := storeUnbindFixture(t, c, Binding{Broker: "mqtt://127.0.0.1:1", BridgeID: "bridge", TopicRoot: "test"})
+	b := storeUnbindFixture(t, c, Binding{Broker: "mqtt://127.0.0.1:1", BridgeID: "bridge", TopicRoot: "test", Source: "web_pair", Environment: "cn", CatalogRemoval: removalCredential{environments["cn"], "bridge", fixtureProof()}})
 	s := removalSnapshot("a", "b", "shared")
 	s.Owners["shared"] = ""
 	p := &syncFixturePool{changed: make(chan struct{}), view: s}
 	c.pool = p
 	c.afterRemoval = func() { p.replace(pool.Snapshot{}) }
+	seedRemovalLedger(t, c, b)
 	return c, p, b
+}
+
+func seedRemovalLedger(t *testing.T, c *Connector, b Binding) {
+	t.Helper()
+	c.catalogEpoch = uuid()
+	l := newCatalogLedger(b, c.catalogEpoch)
+	l.Next = 2
+	for _, id := range []string{"a", "b", "new", "shared"} {
+		l.Instances[id] = uuid()
+		l.Members = append(l.Members, catalogMember{id, l.Instances[id]})
+	}
+	if err := c.publishBinding(bindingRecord{Binding: b, Catalog: l}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func removalRecord(t *testing.T, c *Connector) bindingRecord {
@@ -169,7 +184,7 @@ func TestActiveRemovalRecoveryReaddAndAck(t *testing.T) {
 	// Even a hidden device with a different owner vetoes late deletion.
 	c.observeRegistry(pool.DeviceOwners{"a": "other"})
 	c.observeRegistry(pool.DeviceOwners{})
-	restarted := &Connector{root: c.root, pool: p, afterRemoval: c.afterRemoval}
+	restarted := &Connector{root: c.root, pool: p, afterRemoval: c.afterRemoval, catalogEpoch: c.catalogEpoch}
 	got, err = restarted.readyRemovals(b)
 	if err != nil || len(got) != 1 || !slices.Equal(got[0].DeviceIDs, []string{"b"}) || got[0].removalKey != key {
 		t.Fatal("lost or resurrected devices", err)
@@ -325,11 +340,16 @@ func TestActiveRemovalLegacyRestoreDoesNotRollBackAck(t *testing.T) {
 }
 
 func TestActiveRemovalCloudRetirement(t *testing.T) {
+	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "fixture")
 	f := cloudTest(t, func(*unbindFixture, string, object) (int, object) {
 		t.Error("unexpected cloud request")
 		return 500, nil
 	})
 	c := f.c
+	c.trust = map[string]bool{"fixture": true}
+	f.b.Environment = "fixture"
+	f.b.CatalogRemoval = removalCredential{f.b.Cloud.API, f.b.BridgeID, fixtureProof()}
+	seedRemovalLedger(t, c, f.b)
 	p := &syncFixturePool{changed: make(chan struct{}), view: removalSnapshot("a")}
 	c.pool = p
 	if err := prepareTestRemoval(t, c)(); err != nil {
@@ -343,4 +363,58 @@ func TestActiveRemovalCloudRetirement(t *testing.T) {
 	if !rec.Retiring || len(rec.Receipts) != 1 || len(rec.Removals) != 0 {
 		t.Fatal("cloud retirement did not atomically invalidate deletion")
 	}
+}
+
+// Local phase-one queue probes only. Production settlement requires the seven-field HTTPS receipt.
+// Reopen and fence the durable outbox at each read, including the first
+// read after restart. Never return events against an unsynchronized pool.
+func (c *Connector) readyRemovals(b Binding) ([]removalEvent, error) {
+	c.life.Lock()
+	defer c.life.Unlock()
+	snap, changed := c.pool.View()
+	if !snap.Ready || snap.Owners == nil {
+		return nil, nil
+	}
+	rec, err := readRecordFile(c.root)
+	if err != nil || rec.BridgeID != b.BridgeID || rec.BindingID != b.BindingID || !activeForRemoval(rec.Binding) {
+		return nil, err
+	}
+	if _, err = validatedBinding(rec.Binding); err != nil || c.syncBindingRecord() != nil {
+		return nil, unavailable()
+	}
+	if err = c.pruneRemovals(&rec, snap.Owners); err != nil {
+		return nil, err
+	}
+	var events []removalEvent
+	for _, e := range rec.Removals {
+		if e.current(rec.Binding) && e.State == readyToSend && e.Seq > 0 && e.Seq <= rec.RemovalSeq &&
+			e.EventID != "" && e.EntryID != "" && len(e.DeviceIDs) != 0 {
+			events = append(events, e)
+		}
+	}
+	// Syncing or pruning may have yielded to a registry update. The observer
+	// will run once life is released. Do not hand off a now-stale view.
+	select {
+	case <-changed:
+		return nil, nil
+	default:
+		return events, nil
+	}
+}
+
+func (c *Connector) ackRemoval(key removalKey) error {
+	c.life.Lock()
+	defer c.life.Unlock()
+	rec, err := readRecordFile(c.root)
+	if err != nil || !key.current(rec.Binding) {
+		return err
+	}
+	for i, e := range rec.Removals {
+		if e.removalKey == key && e.State == readyToSend {
+			rec.Removals = slices.Delete(rec.Removals, i, i+1)
+			return c.publishBinding(rec)
+		}
+	}
+	// A previous ACK may have replaced the file but failed its last sync.
+	return c.syncBindingRecord()
 }

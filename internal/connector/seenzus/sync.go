@@ -40,7 +40,7 @@ func captureView(p devicePool) poolView {
 
 func (p *sessionPublisher) captureView() poolView {
 	seq := p.stateSeq.Load()
-	v := captureView(p.connector.pool)
+	v := captureView(p.connector.mqttPool(p.binding))
 	v.capturedSeq = seq
 	v.hasSeq = true
 	return v
@@ -294,7 +294,7 @@ func (p *sessionPublisher) sendStateInGeneration(ctx context.Context, e pool.Ent
 	}
 	var view stateSnapshot
 	if p.connector != nil && p.connector.pool != nil {
-		v, changed := p.connector.pool.View()
+		v, changed := p.connector.mqttPool(p.binding).View()
 		if expected != nil {
 			if !v.Ready || v.Generation != *expected {
 				return nil
@@ -419,7 +419,7 @@ func (p *sessionPublisher) submitObserved(ctx context.Context, s *stateSnapshot,
 	for ctx.Err() == nil {
 		select {
 		case <-s.revision:
-			if !s.refresh(p.connector.pool) {
+			if !s.refresh(p.connector.mqttPool(p.binding)) {
 				return nil, invalidated
 			}
 		default:
@@ -833,7 +833,7 @@ func (j *mqttJob) recheck(p *sessionPublisher, stage sendDecision) (sendDecision
 	for w != nil {
 		select {
 		case <-w.view.revision:
-			v, next := p.connector.pool.View()
+			v, next := p.connector.mqttPool(p.binding).View()
 			w.view.revision = next
 			if !v.Ready {
 				return invalidated, "pool_unready"

@@ -19,9 +19,11 @@ type removalKey struct {
 
 type removalEvent struct {
 	removalKey
-	EntryID   string   `json:"entry_id"`
-	DeviceIDs []string `json:"device_ids"`
-	State     string   `json:"state"`
+	EntryID   string            `json:"entry_id"`
+	DeviceIDs []string          `json:"device_ids"`
+	State     string            `json:"state"`
+	Epoch     string            `json:"epoch"`
+	Instances map[string]string `json:"instances"`
 }
 
 const (
@@ -57,22 +59,23 @@ func (c *Connector) PrepareRemoval(entry string) (confirm func() error, ownershi
 	if _, err = validatedBinding(rec.Binding); err != nil || rec.RemovalSeq == ^uint64(0) {
 		return nil, known, unavailable()
 	}
-	if !activeForRemoval(rec.Binding) {
+	l := rec.Catalog
+	if !c.removalAuthorized(rec.Binding) || !l.current(rec.Binding) || l.Stopped || l.Next <= 1 || c.catalogEpoch != l.Epoch {
 		return nil, known, nil
 	}
-	// Use the same lazy upgrade as authenticated local binding status.
-	if rec.BindingID == "" {
-		rec.BindingID, err = config.Random()
-		if err != nil {
-			return nil, known, unavailable()
+	instances := map[string]string{}
+	for _, id := range ids {
+		if !generationID.MatchString(l.Instances[id]) {
+			return nil, false, nil
 		}
+		instances[id] = l.Instances[id]
 	}
 	rec.RemovalSeq++
 	key := removalKey{rec.BridgeID, rec.BindingID, uuid(), rec.RemovalSeq}
 	if !key.current(rec.Binding) {
 		return nil, known, unavailable()
 	}
-	rec.Removals = append(rec.Removals, removalEvent{key, entry, ids, pendingRemove})
+	rec.Removals = append(rec.Removals, removalEvent{key, entry, ids, pendingRemove, l.Epoch, instances})
 	if c.publishBinding(rec) != nil {
 		return nil, known, unavailable()
 	}
@@ -89,6 +92,7 @@ func (c *Connector) confirmRemoval(key removalKey) error {
 	c.life.Lock()
 	defer c.life.Unlock()
 	c.afterRemoval()
+	defer c.wakeCatalog()
 	rec, err := readRecordFile(c.root)
 	if err != nil || !key.current(rec.Binding) {
 		return err
@@ -110,6 +114,7 @@ func (c *Connector) confirmRemoval(key removalKey) error {
 func (c *Connector) observeRegistry(owners pool.DeviceOwners) {
 	c.life.Lock()
 	defer c.life.Unlock()
+	defer c.wakeCatalog()
 	rec, err := readRecordFile(c.root)
 	if err == nil {
 		err = c.pruneRemovals(&rec, owners)
@@ -135,11 +140,18 @@ func (c *Connector) pruneRemovals(rec *bindingRecord, owners pool.DeviceOwners) 
 		before := len(e.DeviceIDs)
 		e.DeviceIDs = slices.DeleteFunc(e.DeviceIDs, func(id string) bool {
 			owner, present := owners[id]
-			return c.blockedDevices[id] || present && (e.State == readyToSend || owner != e.EntryID)
+			prune := c.blockedDevices[id] || present && (e.State == readyToSend || owner != e.EntryID)
+			if prune && e.State == readyToSend {
+				rec.Catalog.reappeared(id)
+			}
+			return prune
 		})
 		changed = changed || len(e.DeviceIDs) != before
 	}
 	if changed {
+		if rec.Catalog != nil && rec.Catalog.Flight != nil && rec.Catalog.Flight.Cancel && c.catalogCancel != nil {
+			c.catalogCancel()
+		}
 		rec.Removals = slices.DeleteFunc(rec.Removals, func(e removalEvent) bool { return len(e.DeviceIDs) == 0 })
 		if err := c.publishBinding(*rec); err != nil {
 			return unavailable()
@@ -147,57 +159,4 @@ func (c *Connector) pruneRemovals(rec *bindingRecord, owners pool.DeviceOwners) 
 	}
 	c.blockedDevices = nil
 	return nil
-}
-
-// Reopen and fence the durable outbox at each read, including the first
-// read after restart. Never return events against an unsynchronized pool.
-func (c *Connector) readyRemovals(b Binding) ([]removalEvent, error) {
-	c.life.Lock()
-	defer c.life.Unlock()
-	snap, changed := c.pool.View()
-	if !snap.Ready || snap.Owners == nil {
-		return nil, nil
-	}
-	rec, err := readRecordFile(c.root)
-	if err != nil || rec.BridgeID != b.BridgeID || rec.BindingID != b.BindingID || !activeForRemoval(rec.Binding) {
-		return nil, err
-	}
-	if _, err = validatedBinding(rec.Binding); err != nil || c.syncBindingRecord() != nil {
-		return nil, unavailable()
-	}
-	if err = c.pruneRemovals(&rec, snap.Owners); err != nil {
-		return nil, err
-	}
-	var events []removalEvent
-	for _, e := range rec.Removals {
-		if e.current(rec.Binding) && e.State == readyToSend && e.Seq > 0 && e.Seq <= rec.RemovalSeq &&
-			e.EventID != "" && e.EntryID != "" && len(e.DeviceIDs) != 0 {
-			events = append(events, e)
-		}
-	}
-	// Syncing or pruning may have yielded to a registry update. The observer
-	// will run once life is released. Do not hand off a now-stale view.
-	select {
-	case <-changed:
-		return nil, nil
-	default:
-		return events, nil
-	}
-}
-
-func (c *Connector) ackRemoval(key removalKey) error {
-	c.life.Lock()
-	defer c.life.Unlock()
-	rec, err := readRecordFile(c.root)
-	if err != nil || !key.current(rec.Binding) {
-		return err
-	}
-	for i, e := range rec.Removals {
-		if e.removalKey == key && e.State == readyToSend {
-			rec.Removals = slices.Delete(rec.Removals, i, i+1)
-			return c.publishBinding(rec)
-		}
-	}
-	// A previous ACK may have replaced the file but failed its last sync.
-	return c.syncBindingRecord()
 }

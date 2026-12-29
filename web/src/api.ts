@@ -57,6 +57,8 @@ export type Connector = {
   can_dismiss?: boolean;
   setup_choice?: string;
   catalog_ready?: boolean;
+  catalog_removal_enabled?: boolean;
+  catalog_removal_reason?: string;
   machine_name?: string;
   bound?: boolean;
   connected?: boolean;

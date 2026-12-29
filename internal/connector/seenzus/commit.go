@@ -74,6 +74,9 @@ func (p *directPair) exchanged(payload object) (Binding, error) {
 			return Binding{}, invalid()
 		}
 	}
+	if err := p.acceptRemoval(payload, &b); err != nil {
+		return Binding{}, err
+	}
 	return b, nil
 }
 
@@ -98,17 +101,24 @@ func (c *Connector) exchangePair(p *directPair, code string, denied bool) (any, 
 	if p.cancel != nil {
 		p.cancel()
 	}
-	if denied || guarded(p.issuer, func() error { return nil }) != nil {
+	if denied || !time.Now().Before(p.expires) || guarded(p.issuer, func() error { return nil }) != nil {
 		c.lastFailure = "pairing_denied"
 		c.clearPair()
 		return nil, "", invalid()
 	}
 	parent := c.parent
 
-	c.life.Unlock()
-	payload, err := pairingRequest(parent, p.cloud.API, "POST", "callback/exchange", object{
+	body := object{
 		"sessionId": p.cloud.ID, "state": p.cloud.State, "code": code, "commitMode": "deferred",
-	})
+	}
+	if p.removalVerifier != "" {
+		body["catalogRemovalVersion"], body["catalogRemovalVerifier"] = 1, p.removalVerifier
+		if p.device != nil {
+			body["deviceSecret"] = p.device.secret
+		}
+	}
+	c.life.Unlock()
+	payload, err := pairingRequest(parent, p.cloud.API, "POST", "callback/exchange", body)
 	token := str(obj(payload["commit"])["token"])
 	var next Binding
 	if err == nil {
@@ -135,7 +145,7 @@ func (c *Connector) exchangePair(p *directPair, code string, denied bool) (any, 
 			c.browserCommitID, c.browserWindow = next.SessionID, p.issuer.Window
 		}
 		var final string
-		result, final, err = c.resumeCommit(parent, next)
+		result, final, err = c.resumeCommitGuarded(parent, next, p.removalVerifier)
 		if final != "" {
 			link = final
 		}
@@ -143,7 +153,10 @@ func (c *Connector) exchangePair(p *directPair, code string, denied bool) (any, 
 			return result, "", err
 		}
 	}
-	secrets := []string{p.cloud.State, code, token, next.Username, next.Password}
+	secrets := []string{p.cloud.State, code, token, next.Username, next.Password, p.removalVerifier, next.CatalogRemoval.Proof}
+	if p.device != nil {
+		secrets = append(secrets, p.device.secret)
+	}
 	if next.Cloud != nil {
 		secrets = append(secrets, next.Cloud.Proof, next.Cloud.ID)
 	}
@@ -247,6 +260,10 @@ func minTime(a, b time.Time) time.Time {
 // life is held on entry and exit. Re-read the private record before applying
 // any remote answer so a late response cannot overwrite restored state.
 func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, error) {
+	return c.resumeCommitGuarded(ctx, b, "")
+}
+
+func (c *Connector) resumeCommitGuarded(ctx context.Context, b Binding, verifier string) (any, string, error) {
 	if c.syncBindingRecord() != nil {
 		return nil, "", unavailable()
 	}
@@ -323,7 +340,7 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 		return nil, "", unavailable()
 	}
 	current, e := c.load()
-	if e != nil || current.Pending == nil || *current.Pending != *p || current.SessionID != b.SessionID || current.PairOwner != b.PairOwner || !sameCloud(current.Cloud, b.Cloud) {
+	if e != nil || current.Pending == nil || *current.Pending != *p || current.SessionID != b.SessionID || current.PairOwner != b.PairOwner || !sameCloud(current.Cloud, b.Cloud) || current.CatalogRemoval != b.CatalogRemoval {
 		return nil, "", unavailable()
 	}
 	// As in finishDirect, take life before the token-store lock. The final
@@ -338,8 +355,12 @@ func (c *Connector) resumeCommit(ctx context.Context, b Binding) (any, string, e
 		if reply == nil {
 			return nil
 		}
+		source := first(str(reply["sourceId"]), current.SourceID)
+		if proof := current.CatalogRemoval.Proof; proof != "" && (strings.Contains(source, proof) || verifier != "" && strings.Contains(source, verifier)) {
+			return invalid()
+		}
 		current.Pending = nil
-		current.SourceID = first(str(reply["sourceId"]), current.SourceID)
+		current.SourceID = source
 		var err error
 		out, err = c.storeBinding(b, current)
 		return err

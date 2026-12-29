@@ -86,6 +86,7 @@ func TestPendingAgentRevocation(t *testing.T) {
 					reply["environment"], reply["protocolVersion"] = "cn", 2
 					reply["pairingPageUrl"] = "https://app.seenzus.cn/pair?state=" + state
 				case "callback/exchange":
+					reply["catalogRemoval"] = map[string]any{"version": 1, "bridgeId": "fixture", "proof": strings.Repeat("A", 43)}
 					reply["mqtt"] = map[string]any{"bridgeId": "fixture", "host": "127.0.0.1", "port": ln.Addr().(*net.TCPAddr).Port, "scheme": "mqtt", "username": "fixture", "password": "synthetic-password"}
 					reply["commit"] = map[string]any{"token": proof, "expiresAt": time.Now().Add(time.Hour)}
 				case "callback/commit":
