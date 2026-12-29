@@ -21,7 +21,7 @@ function proofChanged() {
 
 function read(): StoredProof | null {
   try {
-    const value = localStorage.getItem(key);
+    const value = localStorage.getItem(key) || sessionStorage.getItem(key);
     return value ? JSON.parse(value) : memory;
   } catch {
     return memory;
@@ -33,6 +33,7 @@ function clear() {
   clearTimeout(timer);
   try {
     localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
   } catch {
     /* Memory-only browser mode. */
   }
@@ -71,7 +72,7 @@ export function sessionProof(): string | undefined {
 export function rememberSession(data: {
   proof?: string;
   proof_expires_at?: string;
-}) {
+}, remember = true) {
   const expires = Date.parse(data?.proof_expires_at || "");
   if (
     typeof data?.proof !== "string" ||
@@ -83,7 +84,8 @@ export function rememberSession(data: {
   }
   memory = { value: data.proof, expires };
   try {
-    localStorage.setItem(key, JSON.stringify(memory));
+    (remember ? sessionStorage : localStorage).removeItem(key);
+    (remember ? localStorage : sessionStorage).setItem(key, JSON.stringify(memory));
   } catch {
     /* Keep in memory for this page. */
   }

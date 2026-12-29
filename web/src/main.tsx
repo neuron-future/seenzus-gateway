@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, message, type Scope } from "./api";
 import { AuthPage, consumePairingReturn } from "./auth";
 import { Dashboard } from "./dashboard";
-import { Brand, LangToggle, Login, Notice, Theme } from "./ui";
+import { Brand, LangToggle, Login, Notice, Theme, type OwnerState } from "./ui";
 import "./style.css";
 import "./workspace.css";
 
@@ -19,7 +19,11 @@ function takeTicket() {
 let ticket = takeTicket();
 if (authID) consumePairingReturn(location.search);
 function App() {
-  useLang();
+  const lang = useLang();
+  const [owner, setOwner] = useState<OwnerState>();
+  useEffect(() => {
+    if (owner?.name) document.title = owner.name + " · " + location.host;
+  }, [owner?.name, lang]);
   const mayBootstrap = useRef(true);
   const [scope, setScope] = useState<Scope | null | undefined>(undefined),
     [error, setError] = useState(""),
@@ -29,6 +33,14 @@ function App() {
     setError("");
     let explicitTicket = false;
     const open = async () => {
+      const state = await api<OwnerState>("owner-state", {}, ctrl.signal).catch((e) => {
+        // Older token-only and reverse-proxy dashboards have no owner endpoint.
+        if (e instanceof ApiError && ([401, 403, 404].includes(e.status) ||
+          (ticket !== null && loopback && e.code === "owner_unavailable"))) return undefined;
+        throw e;
+      });
+      if (ctrl.signal.aborted) return { scope: null };
+      setOwner(state);
       if (ticket !== null) {
         explicitTicket = true;
         const value = ticket;
@@ -46,13 +58,21 @@ function App() {
           ctrl.signal,
         );
       }
+      if (state?.pending) return { scope: null };
       try {
         return await api<{ scope: Scope }>("me", {}, ctrl.signal);
       } catch (e) {
+        if (e instanceof ApiError && e.status === 401 && state && state.phase !== "login") {
+          const fresh = await api<OwnerState>("owner-state", {}, ctrl.signal);
+          if (ctrl.signal.aborted) return { scope: null };
+          setOwner(fresh);
+          if (fresh.pending || fresh.phase === "login") return { scope: null };
+        }
         if (
           !(e instanceof ApiError) ||
           e.status !== 401 ||
           !mayBootstrap.current ||
+          state?.phase === "login" ||
           !loopback
         )
           throw e;
@@ -61,7 +81,7 @@ function App() {
       }
     };
     open()
-      .then((v) => setScope(v.scope))
+      .then((v) => { if (!ctrl.signal.aborted) setScope(v.scope); })
       .catch((e) => {
         if (ctrl.signal.aborted) return;
         if (e instanceof ApiError && [400, 401, 403, 404].includes(e.status)) {
@@ -72,7 +92,6 @@ function App() {
     return () => ctrl.abort();
   }, [attempt]);
   useEffect(() => {
-    const expired = () => setScope(null);
     const changed = () => {
       mayBootstrap.current = false;
       setScope(undefined);
@@ -86,11 +105,11 @@ function App() {
       retry((n) => n + 1);
     };
     window.addEventListener("hashchange", link);
-    window.addEventListener("seenzus-gateway:expired", expired);
+    window.addEventListener("seenzus-gateway:expired", changed);
     window.addEventListener("seenzus-gateway:session-changed", changed);
     return () => {
       window.removeEventListener("hashchange", link);
-      window.removeEventListener("seenzus-gateway:expired", expired);
+      window.removeEventListener("seenzus-gateway:expired", changed);
       window.removeEventListener("seenzus-gateway:session-changed", changed);
     };
   }, []);
@@ -105,8 +124,11 @@ function App() {
   if (scope === null)
     return (
       <Login
+        owner={owner}
+        onOwner={setOwner}
         notice={error}
-        done={(v) => {
+        done={(v, claimed) => {
+          if (claimed && owner) setOwner({ ...owner, pending: false, phase: "login", legacy: false });
           setError("");
           setScope(v);
         }}
@@ -162,7 +184,8 @@ function App() {
   return authID ? (
     <AuthPage id={authID} />
   ) : (
-    <Dashboard scope={scope} logout={loopback && scope === "admin" ? undefined : logout} />
+    <Dashboard scope={scope} gatewayName={owner?.name}
+      logout={loopback && scope === "admin" && owner?.phase !== "login" ? undefined : logout} />
   );
 }
 render(<App />, document.getElementById("app")!);

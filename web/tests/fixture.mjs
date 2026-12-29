@@ -211,6 +211,8 @@ const handleRequest = async (req, res) => {
       cookie = (req.headers.cookie || "").split("=")[1],
       session = cookies.get(cookie),
       scope = session?.scope;
+    // Exercise compatibility with the token-only legacy dashboard.
+    if (route === "owner-state") return err(res, 404);
     if (["login", "local-bootstrap", "ticket-login"].includes(route)) {
       if (route === "local-bootstrap") {
         if (!autoLogin) return err(res, 403);

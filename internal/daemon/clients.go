@@ -248,11 +248,15 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		fail(w, 2, 405, "method", "Use POST.")
 		return
 	}
-	if r.Header.Get("X-seenzus-gateway-Web") != "1" {
+	if !oneHeader(r, "X-seenzus-gateway-Web", "1") {
 		fail(w, 3, 403, "csrf", "The browser request header is required.")
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/web/")
+	if path == "owner-state" || path == "owner-setup" || path == "owner-login" {
+		s.serveOwner(w, r, base, path)
+		return
+	}
 	if path == "local-bootstrap" || path == "ticket-login" {
 		s.browserEntry(w, r, base, path)
 		return
@@ -303,7 +307,7 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		s.browsers.mu.Lock()
 		delete(s.browsers.sessions, browser)
 		s.browsers.mu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: "", Path: "/api/web/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: s.cookieName(base), Value: "", Path: "/api/web/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 		value = true
 	case "tokens":
 		if s.scope(p) != access.Admin {

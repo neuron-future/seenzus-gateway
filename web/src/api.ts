@@ -110,6 +110,7 @@ export type Update = {
   notes_summary?: string;
 };
 export type Status = {
+  dashboard?: { name: string };
   update?: Update;
   engine?: { managed?: boolean };
   pool?: { ready?: boolean; alerts?: { id?: string; state?: string }[] };
@@ -189,7 +190,7 @@ export async function api<T>(
   let response: Response;
   const deviceWrite = route === "command" && body.group === "device" &&
     body.action === "call" && (body.args as Args | undefined)?.dry_run !== true;
-  const login = ["login", "local-bootstrap", "ticket-login"].includes(route);
+  const login = ["login", "local-bootstrap", "ticket-login", "owner-setup", "owner-login"].includes(route);
   const proof = sessionProof();
   try {
     response = await fetch("/api/web/" + route, {
@@ -225,6 +226,7 @@ export async function api<T>(
     if (
       response.status === 401 &&
       route !== "me" &&
+      route !== "owner-state" &&
       !login &&
       forgetSession(proof)
     )
@@ -237,7 +239,7 @@ export async function api<T>(
     );
   }
   if (login) {
-    rememberSession(msg.data);
+    rememberSession(msg.data, body.remember !== false);
     return { scope: msg.data.scope } as T;
   }
   if (route === "logout") forgetSession(proof);

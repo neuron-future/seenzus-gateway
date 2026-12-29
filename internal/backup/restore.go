@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/mountguard"
 )
 
@@ -97,7 +98,7 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (_ any, resu
 		return map[string]any{"id": id, "dry_run": true, "authenticated": true}, nil
 	}
 
-	if err = Recover(m.root); err != nil {
+	if err = recoverFiles(m.root); err != nil {
 		return nil, err
 	}
 	txn := filepath.Join(m.root, transaction)
@@ -144,6 +145,9 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (_ any, resu
 			return nil, errors.Join(err, m.restart(ctx))
 		}
 	}
+	if err = config.PrepareOwnerRestore(m.root, incoming); err != nil {
+		return nil, errors.Join(err, m.restart(ctx))
+	}
 	present := make(map[string]bool, len(managed))
 	for _, name := range managed {
 		st, err := os.Lstat(filepath.Join(m.root, name))
@@ -187,7 +191,7 @@ func (m *Manager) restore(ctx context.Context, id string, dry bool) (_ any, resu
 			return nil, errors.Join(commitErr, err)
 		}
 	}
-	if err = Recover(m.root); err != nil {
+	if err = recoverFiles(m.root); err != nil {
 		return nil, errors.Join(commitErr, err)
 	}
 	return nil, errors.Join(commitErr, m.restart(ctx))
@@ -244,6 +248,16 @@ func replace(ctx context.Context, base, txn string, present map[string]bool) err
 // Recover finishes an interrupted local restore. Call before loading gateway
 // configuration on startup. Only a complete replacement can carry "committed".
 func Recover(base string) error {
+	// Avoid creating an owner lock in a not-yet-initialized data directory.
+	if _, err := os.Lstat(filepath.Join(base, transaction)); errors.Is(err, os.ErrNotExist) {
+		if _, err = os.Lstat(filepath.Join(base, transaction+"-finished")); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return config.WithOwnerLock(base, func() error { return recoverFiles(base) })
+}
+
+func recoverFiles(base string) error {
 	if _, err := os.Lstat(filepath.Join(base, transaction+"-finished")); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return err

@@ -121,6 +121,12 @@ fault("invalid_binding kind", "连接器配置无效，请核对配对信息。"
 fault("unavailable not_running runtime_not_ready engine_not_ready activation_unavailable", "服务尚未就绪，请稍后重试。", "The service isn't ready. Try again later.");
 fault("invalid_request invalid_argument invalid_json request missing_argument invalid_action invalid_agent invalid_catalog_request invalid_flow_arguments", "请求无效，请检查输入后重试。", "Invalid request. Check your input and try again.");
 fault("invalid_login", "登录失败，请检查网关访问令牌。", "Sign-in failed. Check the gateway access token.");
+fault("owner_denied", "请检查本地账号、密码或一次性确认码。若已完成设置，请刷新后登录。", "Check the local account, password or setup code. If setup is complete, reload to sign in.");
+fault("owner_password", "密码至少 12 个字符，最多 512 字节。", "Use at least 12 characters and at most 512 bytes.");
+fault("owner_limited", "尝试过多，请一分钟后再试。", "Too many attempts. Try again in one minute.");
+fault("owner_unavailable", "无法读取本地账号，请在网关主机上检查数据目录。", "Check the owner record in the gateway data directory.");
+fault("owner_install_mismatch", "请选择此网关安装实例的备份。", "Choose a backup of this gateway installation.");
+fault("password_mismatch", "两次输入的密码不一致。", "The passwords do not match.");
 fault("login_required session_unavailable", "会话已失效，请重新登录。", "Session expired. Sign in again.");
 fault("authorization_required invalid_authorization", "请先完成授权。", "Complete authorization first.");
 fault("read_only forbidden", "需要可写的管理员权限。", "Writable administrator access is required.");

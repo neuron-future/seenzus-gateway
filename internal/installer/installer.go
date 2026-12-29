@@ -255,7 +255,17 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	// different inode between Unlock and Remove.
 	defer lock.Unlock()
 	if p.Scope == "system" {
-		if err = config.ValidateSystemData(p.data); err != nil {
+		validate := config.ValidateSystemData
+		if !p.Uninstall && p.Mode == "systemd" {
+			validate = config.ValidateSystemInstall
+			for _, path := range []string{p.binary, p.unit, p.state} {
+				if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
+					validate = config.ValidateSystemData
+					break
+				}
+			}
+		}
+		if err = validate(p.data); err != nil {
 			return nil, err
 		}
 	}
@@ -277,6 +287,9 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		}
 	} else if err = p.install(ctx, old, installed, report); err != nil {
 		return nil, err
+	} else if cfg, e := config.Load(p.data); e == nil {
+		report["gateway_name"], report["dashboard_url"] = cfg.DisplayName(), cfg.ControlURL()
+		report["dashboard_status"] = "seenzus-gateway status --target local"
 	}
 	return report, nil
 }
