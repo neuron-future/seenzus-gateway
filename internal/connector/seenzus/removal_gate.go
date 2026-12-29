@@ -8,8 +8,8 @@ import (
 
 // BeforeFlowWrite runs under engine.FlowMu. A configuration POST can add
 // devices immediately, before it returns an entry ID. We cannot predict the
-// IDs, so fence every ready deletion until a post-write registry is available.
-// Pending engine intents cannot be sent and FlowMu excludes their promotion.
+// IDs. A detached POST can outlive FlowMu, so even an empty queue must stay
+// fenced until the request and any late cleanup have finished.
 func (c *Connector) BeforeFlowWrite(ctx context.Context) (func(), error) {
 	c.life.Lock()
 	defer c.life.Unlock()
@@ -18,35 +18,26 @@ func (c *Connector) BeforeFlowWrite(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	l := rec.Catalog
-	if !l.current(rec.Binding) {
-		return func() {}, nil
-	}
-	var deleting bool
-	if l.Flight != nil {
+	deleting := false
+	if l.current(rec.Binding) && l.Flight != nil {
 		f, valid := l.decode()
 		if !valid {
 			return nil, unavailable()
 		}
 		deleting = f.Kind == "integration_removed"
 	}
+	c.flowWrites++
+	c.flowRefresh = c.flowRefresh || deleting || len(rec.Removals) != 0
 	if !deleting {
-		for _, e := range rec.Removals {
-			if e.State == readyToSend {
-				c.flowWrites++
-				return c.finishFlowWrite, nil
-			}
-		}
-		return func() {}, nil
+		return c.finishFlowWrite, nil
 	}
 
 	// Persist the veto before yielding life. A crash, lost cancellation
 	// reply or cancelled flow must never turn this back into a DELETE retry.
-	c.flowWrites++
 	allow := false
 	defer func() {
 		if !allow {
-			c.flowWrites--
-			c.wakeCatalog()
+			c.finishFlowWriteLocked()
 		}
 	}()
 	if c.catalogCancel != nil {
@@ -99,9 +90,19 @@ func (c *Connector) BeforeFlowWrite(ctx context.Context) (func(), error) {
 func (c *Connector) finishFlowWrite() {
 	c.life.Lock()
 	defer c.life.Unlock()
-	// Invalidate even after a failed POST. Its outcome can be ambiguous.
-	// This also discards a refresh started while the engine was writing.
-	c.afterRemoval()
+	c.finishFlowWriteLocked()
+}
+
+func (c *Connector) finishFlowWriteLocked() {
 	c.flowWrites--
+	if c.flowWrites != 0 {
+		return
+	}
+	// Fence all older views after the last overlapping writer, even on
+	// ambiguous failure. Leave unrelated flows' ready snapshots intact.
+	if c.flowRefresh {
+		c.afterRemoval()
+		c.flowRefresh = false
+	}
 	c.wakeCatalog()
 }

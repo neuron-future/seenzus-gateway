@@ -99,6 +99,10 @@ func (c *Connector) confirmRemoval(key removalKey) error {
 	}
 	for i, e := range rec.Removals {
 		if e.removalKey == key && e.State == pendingRemove {
+			if c.flowWrites != 0 {
+				// An initially empty gate may still own a detached POST.
+				c.flowRefresh = true
+			}
 			rec.Removals[i].State = readyToSend
 			if c.publishBinding(rec) != nil {
 				return unavailable()

@@ -41,6 +41,7 @@ type Connector struct {
 	catalogDone            chan struct{} // closed under life when the HTTP request returns
 	catalogStop            *catalogStop  // permanent rejection awaiting a durable stop
 	flowWrites             int           // configuration POSTs holding back deletion planning
+	flowRefresh            bool          // deletion evidence overlapped a configuration POST
 	catalogView            atomic.Pointer[catalogProjection]
 	catalogChanged         func()
 	cloud                  cloudSync

@@ -72,6 +72,8 @@ func (c *Connector) haltCatalog(rec bindingRecord, code int) {
 	c.catalogEpoch = ""
 	if rec.Catalog != nil {
 		rec.Catalog.Stopped = true
+		// A later authorization or cursor failure supersedes a size stop.
+		rec.Catalog.Reason = ""
 		if code == 413 {
 			rec.Catalog.Reason = catalogRejectedSize
 		}
@@ -143,11 +145,16 @@ func (c *Connector) catalogRoundLocked(ctx context.Context, cancelOnly bool) (ag
 	if stop := c.catalogStop; stop != nil {
 		if stop.binding == b.BindingID && stop.epoch == epoch {
 			c.haltCatalog(rec, stop.code)
-			return false, false
+			if c.catalogStop != nil {
+				return false, false
+			}
 		}
 		c.catalogStop = nil
 	}
-	if l.Stopped {
+	// A 413 quarantines the business bytes, not a gate's explicit query
+	// for that same slot. Background rounds may never use this exception.
+	sizeCancel := cancelOnly && l.Stopped && l.Reason == catalogRejectedSize && l.Flight != nil && l.Flight.Cancel
+	if l.Stopped && !sizeCancel {
 		c.catalogEpoch = ""
 		c.projectCatalog(rec)
 		return false, false
@@ -216,6 +223,12 @@ func (c *Connector) catalogRoundLocked(ctx context.Context, cancelOnly bool) (ag
 	}
 	if code != 200 || !rec.settle(f, x.Digest, reply) {
 		return false, true
+	}
+	if sizeCancel {
+		// Clear the stop only in the same durable update that consumes the
+		// exact operation. The gate still blocks planning until a fresh view.
+		rec.Catalog.Stopped = false
+		rec.Catalog.Reason = ""
 	}
 	if c.publishBinding(rec) != nil {
 		return false, true

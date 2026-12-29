@@ -28,7 +28,6 @@ func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, bod
 	result := make(chan reply, 1)
 	post, stop := context.WithCancel(context.Background())
 	go func() {
-		defer release()
 		if err := ctx.Err(); err != nil {
 			result <- reply{err: err}
 			return
@@ -39,21 +38,27 @@ func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, bod
 	select {
 	case r := <-result:
 		stop()
+		release()
 		return r.value, r.err
 	case <-ctx.Done():
 		detach()
+		// The reader owns the removal fence through late flow retirement.
+		// Cancellation requests a stop; only the result joins the actual POST.
 		go func() {
+			defer release()
 			defer stop()
 			timer := time.NewTimer(2 * time.Second)
 			defer timer.Stop()
+			var r reply
 			select {
 			case <-timer.C:
-				return
-			case r := <-result:
-				id := str(obj(r.value), "flow_id")
-				if r.err == nil && identifier.MatchString(id) && !retiring[id] {
-					retireLateCreate(c, key, domain, id)
-				}
+				stop()
+				r = <-result
+			case r = <-result:
+			}
+			id := str(obj(r.value), "flow_id")
+			if r.err == nil && identifier.MatchString(id) && !retiring[id] {
+				retireLateCreate(c, key, domain, id)
 			}
 		}()
 		return nil, ctx.Err()
