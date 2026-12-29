@@ -26,6 +26,53 @@ type ownerRecord struct {
 	Salt, Verifier []byte
 	Challenge      []byte
 	Until          time.Time
+	Preinstalled   bool `json:",omitempty"`
+}
+
+func newApproval() (string, []byte) {
+	var raw [16]byte
+	rand.Read(raw[:])
+	code := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	h := sha256.Sum256([]byte(code))
+	return code, h[:]
+}
+
+// PrepareOwner creates a separate per-device staging directory on the trusted
+// installer. No device access or existing gateway credentials are required.
+func PrepareOwner(dir string) (string, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || os.Mkdir(dir, 0700) != nil {
+		return "", NewError(2, "owner_directory", "Specify a new absolute directory under a protected parent.")
+	}
+	code, digest := newApproval()
+	record := ownerRecord{Challenge: digest, Preinstalled: true}
+	if atomicJSON(filepath.Join(dir, ownerFile), record) != nil {
+		return "", ownerUnavailable()
+	}
+	return code, nil
+}
+
+// Only Init's fresh-root branch can activate offline provisioning. Persist the
+// deadline before publishing config.json so a retry never extends the window.
+func provisionOwner(root string, activate bool) (string, error) {
+	path := filepath.Join(root, ownerFile)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	var o ownerRecord
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 4096 || load(path, &o) != nil ||
+		!o.Preinstalled || o.Until.IsZero() != (o.Install == "") || o.Scheme != "" ||
+		len(o.Challenge) != sha256.Size || len(o.Salt) != 0 || len(o.Verifier) != 0 {
+		return "", ownerUnavailable()
+	}
+	if activate && o.Until.IsZero() {
+		o.Install = "seenzus-gateway-" + rand.Text()
+		o.Until = time.Now().UTC().Add(24 * time.Hour)
+		if err := atomicJSON(path, o); err != nil {
+			return "", ownerUnavailable()
+		}
+	}
+	return o.Install, nil
 }
 
 func readOwner(root string) (ownerRecord, error) {
@@ -117,13 +164,9 @@ func IssueOwnerCode(root string) (string, error) {
 		if claimed {
 			return NewError(3, "owner_exists", "The local owner is already configured.")
 		}
-		var raw [16]byte
-		if _, e = rand.Read(raw[:]); e != nil {
-			return ownerUnavailable()
-		}
-		code = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
-		h := sha256.Sum256([]byte(code))
-		return atomicJSON(filepath.Join(root, ownerFile), ownerRecord{Install: settings.InstallID, Challenge: h[:], Until: time.Now().UTC().Add(ownerWindow)})
+		var digest []byte
+		code, digest = newApproval()
+		return atomicJSON(filepath.Join(root, ownerFile), ownerRecord{Install: settings.InstallID, Challenge: digest, Until: time.Now().UTC().Add(ownerWindow)})
 	})
 	if err != nil {
 		return "", err

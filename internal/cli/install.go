@@ -12,6 +12,7 @@ import (
 
 // These actions are deliberately absent from the HTTP and MCP registries.
 var localCommands = []control.Command{
+	{Action: "owner-prepare", Writes: true, Description: "Prepare a one-device setup file in a new absolute directory before first boot."},
 	{Action: "owner-code", Writes: true, Description: "Show a single-use local password setup code on this host terminal."},
 	{Action: "install", Writes: true, Description: "Install the local gateway and enable automatic startup."},
 	{Action: "uninstall", Writes: true, Description: "Remove local startup and binaries. Use --yes to confirm."},
@@ -24,6 +25,13 @@ func commandList() []control.Command {
 	return append(commands, control.Command{Action: "notices", Description: "Print bundled licenses and third-party notices."})
 }
 func parseLocal(v *invocation, opts map[string]string, pos []string) error {
+	if v.cmd.Action == "owner-prepare" {
+		if len(opts) != 0 || len(pos) != 1 {
+			return usage("Run owner-prepare with a new absolute staging directory.")
+		}
+		v.args["directory"] = pos[0]
+		return nil
+	}
 	if v.cmd.Action == "owner-code" && (len(opts) != 0 || len(pos) != 0) {
 		return usage("Run owner-code without arguments on the gateway host.")
 	}

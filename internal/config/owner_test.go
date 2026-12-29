@@ -149,3 +149,27 @@ func TestOwnerPrestage(t *testing.T) {
 		t.Fatal("pre-staging cannot authorize setup")
 	}
 }
+
+func TestOwnerOfflineWindow(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "headless")
+	code, err := PrepareOwner(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareOwner(root); err == nil {
+		t.Fatal("reused output directory")
+	}
+	cfg := Settings{Listen: "127.0.0.1:12000", EnginePort: 2, BrokerPort: 3}
+	before := time.Now()
+	if err = Init(root, cfg); err != nil {
+		t.Fatal(err)
+	}
+	o, err := readOwner(root)
+	if err != nil || o.Install == "" || o.Until.Before(before.Add(24*time.Hour)) || o.Until.After(time.Now().Add(24*time.Hour)) {
+		t.Fatal("first boot window")
+	}
+	o.Until = time.Now().Add(-time.Minute)
+	if atomicJSON(filepath.Join(root, ownerFile), o) != nil || Init(root, cfg) != nil || AuthenticateOwner(root, "owner", "test setup password", code, true) == nil {
+		t.Fatal("restarted approval clock")
+	}
+}

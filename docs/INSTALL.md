@@ -46,6 +46,8 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 ## 本地账号与局域网直访 / Local sign-in
 
+无屏新机可在首次启动前从可信安装电脑用 `seenzus-gateway owner-prepare` 生成单机确认文件和一次性码，经离线预置后直接用 HTTPS 认领，全程无需 SSH。For a new headless gateway, follow the offline provisioning steps in [LAN sign-in](LAN_LOGIN.md) before first boot.
+
 默认保留本机入口。在安装端交互终端运行 `seenzus-gateway owner-code`，刷新仪表盘并设定 `owner` 密码。旧设备沿用原数据目录，由原宿主管理员确认一次。局域网访问需要单独配置可信 HTTPS。参见[双机访问、首次设密、升级与恢复](LAN_LOGIN.md)。
 
 Use the installed host terminal for one-time approval. See [LAN dashboard sign-in](LAN_LOGIN.md#english-quick-start-and-recovery) for HTTPS configuration, migration and recovery. Automatic browser trust on a new computer is still pending.

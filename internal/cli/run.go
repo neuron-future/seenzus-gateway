@@ -69,9 +69,17 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 	if v.help {
 		return control.Result(schema(), nil)
 	}
-	if v.cmd.Action == "owner-code" {
+	if v.cmd.Action == "owner-code" || v.cmd.Action == "owner-prepare" {
 		if !interactive {
-			return control.Failure(3, "terminal_required", "Use a trusted interactive terminal on the gateway host.")
+			return control.Failure(3, "terminal_required", "Use a trusted interactive installer or host terminal.")
+		}
+		if v.cmd.Action == "owner-prepare" {
+			dir := control.Str(v.args, "directory")
+			code, err := config.PrepareOwner(dir)
+			if err != nil {
+				return control.Result(nil, err)
+			}
+			return control.Result(map[string]string{"owner_setup_code": code, "valid_for": "24 hours after first initialization, once", "copy_before_first_boot": filepath.Join(dir, "local-owner.json")}, nil)
 		}
 		root, err := config.Home()
 		if err != nil || config.ValidateSystemData(root) != nil {

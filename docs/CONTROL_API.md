@@ -22,6 +22,8 @@ The [private HTTPS dashboard](LAN_LOGIN.md) runs alongside a loopback control li
 
 ## Host-only lifecycle
 
+For a new headless gateway, `owner-prepare <new-absolute-directory>` runs in the trusted installation computer's terminal before boot. Transfer the generated approval file offline to one new data root. The device starts a 24-hour window at first initialization. Neither preparation nor code issuance is exposed over the network.
+
 The local CLI offers `owner-code` only in an interactive host terminal, without flags, redirection or JSON output. It issues one five-minute setup approval and refuses an already claimed installation. It is unavailable over HTTP, remote targets and MCP.
 
 The installation commands below are also host-only. Preview changes with `--dry-run`. Use `--json` for the usual envelope and `--yes` to apply changes. Missing uninstall confirmation returns exit 3.

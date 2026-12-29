@@ -276,7 +276,19 @@ class LinuxHost(PantherKit):
 
     def installed_binary(self):
         if not EXE.exists() and not UNIT.exists():
-            require(not DATA.exists() or not any(DATA.iterdir()), "partial installation")
+            if DATA.exists():
+                protected(DATA, True)
+                # Offline customization is per device, outside the common image.
+                # Never accept an existing owner, partial install or extra paths.
+                for path in DATA.iterdir():
+                    require(path.name in ("local-owner.json", "web-lan.json"), "partial installation")
+                    info = protected(path)
+                    require(not info.st_mode & 0o077 and info.st_size <= 8192, "unsafe provisioning file")
+                    if path.name == "local-owner.json":
+                        seed = json.loads(path.read_bytes(), object_pairs_hook=payload.unique)
+                        require(seed.get("Preinstalled") is True and not seed.get("Install")
+                                and not seed.get("Scheme") and not seed.get("Verifier")
+                                and seed.get("Challenge"), "expected fresh owner approval")
             return None
         require(checksum(UNIT) == self.unit and checksum(EXE) == self.image.binary and
                 self.run("systemctl", "is-enabled", UNIT.name).strip() == "enabled" and

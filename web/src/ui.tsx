@@ -112,9 +112,9 @@ function OwnerForm({ state, done }: { state: OwnerState; done: (scope: Scope, cl
     {setup && <p>
       {state.phase === "migration"
         ? tr("已有网关需要原管理员确认。补设密码会保留设备、集成和绑定。", "The original operator must approve this upgrade. Devices, integrations and pairing are preserved.")
-        : tr("首次设置需要在网关主机上确认。", "Approve first-time setup on the gateway host.")}
+        : tr("使用安装方提供的本机专属确认码，首次初始化后 24 小时内有效。也可由管理员现场签发。", "Use the device-specific installer code within 24 hours of first initialization, or ask the operator for a new code.")}
       {" "}{tr("在对应数据目录的管理终端运行", "In a trusted terminal for this gateway, run")}{" "}
-      <code>seenzus-gateway owner-code</code>{tr("，确认码 5 分钟内有效。", ". The code expires in five minutes.")}
+      <code>seenzus-gateway owner-code</code>{tr("，现场签发的确认码 5 分钟内有效。", ". Host-issued codes expire in five minutes.")}
     </p>}
     <form class="owner-form" onSubmit={async (e) => {
       e.preventDefault();

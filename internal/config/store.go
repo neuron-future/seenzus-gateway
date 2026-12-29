@@ -277,7 +277,13 @@ func Init(root string, defaults Settings) error {
 			return e
 		}
 		for _, v := range entries {
-			// An operator may pre-stage the optional LAN policy, never an owner.
+			// A trusted installer can provide one pending approval, never a password.
+			if v.Name() == ownerFile {
+				if _, err := provisionOwner(abs, false); err != nil {
+					return err
+				}
+				continue
+			}
 			if v.Name() == "web-lan.json" && v.Type().IsRegular() {
 				continue
 			}
@@ -328,6 +334,13 @@ func Init(root string, defaults Settings) error {
 			}
 			if e = validateUpdates(defaults); e != nil {
 				return e
+			}
+			id, err := provisionOwner(abs, true)
+			if err != nil {
+				return err
+			}
+			if id != "" {
+				defaults.InstallID = id
 			}
 			e = atomicJSON(filepath.Join(abs, "config.json"), defaults)
 		}

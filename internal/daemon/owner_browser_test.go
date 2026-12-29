@@ -47,14 +47,27 @@ func TestOwnerChromium(t *testing.T) {
 		entity := "sensor." + strings.ToLower(name)
 		fake := &deviceEngine{states: map[string]string{entity: []string{"11", "22", "33"}[i]}}
 		s, _ := deviceFixture(t, fake)
+		var code string
+		if i == 2 {
+			// Model the offline install station and a fresh headless data root.
+			s.root = filepath.Join(t.TempDir(), "offline-root")
+			code, e = config.PrepareOwner(s.root)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = config.Init(s.root, config.Settings{Listen: s.listen, EnginePort: 2, BrokerPort: 3}); e != nil {
+				t.Fatal(e)
+			}
+		} else {
+			code, e = config.IssueOwnerCode(s.root)
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
 		if e = config.Update(s.root, func(cfg *config.Settings) { cfg.MachineName = name; cfg.OwnerSetup = i == 2 }); e != nil {
 			t.Fatal(e)
 		}
 		settings, e := config.Load(s.root)
-		if e != nil {
-			t.Fatal(e)
-		}
-		code, e := config.IssueOwnerCode(s.root)
 		if e != nil {
 			t.Fatal(e)
 		}

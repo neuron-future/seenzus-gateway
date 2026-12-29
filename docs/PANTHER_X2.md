@@ -23,6 +23,12 @@ docker compose version
 
 系统必须为 Linux aarch64 或 arm64。预装 Python 3.11+、systemd、Docker Engine 及 Compose v2，使用本地系统 Docker。脚本使用 POSIX sh 和 Python 标准库。确保时钟准确、/tmp 可执行且由 root 持有（允许其他用户写入时必须设置 sticky bit）、数据盘有至少 3 GiB 可用空间，另给 /tmp 留出镜像副本的空间。使用全新的收件目录。若 `seenzus-gateway-engine:2026.12.2` 是其他架构，安装会退出。先检查使用该标签的工作负载，不要直接删除镜像。
 
+## 新装无屏 X2 免 SSH 认领
+
+在可信安装工位为每台单独运行 `seenzus-gateway owner-prepare C:\Provisioning\new-x2-01`，用未使用的绝对目录。按[离线预置说明](LAN_LOGIN.md)将 `local-owner.json` 和 `web-lan.json` 注入该台设备尚未初始化的 `/var/lib/seenzus-gateway/`，由 root 独占，目录 0700、文件 0600。使用预留私网 IP 和单机 IP SAN 证书，证书及私钥另放受保护路径。绝不写入通用镜像。保留离线首次启动校验，完成后在可信局域网正常启动，确认配置的地址已就绪。所有者在首次初始化 24 小时内直接打开配置的 HTTPS 地址，输入私下交付的确认码设密。下节 SSH 是已有系统套件的人工传输选项，离线安装认领不需要它。
+
+Use the [per-device offline setup](LAN_LOGIN.md) before the first boot of a headless X2. The owner can then enroll over trusted HTTPS without SSH.
+
 ## 在 Windows 制包和传输
 
 标准套件与专用试用套件须分别核对来源、清单和许可范围，禁止混用。以下文件名对应源码中的版本示例，请按本次构建器输出逐项核对。先在目标机经授权创建全新且仅管理员可写的收件目录（示例为 `/root/panther-030`，目录权限为 0700。如已存在，请改用新路径并同步调整收发两端的示例）。
