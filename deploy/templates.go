@@ -16,6 +16,34 @@ import (
 //go:embed *.yml mosquitto/*.conf engine_guard.py
 var templates embed.FS
 
+const (
+	fullName = "compose.full.yml"
+	full032  = "cdce18f138a22b33a9b4dca61f0fd3b900eb8602d4ab986695388a892b1cdbc4"
+	full034  = "e76ce90982b5e2d2091d775710b3636a9a0f8dec2f3229fdf7cdb4fc83b73100"
+)
+
+var errModified = errors.New("modified machine deployment template")
+
+// ManagedTemplates returns the exact files Materialize owns. A rollback
+// must never derive destination paths from a saved update record.
+func ManagedTemplates() (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	err := fs.WalkDir(templates, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		files[name], err = templates.ReadFile(name)
+		return err
+	})
+	return files, err
+}
+
+// RestorableTemplate limits replacement to the one historical file
+// Materialize refreshes. Other existing templates are never overwritten.
+func RestorableTemplate(name string, data []byte) bool {
+	return name == fullName && fmt.Sprintf("%x", sha256.Sum256(data)) == full034
+}
+
 // An existing installation or imported backup must not be able to substitute
 // a host-published first-run service or remove its ownership guard.
 func VerifyMachine(dir string) error {
@@ -57,7 +85,7 @@ func LegacyFull(dir string) bool {
 }
 
 func fullDigest(dir string) string {
-	path := filepath.Join(dir, "compose.full.yml")
+	path := filepath.Join(dir, fullName)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
 		return ""
@@ -121,10 +149,21 @@ func stockTree(dir string, baseline bool) bool {
 
 // CheckReleaseTemplates accepts missing current files that Materialize supplies.
 func CheckReleaseTemplates(dir string, machine bool) error {
+	return checkReleaseTemplates(dir, machine, templates)
+}
+
+func checkDeploymentDir(dir string) error {
 	if info, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return errors.New("unsafe deployment directory")
+	}
+	return nil
+}
+
+func checkReleaseTemplates(dir string, machine bool, source fs.ReadFileFS) error {
+	if err := checkDeploymentDir(dir); err != nil {
+		return err
 	}
 	// Compose implicitly reads this file even with explicit -f arguments.
 	if _, err := os.Lstat(filepath.Join(dir, ".env")); !errors.Is(err, os.ErrNotExist) {
@@ -152,7 +191,7 @@ func CheckReleaseTemplates(dir string, machine bool) error {
 		}
 		return nil
 	}
-	names, err := fs.Glob(templates, "*.yml")
+	names, err := fs.Glob(source, "*.yml")
 	if err != nil {
 		return err
 	}
@@ -164,9 +203,10 @@ func CheckReleaseTemplates(dir string, machine bool) error {
 		if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		// The unused full-stack sample embeds the control plane version.
-		// Materialize preserves the official 0.3.2 file on a manual upgrade.
-		if name == "compose.full.yml" && fullDigest(dir) == "cdce18f138a22b33a9b4dca61f0fd3b900eb8602d4ab986695388a892b1cdbc4" {
+		if name == fullName {
+			if _, err := needsFullRefresh(dir, source); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := verifyFiles(dir, name); err != nil {
@@ -197,15 +237,52 @@ func verifyFiles(dir string, names ...string) error {
 		}
 		actual, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(actual, want) {
-			return errors.New("modified machine deployment template")
+			return errModified
 		}
 	}
 	return nil
 }
 
-// Materialize fills missing templates. Restored or operator-edited files are preserved.
+// The unused full-stack sample embeds the control image version. Preview
+// accepts the same bytes as installation, without touching the data directory.
+func needsFullRefresh(dir string, source fs.ReadFileFS) (bool, error) {
+	want, err := source.ReadFile(fullName)
+	if err != nil {
+		return false, err
+	}
+	switch fullDigest(dir) {
+	case fmt.Sprintf("%x", sha256.Sum256(want)), full032:
+		// The 0.3.2 sample participates in the retained baseline tree hash.
+		return false, nil
+	case full034:
+		return true, nil
+	default:
+		return false, errModified
+	}
+}
+
+// Materialize fills missing templates and refreshes only the reviewed full-stack sample.
 func Materialize(dir string) error {
-	return fs.WalkDir(templates, ".", func(path string, d fs.DirEntry, err error) error {
+	return materialize(dir, templates, true)
+}
+
+// PrepareStartup supplies runtime files without replacing the previous
+// package's sample. Compose never uses that sample to start the engine.
+func PrepareStartup(dir string) error {
+	return materialize(dir, templates, false)
+}
+
+// PendingFullRefresh reports whether a healthy daemon should commit an upgrade.
+func PendingFullRefresh(dir string) bool {
+	refresh, err := needsFullRefresh(dir, templates)
+	return err == nil && refresh
+}
+
+func materialize(dir string, source fs.ReadFileFS, refreshFull bool) error {
+	if err := checkDeploymentDir(dir); err != nil {
+		return err
+	}
+	return fs.WalkDir(source, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -213,12 +290,18 @@ func Materialize(dir string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0700)
 		}
-		if _, err := os.Stat(target); err == nil {
-			return nil
+		previous, err := os.Lstat(target)
+		if err == nil {
+			if path != fullName || LegacyFull(dir) {
+				return nil
+			}
+			if refresh, err := needsFullRefresh(dir, source); err != nil || !refresh || !refreshFull {
+				return err
+			}
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		data, err := templates.ReadFile(path)
+		data, err := source.ReadFile(path)
 		if err != nil {
 			return err
 		}
@@ -234,6 +317,17 @@ func Materialize(dir string) error {
 		}
 		if ce != nil {
 			return ce
+		}
+		if path == fullName {
+			// Recheck identity and bytes after staging, before replacing the old sample.
+			current, err := os.Lstat(target)
+			if previous == nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return errModified
+				}
+			} else if err != nil || !os.SameFile(previous, current) || fullDigest(dir) != full034 {
+				return errModified
+			}
 		}
 		return os.Rename(f.Name(), target)
 	})
