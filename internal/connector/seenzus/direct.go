@@ -29,6 +29,7 @@ var environments = map[string]string{
 }
 
 type directPair struct {
+	removalVerifier            string // memory only, never part of pairingSession
 	id                         string
 	mode                       string
 	environment                string // Local label for status, persistence and trust.

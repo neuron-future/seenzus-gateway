@@ -14,7 +14,10 @@ import (
 // but outside Binding so later commits and legacy retirements preserve it.
 type bindingRecord struct {
 	Binding
-	Receipts []unbindReceipt `json:"unbind_receipts,omitempty"`
+	Receipts   []unbindReceipt `json:"unbind_receipts,omitempty"`
+	RemovalSeq uint64          `json:"removal_seq,omitempty"`
+	Removals   []removalEvent  `json:"removals,omitempty"`
+	Catalog    *catalogLedger  `json:"catalog_ledger,omitempty"`
 }
 
 type unbindReceipt struct {
@@ -56,12 +59,27 @@ func (c *Connector) writeBinding(b Binding) error {
 }
 
 func (c *Connector) publishBinding(rec bindingRecord) error {
+	if !rec.Catalog.current(rec.Binding) {
+		rec.Catalog = nil
+		c.catalogEpoch = ""
+		if c.catalogCancel != nil {
+			c.catalogCancel()
+		}
+	}
+	// Retirement, revocation and generation replacement invalidate the old
+	// intents in the same atomic write. Never recycle the sequence counter.
+	rec.Removals = slices.DeleteFunc(rec.Removals, func(e removalEvent) bool {
+		return !e.current(rec.Binding) || rec.Catalog == nil || e.Epoch != rec.Catalog.Epoch
+	})
 	err := config.WritePrivate(c.root, bindingFile, rec)
 	if err == nil && c.cloud.barrier != nil {
 		// Simulate the final directory sync failing after replacement.
 		err = c.cloud.barrier(c.root)
 	}
 	c.cloud.resync = err != nil
+	if err == nil {
+		c.projectCatalog(rec)
+	}
 	return err
 }
 
@@ -77,8 +95,16 @@ func PreserveCloudBinding(root, staging string) error {
 	if err != nil {
 		return err
 	}
-	if current.Cloud == nil && old.Cloud == nil && len(current.Receipts) == 0 && len(old.Receipts) == 0 {
-		return nil
+	if current.Cloud == nil && old.Cloud == nil && current.CatalogRemoval.Proof == "" && old.CatalogRemoval.Proof == "" && len(current.Receipts) == 0 && len(old.Receipts) == 0 {
+		if old.RemovalSeq == 0 && current.RemovalSeq == 0 {
+			return nil
+		}
+		// Legacy restore keeps the staged pairing, never its stale outbox.
+		old.RemovalSeq = max(old.RemovalSeq, current.RemovalSeq)
+		old.Removals = slices.DeleteFunc(current.Removals, func(e removalEvent) bool {
+			return !e.current(old.Binding)
+		})
+		return config.WritePrivate(staging, bindingFile, old)
 	}
 	if err = config.WritePrivate(staging, bindingFile, current); err != nil {
 		return err

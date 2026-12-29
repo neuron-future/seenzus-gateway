@@ -57,8 +57,9 @@ func TestTrialPairingEntries(t *testing.T) {
 				t.Fatal("expected outbound device flow")
 			}
 			payload := object{"ok": true, "sessionId": id, "worldId": "world", "sourceId": "source", "bridgeId": "bridge",
-				"mqtt":   object{"host": "broker.invalid", "port": 443, "scheme": "wss", "username": "fixture", "password": "fixture"},
-				"commit": object{"token": proofV2, "expiresAt": time.Now().Add(time.Minute).Format(time.RFC3339Nano)}}
+				"catalogRemoval": object{"version": float64(1), "bridgeId": "bridge", "proof": fixtureProof()},
+				"mqtt":           object{"host": "broker.invalid", "port": 443, "scheme": "wss", "username": "fixture", "password": "fixture"},
+				"commit":         object{"token": proofV2, "expiresAt": time.Now().Add(time.Minute).Format(time.RFC3339Nano)}}
 			b, err := p.exchanged(payload)
 			if err != nil || b.Environment != env || b.WorldID != "world" || b.SourceID != "source" || b.BridgeID != "bridge" || b.SessionID != id || b.Pending == nil || c.trustedGateway(b) {
 				t.Fatal("incorrect pending identity", err)

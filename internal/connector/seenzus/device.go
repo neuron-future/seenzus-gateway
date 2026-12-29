@@ -43,6 +43,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 	if claimHash != "" {
 		body["claimHash"] = claimHash
 	}
+	c.offerRemoval(p, base, body)
 	reply, _, err := p.requestSession(ctx, base, body)
 	if err != nil {
 		var f *pairingFailure
@@ -58,7 +59,7 @@ func (c *Connector) createDevicePair(ctx context.Context, base, claimHash string
 	key, e := base64.RawURLEncoding.Strict().DecodeString(secret)
 	link := str(reply["pairingPageUrl"])
 	expiry, err := time.Parse(time.RFC3339Nano, str(reply["expiresAt"]))
-	if reply["ok"] != true || reply["environment"] != p.wireEnvironment || reply["status"] != "pending" ||
+	if reply["ok"] != true || reply["environment"] != p.wireEnvironment || reply["status"] != "pending" || reply["catalogRemoval"] != nil ||
 		!strings.HasPrefix(id, "wps_") || len(id) <= 4 || !segment.MatchString(id) ||
 		len(secret) != 43 || e != nil || len(key) != 32 || err != nil || !expiry.After(time.Now()) ||
 		!validDeviceLink(base, link, id, p.mappedOrigin) {

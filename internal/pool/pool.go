@@ -28,6 +28,7 @@ type Source struct {
 	Title  string `json:"title"`
 }
 type Entity struct {
+	InstanceID  string `json:"-"`
 	ID          string `json:"id"`
 	StableID    string `json:"stable_id,omitempty"`
 	MainFeature bool   `json:"main_feature,omitempty"`
@@ -47,6 +48,7 @@ type Entity struct {
 	track       string
 }
 type Device struct {
+	InstanceID            string   `json:"-"`
 	ID                    string   `json:"id"`
 	Name                  string   `json:"name"`
 	Manufacturer          string   `json:"manufacturer,omitempty"`
@@ -66,18 +68,22 @@ type Alert struct {
 	State string `json:"state"`
 }
 type dataset struct {
+	owners   DeviceOwners
 	devices  map[string]Device
 	entities map[string]Entity
 	alerts   []Alert
 	version  string
 }
 type Snapshot struct {
-	Generation    uint64 `json:"-"` // Changes on invalidation, not ordinary state updates.
+	Owners        DeviceOwners `json:"-"`
+	Generation    uint64       `json:"-"` // Changes on invalidation, not ordinary state updates.
 	Ready         bool
 	Devices       []Device
 	EngineVersion string
 }
 type Pool struct {
+	// OnRegistry runs once per complete refresh, outside mu. Install before Run.
+	OnRegistry     func(DeviceOwners)
 	controlMu      sync.Mutex
 	controlling    map[string]bool
 	controlChanged chan struct{}
@@ -205,6 +211,7 @@ func AccountVisible(domain, source string) bool {
 
 func build(registry, devices, configs, states any, version string) dataset {
 	data := dataset{devices: map[string]Device{}, entities: map[string]Entity{}, alerts: []Alert{}, version: version}
+	data.owners = deviceOwners(devices, registry)
 	dr := index(entries(devices), "id")
 	cr := index(entries(configs), "entry_id")
 	sr := index(entries(states), "entity_id")
@@ -303,6 +310,21 @@ func (p *Pool) RequestRefresh() {
 	default:
 	}
 }
+
+// AfterRemoval fences both the old view and any refresh begun before DELETE.
+func (p *Pool) AfterRemoval() { p.invalidate(true) }
+
+// ProjectionChanged fences queued MQTT observations when the connector
+// rotates device instance IDs without an engine registry change.
+func (p *Pool) ProjectionChanged() {
+	p.mu.Lock()
+	p.generation++
+	p.signal()
+	p.mu.Unlock()
+	// A concurrent refresh may have lost the publication race.
+	p.RequestRefresh()
+}
+
 func (p *Pool) invalidate(refresh bool) {
 	p.mu.Lock()
 	p.generation++
@@ -459,7 +481,6 @@ func (p *Pool) refresh(ctx context.Context) error {
 	}
 	data := build(r, d, c, s, str(obj(cfg)["version"]))
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.generation == generation && p.connected && p.connection == conn {
 		if len(p.pending) > 0 {
 			states := index(entries(s), "entity_id")
@@ -484,7 +505,13 @@ func (p *Pool) refresh(ctx context.Context) error {
 		p.snapshotConn = conn
 		p.ready = true
 		p.signal()
+		p.mu.Unlock()
+		if p.OnRegistry != nil {
+			p.OnRegistry(data.owners)
+		}
+		return nil
 	}
+	p.mu.Unlock()
 	return nil
 }
 
@@ -620,6 +647,7 @@ func (p *Pool) View() (Snapshot, <-chan struct{}) {
 	defer p.mu.RUnlock()
 	v := Snapshot{Generation: p.generation, Ready: p.ready, EngineVersion: p.data.version, Devices: []Device{}}
 	if p.ready {
+		v.Owners = p.data.owners
 		for _, d := range p.data.devices {
 			v.Devices = append(v.Devices, d)
 		}

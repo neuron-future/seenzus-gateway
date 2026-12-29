@@ -84,6 +84,7 @@ let autoLogin = false,
   ticketCount = 0,
   independent = false,
   paired = false,
+  removalReason = "pairing_missing_catalog_removal_proof",
   cleanupPending = false,
   bridgeID = "bridge-fixture",
   bindingID = "a".repeat(64),
@@ -277,6 +278,8 @@ const handleRequest = async (req, res) => {
             bridge_id: paired ? bridgeID : undefined,
             binding_id: paired ? (replaceBeforeUnbind ? "c".repeat(64) : bindingID) : undefined,
             catalog_ready: paired && !cleanupPending,
+            catalog_removal_enabled: false,
+            catalog_removal_reason: paired ? removalReason : undefined,
             device_count: 12,
             heartbeat_seconds: 8,
           },
@@ -1227,6 +1230,7 @@ try {
       await page.getByText(/书房主机 · 目录已发布 · 12 台设备 · 心跳 8 秒前/).waitFor();
       assert.ok(cancelled >= 1);
       assert.ok(paired);
+      await page.getByText(/当前配对缺少同步删除授权/).waitFor();
       checks.push(
         "relay only, no manual MQTT form, explicit generation, rename, two production presets, no callback inputs on creation or regeneration",
       );
@@ -1253,6 +1257,7 @@ try {
         await languageTab.goto(origin);
         await languageTab.getByRole("button", { name: "切换到英文" }).click();
         await page.getByText(/Remote cleanup is unconfirmed/).waitFor();
+        await page.getByText(/This pairing lacks permission to delete cloud devices/).waitFor();
         await page.getByRole("button", { name: "Force local unbind" }).waitFor();
         await languageTab.getByRole("button", { name: "Switch to Chinese" }).click();
         await localOnly.waitFor();
@@ -1264,13 +1269,18 @@ try {
       assert.equal(unbindCalls, 3);
       // A status refresh invalidates the open dialog, including its force action.
       bindingID = "b".repeat(64);
+      removalReason = "catalog_frame_too_large";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText(/设备目录请求超过 4 MiB/).waitFor();
       await localOnly.waitFor({ state: "detached" });
       assert.equal(unbindCalls, 3);
       await click("解除绑定");
       await localOnly.waitFor();
       bridgeID = "bridge-replacement";
+      removalReason = "catalog_http_413";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText(/云端拒绝了设备目录请求（413）/).waitFor();
+      removalReason = "pairing_missing_catalog_removal_proof";
       await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
       await localOnly.waitFor({ state: "detached" });
       assert.equal(unbindCalls, 3);

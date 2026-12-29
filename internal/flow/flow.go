@@ -188,11 +188,71 @@ func CheckTrialEntries(ctx context.Context, c *engine.Client) error {
 func ManagedConnect(ctx context.Context, c *engine.Client, service, domain, step string, data map[string]any) (any, error) {
 	return run(ctx, c, "connect", map[string]any{"domain": domain, "step": step, "data": data, "request_id": "service-" + service}, true, nil)
 }
+
+// Remove serializes local intent, engine call and confirmation with other
+// configuration flows. Only the daemon's explicit remove path supplies prepare.
+func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare func(string) (confirm func() error, ownershipKnown bool, err error)) (any, error) {
+	c.FlowMu.Lock()
+	defer c.FlowMu.Unlock()
+	id := str(args, "id")
+	if id == "" {
+		id = str(args, "entry_id")
+	}
+	if !identifier.MatchString(id) {
+		return nil, required("Supply a valid configuration entry ID")
+	}
+	if args["dry_run"] == true {
+		return map[string]any{"action": "remove", "dry_run": true}, nil
+	}
+	if args["yes"] != true {
+		return nil, config.NewError(3, "confirmation_required", "Confirm integration removal with --yes")
+	}
+	out := map[string]any{"removed": id}
+	var confirm func() error
+	if prepare != nil {
+		var known bool
+		var err error
+		confirm, known, err = prepare(id)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			out["removal_sync"] = "ownership_unproven"
+		}
+	}
+	if err := c.DeleteEntry(ctx, id); err != nil {
+		// Keep local idempotence. A bare 404 cannot prove this operation
+		// removed the devices in our pre-call snapshot.
+		if engine.StatusIs(err, 404) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if confirm != nil {
+		if err := confirm(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Only writes may create an entry. Keep polls, dry runs and validation local
+// even when a catalog operation cannot be resolved.
+func beforeWrite(ctx context.Context, c *engine.Client) (func(), error) {
+	if c.BeforeFlowWrite != nil {
+		return c.BeforeFlowWrite(ctx)
+	}
+	return func() {}, nil
+}
+
 func run(ctx context.Context, c *engine.Client, action string, args map[string]any, managed bool, verify func(context.Context, string) error) (any, error) {
 	if action == "list" {
 		return List(ctx, c)
 	}
-	if action != "connect" && action != "reauth" && action != "remove" {
+	if action == "remove" {
+		return Remove(ctx, c, args, nil)
+	}
+	if action != "connect" && action != "reauth" {
 		return nil, required("Unknown integration action")
 	}
 	c.FlowMu.Lock()
@@ -201,24 +261,11 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	if id == "" {
 		id = str(args, "entry_id")
 	}
-	if (action == "remove" || action == "reauth") && !identifier.MatchString(id) {
+	if action == "reauth" && !identifier.MatchString(id) {
 		return nil, required("Supply a valid configuration entry ID")
 	}
 	if args["dry_run"] == true && action != "connect" {
 		return map[string]any{"action": action, "dry_run": true}, nil
-	}
-	if action == "remove" {
-		if args["yes"] != true {
-			return nil, config.NewError(3, "confirmation_required", "Confirm integration removal with --yes")
-		}
-		_, err := c.REST(ctx, "DELETE", "/api/config/config_entries/entry/"+id, nil)
-		if engine.StatusIs(err, 404) {
-			err = nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"removed": id}, nil
 	}
 	state, err := registry(c.Root, nil)
 	if err != nil {
@@ -351,9 +398,14 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 			saved.Before = domainEntries(live, domain)
 		}
 		body := map[string]any{"handler": domain, "show_advanced_options": false}
-		if detach, ok := ctx.Value(remoteCreateKey{}).(func()); ok && !managed && requestKey != "" {
-			return remoteCreate(ctx, c, key, domain, body, retiring, detach)
+		release, err := beforeWrite(ctx, c)
+		if err != nil {
+			return nil, err
 		}
+		if detach, ok := ctx.Value(remoteCreateKey{}).(func()); ok && !managed && requestKey != "" {
+			return remoteCreate(ctx, c, key, domain, body, retiring, detach, release)
+		}
+		defer release()
 		return c.REST(ctx, "POST", path, body)
 	}
 	if !saved.Completed && saved.FlowID != "" {
@@ -474,7 +526,12 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		}
 		switch str(m, "type") {
 		case "form", "menu":
+			release, e := beforeWrite(ctx, c)
+			if e != nil {
+				return nil, e
+			}
 			current, err = c.REST(ctx, "POST", path+"/"+flowID, fields)
+			release()
 			if engine.StatusIs(err, 400) {
 				view, e := describe(ctx, c, m, flowID)
 				if e != nil {

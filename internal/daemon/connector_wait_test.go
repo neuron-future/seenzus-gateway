@@ -62,13 +62,19 @@ func TestMCPConnectorWait(t *testing.T) {
 			reply["environment"], reply["protocolVersion"] = "cn", 2
 			reply["pairingPageUrl"] = "https://app.seenzus.cn/pair?state=" + state
 		case "/api/seenzus/integrations/ha/web-pairing/callback/exchange":
-			if req["state"] != state || req["commitMode"] != "deferred" {
+			if req["state"] != state || req["commitMode"] != "deferred" || req["catalogRemovalVersion"] != float64(1) {
 				t.Fatal("wrong exchange")
 			}
+			reply["catalogRemoval"] = map[string]any{"version": 1, "bridgeId": "fixture", "proof": strings.Repeat("A", 43)}
 			reply["mqtt"] = map[string]any{"bridgeId": "fixture", "host": "127.0.0.1", "port": 1, "scheme": "mqtt", "username": "fixture", "password": "synthetic-password"}
 			reply["commit"] = map[string]any{"token": strings.Repeat("z", 40), "expiresAt": time.Now().Add(time.Hour)}
 		case "/api/seenzus/integrations/ha/web-pairing/callback/commit":
 			reply["state"], reply["sourceId"] = "committed", "source_fixture"
+		case "/api/seenzus/mote/catalog-removal/v1":
+			if req["kind"] != "status" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("A", 43) {
+				t.Error("unexpected catalog credential or action")
+			}
+			reply = map[string]any{"version": 1, "bridgeId": "fixture", "enabled": false}
 		default:
 			t.Fatal("unexpected API")
 		}

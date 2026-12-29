@@ -179,7 +179,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		return response{outcome: outcome{Status: 202}}
 	}
 	path := strings.TrimSuffix(req.Path, "/")
-	s := captureView(c.pool)
+	s := captureView(c.mqttPool(b))
 	if req.Method == "POST" && path == "/api/template" {
 		return denied(403, "Template rendering disabled by bridge security policy")
 	}
@@ -229,7 +229,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 			r = response{outcome: outcome{Status: 200, Data: []any{}}}
 			// A service can finish across a rebuild. Keep the confirmed
 			// result, but never project its rows onto a replacement pool.
-			v, _ := c.pool.View()
+			v, _ := c.mqttPool(b).View()
 			rows, _ := obj(value)["states"].([]map[string]any)
 			if !v.Ready || v.Generation != s.Generation {
 				rows = nil

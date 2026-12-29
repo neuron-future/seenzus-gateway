@@ -186,6 +186,7 @@ func pairingRequest(ctx context.Context, base, method, path string, body any) (o
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set("Cache-Control", "no-store")
 	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if path == "callback/commit" {
 		client.Transport = newCommitTransport(ctx)
@@ -281,7 +282,7 @@ func (c *Connector) pair(ctx context.Context, args object) (Binding, error) {
 	if err != nil {
 		return none, err
 	}
-	if id := str(payload["sessionId"]); id != session.ID {
+	if id := str(payload["sessionId"]); id != session.ID || payload["catalogRemoval"] != nil {
 		return none, invalid()
 	}
 	if str(args["code"]) == "" {
@@ -332,18 +333,22 @@ func (c *Connector) createPair(ctx context.Context, base, machineName string, p 
 	}
 	s, _ := c.pool.View()
 	body := object{"bridgeName": machineName, "bridgeVersion": config.BuildVersion, "platform": "homeassistant", "haVersion": s.EngineVersion, "redirectUri": p.redirect, "state": stateKey}
-	if strings.HasSuffix(p.redirect, CallbackPath) {
+	if strings.HasSuffix(p.redirect, CallbackPath) && (strings.HasPrefix(p.redirect, "http://") || strings.HasPrefix(p.redirect, "https://")) {
 		cfg, e := config.Load(c.root)
 		if e != nil || cfg.InstallID == "" || len(cfg.InstallID) > 64 {
 			return pairingSession{}, unavailable()
 		}
 		body["haInstanceId"], body["protocolVersion"] = cfg.InstallID, 2
+		c.offerRemoval(p, base, body)
 	}
 	reply, retried, e := p.requestSession(ctx, base, body)
 	if e != nil {
 		return pairingSession{}, e
 	}
 	session := pairingSession{API: base, ID: str(reply["sessionId"]), State: stateKey, AuthorizationURL: first(str(reply["pairingPageUrl"]), str(reply["authorizeUrl"]), str(reply["pairingUrl"])), Created: time.Now().UTC(), V2: reply["protocolVersion"] == float64(2)}
+	if reply["catalogRemoval"] != nil || p.removalVerifier != "" && (!session.V2 || httpsOrigin(session.AuthorizationURL) != httpsOrigin(base)) {
+		return pairingSession{}, invalid()
+	}
 	// Only a first-attempt legacy response may omit the version and label.
 	if !session.V2 && (retried || reply["protocolVersion"] != nil) {
 		return pairingSession{}, invalid()

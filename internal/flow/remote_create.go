@@ -20,7 +20,7 @@ func WithRemoteCreate(ctx context.Context, detach func()) context.Context {
 // A cancelled POST can still have created a flow. Give just this request a
 // short grace period to receive its ID, without holding the session, daemon
 // or flow lock. The normal HTTP client timeout still bounds an active POST.
-func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, body map[string]any, retiring map[string]bool, detach func()) (any, error) {
+func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, body map[string]any, retiring map[string]bool, detach, release func()) (any, error) {
 	type reply struct {
 		value any
 		err   error
@@ -38,21 +38,27 @@ func remoteCreate(ctx context.Context, c *engine.Client, key, domain string, bod
 	select {
 	case r := <-result:
 		stop()
+		release()
 		return r.value, r.err
 	case <-ctx.Done():
 		detach()
+		// The reader owns the removal fence through late flow retirement.
+		// Cancellation requests a stop; only the result joins the actual POST.
 		go func() {
+			defer release()
 			defer stop()
 			timer := time.NewTimer(2 * time.Second)
 			defer timer.Stop()
+			var r reply
 			select {
 			case <-timer.C:
-				return
-			case r := <-result:
-				id := str(obj(r.value), "flow_id")
-				if r.err == nil && identifier.MatchString(id) && !retiring[id] {
-					retireLateCreate(c, key, domain, id)
-				}
+				stop()
+				r = <-result
+			case r = <-result:
+			}
+			id := str(obj(r.value), "flow_id")
+			if r.err == nil && identifier.MatchString(id) && !retiring[id] {
+				retireLateCreate(c, key, domain, id)
 			}
 		}()
 		return nil, ctx.Err()
