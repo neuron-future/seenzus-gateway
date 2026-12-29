@@ -30,6 +30,10 @@ func ownedLimaDir(st os.FileInfo) bool {
 	stat, ok := st.Sys().(*syscall.Stat_t)
 	return ok && int(stat.Uid) == os.Geteuid() && st.Mode().Perm()&0077 == 0
 }
+func ownedLimaFile(st os.FileInfo) bool {
+	stat, ok := st.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Geteuid() && stat.Nlink == 1 && st.Mode().Perm()&0022 == 0
+}
 func trustedSocket() bool {
 	for _, path := range []string{"/var/run/seenzus", bridgeSocket} {
 		st, err := os.Lstat(path)

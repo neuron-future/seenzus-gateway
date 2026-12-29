@@ -24,12 +24,26 @@ func TestR2WSLMountFormats(t *testing.T) {
 	virt := prefix + "virtiofs " + guid + " rw"
 	plan9 := prefix + "9p drvfs" + opts
 	child := strings.Replace(prefix, " / ", " /"+guid+" ", 1) + "virtiofs drvfs rw"
-	for _, line := range []string{plan9, prefix + "9p virtio-9p" + opts, prefix + "9p C:\\134" + opts, prefix + "9p " + escaped + opts, prefix + "drvfs " + escaped + " rw,metadata", virt, child} {
-		if ok, e := mountScope(line, source, lookup); e != nil || !ok {
+	const root = "49 41 0:5 / /run/wsl/virtiofs-mounts/drvfs rw,relatime - virtiofs drvfs rw"
+	const pair = root + "\n"
+	entries := "d:" + guid + "\x00"
+	list := func(dir string) (string, error) {
+		if dir != aggregateRoot {
+			t.Fatal("unexpected listing")
+		}
+		return entries, nil
+	}
+	for _, line := range []string{plan9, strings.Replace(plan9, escaped, source, 1), prefix + "9p virtio-9p" + opts, prefix + "9p C:\\134" + opts, prefix + "9p " + escaped + opts, prefix + "drvfs " + escaped + " rw,metadata", virt, pair + child, child + "\n" + root} {
+		if ok, e := mountScope(line, source, lookup, list); e != nil || !ok {
 			t.Fatal("valid share refused", line, e)
 		}
 	}
 	for _, bad := range []string{
+		root, child, pair + virt, pair + plan9, pair + strings.Replace(child, "0:5", "0:6", 1),
+		pair + child + "\n" + strings.Replace(child, engineShare, "/mnt/d", 1),
+		pair + child + "\n" + strings.Replace(plan9, escaped, "C:\\134", 1),
+		pair + child + "\n" + root, strings.Replace(pair, "/drvfs ", "/other ", 1) + child,
+		strings.Replace(plan9, escaped, source+" two", 1),
 		strings.Replace(plan9, escaped, "C:\\134", 1), strings.Replace(plan9, escaped, escaped+"2", 1),
 		strings.Replace(plan9, "drvfs;path", "other;path", 1), plan9 + ";path=" + escaped,
 		prefix + "9p drvfs rw,metadata", prefix + "9p D:\\134" + opts, prefix + "9p other" + opts,
@@ -37,13 +51,15 @@ func TestR2WSLMountFormats(t *testing.T) {
 		strings.Replace(virt, guid, "../other", 1), strings.Replace(child, guid, guid+"/sub", 1),
 		strings.Replace(virt, ",nodev", "", 1), strings.Replace(plan9, ",nosuid", "", 1),
 	} {
-		if _, e := mountScope(bad, source, lookup); e == nil {
+		if _, e := mountScope(bad, source, lookup, list); e == nil {
 			t.Fatal("unexpected host share accepted", bad)
 		}
 	}
 	for _, resolve := range []sourceMapping{nil, func(string) (string, error) { return "", os.ErrNotExist }, func(string) (string, error) { return "C:\\", nil }, func(string) (string, error) { return source + "\\other", nil }} {
-		if _, e := mountScope(virt, source, resolve); e == nil {
-			t.Fatal("unknown mapping accepted")
+		for _, table := range []string{virt, pair + child} {
+			if _, e := mountScope(table, source, resolve, list); e == nil {
+				t.Fatal("unknown mapping accepted")
+			}
 		}
 	}
 	s := simulateOCI(t, "windows")
@@ -51,7 +67,12 @@ func TestR2WSLMountFormats(t *testing.T) {
 	s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
 		switch a[len(a)-1] {
 		case "/proc/self/mountinfo":
-			return virt, nil
+			return pair + child, nil
+		case "%y:%f\\0":
+			if a[len(a)-8] != "/usr/bin/find" {
+				t.Fatal("unexpected probe")
+			}
+			return list(a[len(a)-7])
 		case "/run/wsl/virtiofs/" + guid:
 			if a[len(a)-3] != "/usr/bin/readlink" || a[len(a)-2] != "--" {
 				t.Fatal("unexpected resolver")
@@ -62,6 +83,14 @@ func TestR2WSLMountFormats(t *testing.T) {
 	}
 	if e := s.Preflight(t.Context()); e != nil {
 		t.Fatal(e)
+	}
+	for _, bad := range []string{"", entries + "d:other\x00", entries + "d:C:\\\x00", "l:" + guid + "\x00"} {
+		if _, err := mountScope(pair+child, source, lookup, func(string) (string, error) { return bad, nil }); err == nil {
+			t.Fatal("unproven aggregate scope accepted")
+		}
+	}
+	if _, err := mountScope(pair+child, source, lookup, nil); err == nil {
+		t.Fatal("missing probe accepted")
 	}
 	mapped = "C:\\"
 	if e := s.Preflight(t.Context()); e == nil {
@@ -90,7 +119,7 @@ func TestR2LimaInterruptedHome(t *testing.T) {
 }
 
 func TestR2LimaInterruptedInstance(t *testing.T) {
-	for _, mode := range []string{"retry", "foreign", "wrong-owner", "no-record"} {
+	for _, mode := range []string{"retry", "empty", "truncated", "foreign", "foreign-yaml", "mixed", "wrong-owner", "no-record"} {
 		t.Run(mode, func(t *testing.T) {
 			s := simulateOCI(t, "darwin")
 			s.limaHome = filepath.Join(t.TempDir(), "dedicated")
@@ -122,15 +151,32 @@ func TestR2LimaInterruptedInstance(t *testing.T) {
 			} else if !errors.Is(s.installLima(t.Context()), context.Canceled) {
 				t.Fatal("interruption not observed")
 			}
-			if mode == "foreign" && os.WriteFile(filepath.Join(dir, "other"), []byte("occupied"), 0600) != nil {
+			data, err := s.limaSpec(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "empty", "truncated", "mixed", "wrong-owner", "foreign-yaml":
+				part := data[:len(data)/2]
+				if mode == "empty" {
+					part = nil
+				}
+				if mode == "foreign-yaml" {
+					part = []byte("vmType: other")
+				}
+				if e := os.WriteFile(s.limaPath(), part, 0644); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if (mode == "foreign" || mode == "mixed") && os.WriteFile(filepath.Join(dir, "other"), []byte("occupied"), 0600) != nil {
 				t.Fatal("fixture")
 			}
 			record := filepath.Join(s.limaHome, ".install", "private", "creating.json")
 			if mode == "wrong-owner" && os.WriteFile(record, []byte("{}"), 0600) != nil {
 				t.Fatal("fixture")
 			}
-			err := s.installLima(t.Context())
-			if mode == "retry" {
+			err = s.installLima(t.Context())
+			if mode == "retry" || mode == "empty" || mode == "truncated" {
 				if err != nil || attempts != 2 {
 					t.Fatal("did not recover", err)
 				}
@@ -139,6 +185,10 @@ func TestR2LimaInterruptedInstance(t *testing.T) {
 				}
 			} else if err == nil || attempts > 1 {
 				t.Fatal("claimed foreign target")
+			} else if mode == "foreign-yaml" || mode == "mixed" || mode == "wrong-owner" {
+				if _, e := os.Stat(s.limaPath()); e != nil {
+					t.Fatal("unverified file removed")
+				}
 			}
 		})
 	}

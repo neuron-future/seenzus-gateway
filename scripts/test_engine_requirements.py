@@ -32,8 +32,10 @@ class OfflineRequirements(unittest.TestCase):
         return output
 
     def test_offline_integrations(self):
-        manifests = {"google_translate": ["gTTS==2.5.4"], "radio_browser": ["radios==2.0.1"],
-                     "met": ["PyMetno==0.14.0"]}
+        constrained = {"google_translate": ["gTTS==2.5.4"], "radio_browser": ["radios==2.0.1"],
+                       "met": ["PyMetno==0.14.0"], "zeroconf": ["zeroconf==0.154.0"]}
+        # SSDP gets its version directly from the component manifest.
+        manifests = {**constrained, "ssdp": ["async-upnp-client==0.0.0"]}
         output = self.extract(manifests)
         pins = (ROOT / "engine/constraints-2026.12.2.txt").read_text().splitlines()
         for name in ("aiofiles", "pycryptodome"):
@@ -42,6 +44,7 @@ class OfflineRequirements(unittest.TestCase):
         self.assertNotIn("lupa", output)
         for requirement, in manifests.values():
             self.assertEqual(output.count(requirement), 1)
+        for requirement, in constrained.values():
             self.assertEqual(pins.count(requirement), 1)
         for requirement in ("click==8.1.8", "xmltodict==0.14.2"):
             self.assertEqual(pins.count(requirement), 1)

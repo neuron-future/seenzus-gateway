@@ -22,8 +22,9 @@ func runtimeCache() (string, error) {
 	return filepath.Join(base, "Programs", "seenzus-gateway", "bin", "seenzus-gateway.exe.install.json.runtime"), e
 }
 
-func ownedLimaDir(os.FileInfo) bool { return true }
-func bridgeAuthorized() bool        { return false }
+func ownedLimaFile(os.FileInfo) bool { return true }
+func ownedLimaDir(os.FileInfo) bool  { return true }
+func bridgeAuthorized() bool         { return false }
 func WSLPath() (string, error) {
 	dir, err := windows.GetSystemDirectory()
 	if err != nil {

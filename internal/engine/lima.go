@@ -211,12 +211,31 @@ func (r *ociRuntime) installLima(ctx context.Context) error {
 		if !st.IsDir() || runtimeLink(st) || !ownedLimaDir(st) {
 			return errLimaIdentity
 		}
-		if _, err = os.Lstat(r.limaPath()); err == nil {
-			return finish()
+		path := r.limaPath()
+		if info, err := os.Lstat(path); err == nil {
+			if !info.Mode().IsRegular() || runtimeLink(info) || !ownedLimaFile(info) || info.Size() > int64(len(data)) {
+				return errLimaIdentity
+			}
+			raw, err := config.ReadManagedFile(path)
+			if err != nil || !bytes.HasPrefix(data, raw) {
+				return errLimaIdentity
+			}
+			if len(raw) == len(data) {
+				return finish()
+			}
+			// A matching creation journal and a sole, truncated copy of our
+			// input identify a failed write. Never clear other Lima state.
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 1 || files[0].Name() != "lima.yaml" {
+				return errLimaIdentity
+			}
+			current, err := os.Lstat(path)
+			if err != nil || !os.SameFile(info, current) || current.Size() != int64(len(raw)) || os.Remove(path) != nil {
+				return errLimaIdentity
+			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return errLimaIdentity
 		}
-		// Only an empty directory from this recorded attempt may be retried.
 		// Let Lima recreate it so it also initializes its version and driver.
 		if err = os.Remove(dir); err != nil {
 			return errLimaIdentity

@@ -29,13 +29,13 @@
 | --- | --- | --- |
 | Linux `podman` | 未压缩 tar，含 `bin/podman`、所需的 OCI 运行程序、conmon 和配套文件 | 个人 systemd 用户服务，需要非 root 账号、用户命名空间、从属 UID/GID 分配及系统映射助手。容器禁用提权，使用 host 网络。SELinux enforcing 下仅给实例专用 `/config` 绑定挂载增加私有 `Z` 标签 |
 | macOS `lima-vz` | 未压缩 tar，含 `bin/limactl`、Lima 配套文件与匹配架构的 `base.img` | VZ 客体预置供 Lima 登录用户运行的 rootless `/usr/bin/podman`、`/usr/sbin/ip` 和所需系统依赖。仅共享实例 engine 目录，使用 VirtioFS。端口转发限同端口回环 |
-| Windows `wsl2` | 可供 WSL2 导入的 Linux rootfs tar | 预置普通用户 `gateway`（1000:1000）、rootless `/usr/bin/podman`、mount、coreutils 与空目录 `/mnt/seenzus-engine`。客体须支持宿主目录的 Linux 属主和权限语义（含 DrvFS metadata）、用户命名空间和 localhost 转发。使用独立发行版，核对名称、版本和安装路径 |
+| Windows `wsl2` | 可供 WSL2 导入的 Linux rootfs tar | 预置普通用户 `gateway`（1000:1000）、rootless `/usr/bin/podman`、mount、coreutils、GNU find 与空目录 `/mnt/seenzus-engine`。客体须支持宿主目录的 Linux 属主和权限语义（含 DrvFS metadata）、用户命名空间和 localhost 转发。使用独立发行版，核对名称、版本和安装路径 |
 
 Unix tar 路径仅允许 `bin/`、`lib/`、`share/` 下的普通文件及 Mac 的 `base.img`。构建方应展开软链接并验证工具可在解包后的目录运行。安装器按摘要隔离目录、校验后原子发布，重试时比对原文件。保留已有镜像、配置与身份。当前只接受新装和同包修复，拒绝直接覆盖不同版本的运行包。失败后保留已验证载荷和已创建的专用来宾，方便重试。
 
 同包修复在切换宿主之前从校验过的包逐文件检查载荷，首次启动和启动预检也会复核本机缓存与已发布目录。发现 `runtime_integrity` 时停止使用不匹配的文件，保留数据、凭据和现有来宾，用原始受信包恢复同一摘要下的缺失文件和权限，再重试安装。禁止通过清空数据根重建。
 
-Lima 的每次调用都使用独立的 `LIMA_HOME`。目录归当前用户私有，按网关项目和运行包隔离，拒绝默认和覆盖配置。归属记录和目录一起原子发布。首创前记录安装 ID、专用目录、实例名、包摘要和配置摘要，只有记录匹配且实例目录为空时才允许重建未完成的实例。没有归属依据的目录、异主记录和未知文件均保留并拒绝接管。复用前同时核对归属记录、实例文件和 `limactl list --format json` 的生效配置。仅在受管实例停止时切换网络。管理员提供的 Unix socket 需由 root 运行的 `/opt/socket_vmnet/bin/socket_vmnet --vmnet-mode=bridged --vmnet-interface=en0 /var/run/seenzus/bridged.sock` 直接监听，接口可为其他已启用并支持组播的 en 设备。缺失、shared 或无法确认服务端身份时保留默认 NAT。桥接启动失败且确认实例已停止时重试 NAT。
+Lima 的每次调用都使用独立的 `LIMA_HOME`。目录归当前用户私有，按网关项目和运行包隔离，拒绝默认和覆盖配置。归属记录和目录一起原子发布。首创前记录安装 ID、专用目录、实例名、包摘要和配置摘要，只有记录匹配，且私有实例目录为空或仅含本用户独占的未写完 `lima.yaml` 时，才允许重建未完成的实例。文件内容必须为空或与本次配置的前缀逐字节相同。没有归属依据的目录、异主记录和未知文件均保留并拒绝接管。复用前同时核对归属记录、实例文件和 `limactl list --format json` 的生效配置。仅在受管实例停止时切换网络。管理员提供的 Unix socket 需由 root 运行的 `/opt/socket_vmnet/bin/socket_vmnet --vmnet-mode=bridged --vmnet-interface=en0 /var/run/seenzus/bridged.sock` 直接监听，接口可为其他已启用并支持组播的 en 设备。缺失、shared 或无法确认服务端身份时保留默认 NAT。桥接启动失败且确认实例已停止时重试 NAT。
 
 WSL 发行版的 `/etc/wsl.conf` 必须是 root 所有的普通文件，使用以下固定内容和 LF 换行。导入前检查归档，运行前再次核验配置、互操作和挂载表。
 
@@ -50,7 +50,7 @@ appendWindowsPath=false
 systemd=true
 ```
 
-只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，限定唯一挂载并要求 `rw,nosuid,nodev`。Virtio-9p 从 `aname=drvfs;path=…` 取实际路径并检查 metadata。virtiofs 使用 `/usr/bin/readlink` 读取 `/run/wsl/virtiofs/<GUID>` 的 WSL 映射，核对设备或子共享标识对应的规范宿主目录。若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
+只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，限定唯一引擎绑定并要求 `rw,nosuid,nodev`。Virtio-9p 从 `aname=drvfs;path=…` 取实际路径并检查 metadata。virtiofs 使用 `/usr/bin/readlink` 读取 `/run/wsl/virtiofs/<GUID>` 的 WSL 映射，核对设备或子共享标识对应的规范宿主目录。聚合模式还要求 `/run/wsl/virtiofs-mounts/drvfs` 与引擎绑定的设备号相同，且普通用户通过 `/usr/bin/find` 枚举聚合根时只看到该 GUID 目录。若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
 
 Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
 

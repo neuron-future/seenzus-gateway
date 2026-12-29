@@ -14,6 +14,7 @@ import (
 
 const wslPolicy = "[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[boot]\nsystemd=true"
 const engineShare = "/mnt/seenzus-engine"
+const aggregateRoot = "/run/wsl/virtiofs-mounts/drvfs"
 
 var errWSLPolicy = errors.New("WSL guest must disable automatic drives and interop and share only the engine directory")
 
@@ -126,15 +127,28 @@ func verifiedShare(fs, root, device, opts, source string, lookup sourceMapping) 
 	return device == "drvfs" || device == "virtio-9p" || len(source) > 3 && source[1] == ':' && sameShare(device, source[:3])
 }
 
-func mountScope(raw, source string, lookup sourceMapping) (bool, error) {
+func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 	found := false
+	var rootDev, childDev, child string
 	for line := range strings.SplitSeq(raw, "\n") {
 		fields, tail, ok := strings.Cut(line, " - ")
-		a, b := strings.Fields(fields), strings.Fields(tail)
-		if !ok || len(a) < 6 || len(b) != 3 {
+		a, b := strings.Fields(fields), strings.SplitN(tail, " ", 3)
+		if !ok || len(a) < 6 || len(b) != 3 || b[0] == "" || b[1] == "" || b[2] == "" {
 			return false, errWSLPolicy
 		}
 		target := unescapeMount(a[4])
+		// WSL binds a GUID directory from a separate device root. Match
+		// both records regardless of order, excluding any overmounts.
+		if target == aggregateRoot {
+			if rootDev != "" || a[3] != "/" || b[0] != "virtiofs" || b[1] != "drvfs" {
+				return false, errWSLPolicy
+			}
+			rootDev = a[2]
+			continue
+		}
+		if strings.HasPrefix(target, aggregateRoot+"/") {
+			return false, errWSLPolicy
+		}
 		if b[0] != "drvfs" && b[0] != "9p" && b[0] != "virtiofs" {
 			if target == engineShare || strings.HasPrefix(target, engineShare+"/") {
 				return false, errWSLPolicy
@@ -145,7 +159,24 @@ func mountScope(raw, source string, lookup sourceMapping) (bool, error) {
 		if found || target != engineShare || !strings.Contains(flags, ",rw,") || !strings.Contains(flags, ",nosuid,") || !strings.Contains(flags, ",nodev,") || !verifiedShare(b[0], a[3], unescapeMount(b[1]), b[2], source, lookup) {
 			return false, errWSLPolicy
 		}
+		if b[0] == "virtiofs" && a[3] != "/" {
+			childDev, child = a[2], strings.TrimPrefix(a[3], "/")
+		}
 		found = true
+	}
+	if rootDev != childDev {
+		return false, errWSLPolicy
+	}
+	if rootDev != "" {
+		// Unbound exports are visible at the aggregate root too. Require
+		// exactly one directory, including hidden entries, without globbing.
+		if list == nil {
+			return false, errWSLPolicy
+		}
+		entries, err := list(aggregateRoot)
+		if err != nil || entries != "d:"+child+"\x00" {
+			return false, errWSLPolicy
+		}
 	}
 	return found, nil
 }
@@ -169,6 +200,8 @@ func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
 		}
 		return mountScope(raw, source, func(tag string) (string, error) {
 			return r.guest(ctx, "/usr/bin/readlink", "--", "/run/wsl/virtiofs/"+tag)
+		}, func(dir string) (string, error) {
+			return r.guest(ctx, "/usr/bin/find", dir, "-mindepth", "1", "-maxdepth", "1", "-printf", "%y:%f\\0")
 		})
 	}
 	ok, e := inspect()

@@ -19,13 +19,25 @@ import engine_packages
 import platform_runtimes
 
 
-def payload():
+def payload(target):
+    fixture = target.encode("ascii")
+    platform = target.split("-")[0]
+    # Windows imports this tar directly as rootfs.tar, without another wrapper.
+    files = {
+        "linux": {"bin/podman": fixture},
+        "darwin": {"bin/limactl": fixture, "base.img": fixture},
+        "windows": {"usr/bin/podman": fixture,
+                    "etc/wsl.conf": (b"[automount]\nenabled=false\nmountFsTab=false\n"
+                                     b"[interop]\nenabled=false\nappendWindowsPath=false\n"
+                                     b"[boot]\nsystemd=true\n")},
+    }[platform]
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
-        for name in ("bin/podman", "bin/limactl", "base.img"):
+        for name, data in files.items():
             info = tarfile.TarInfo(name)
-            info.size = 7
-            archive.addfile(info, io.BytesIO(b"fixture"))
+            info.mode = 0o755 if "bin/" in name else 0o644
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
     return stream.getvalue()
 
 
@@ -56,11 +68,10 @@ class NativeArtifacts(unittest.TestCase):
         inventory = (f"# index\t{image.split('@')[-1]}\n".encode() + b"".join(
             engine_packages.section(a, "sha256:" + "b" * 64, b"demo\t1\tdemo\t1\n")
             for a in engine_packages.ARCHES))
-        content = payload()
-        digest = hashlib.sha256(content).hexdigest()
-        records = {target: {"sha256": digest, "bytes": len(content),
+        payloads = {target: payload(target) for target in policy.TARGETS}
+        records = {target: {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content),
                             "sources": [f"https://example.invalid/{target}/runtime.tar"]}
-                   for target in policy.TARGETS}
+                   for target, content in payloads.items()}
         env = {k: v for k, v in os.environ.items()
                if not k.upper().startswith(("SEENZUS_", "OTA_", "DOCKER_", "CONTAINER_"))}
         policy.OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -90,7 +101,7 @@ class NativeArtifacts(unittest.TestCase):
             self.assertEqual(policy.sha(binary.read_bytes()), doc["targets"][target]["sha256"])
             binary.chmod(0o700)
             for desktop in (False, True):
-                self.exercise(binary, env.copy(), target, desktop, content, digest)
+                self.exercise(binary, env.copy(), target, desktop, payloads[target], records[target]["sha256"])
 
     def exercise(self, binary, env, target, desktop, content, digest):
         sandbox = binary.parent / ("seenzus-gateway-m3-desktop" if desktop else "seenzus-gateway-m3-agent")

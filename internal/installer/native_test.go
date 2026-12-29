@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -39,6 +40,37 @@ func runtimeArchive(t *testing.T, names ...string) []byte {
 		t.Fatal(err)
 	}
 	return b.Bytes()
+}
+
+// Exercise the same synthetic bytes used by the release job on every host.
+// No guest, runtime command or foreign executable is started.
+func TestNativeArtifactPayloads(t *testing.T) {
+	python := "python3"
+	if runtime.GOOS == "windows" {
+		python = "python"
+	}
+	if _, err := exec.LookPath(python); err != nil {
+		t.Skip("Python required for release fixtures")
+	}
+	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64"} {
+		t.Run(target, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), python, "-B", "-c",
+				"import sys, test_native_artifacts as fixtures; sys.stdout.buffer.write(fixtures.payload(sys.argv[1]))", target)
+			cmd.Dir = filepath.Join("..", "..", "scripts")
+			data, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			platform, _, _ := strings.Cut(target, "-")
+			root, sum := t.TempDir(), digest(data)
+			if err := publishRuntime(t.Context(), root, platform, bytes.NewReader(data), sum); err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.VerifyPayload(root, platform, sum, bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func TestNativeAtomicPayload(t *testing.T) {
