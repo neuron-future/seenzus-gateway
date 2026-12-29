@@ -209,7 +209,9 @@ func (p plan) restoreInstall(ctx context.Context, state *checkpoint) error {
 	}
 	state.Changes = nil
 	state.Phase = "ready"
-	if state.Pending != "" {
+	if state.ResumeArmed {
+		state.Phase = "reboot"
+	} else if state.Pending != "" {
 		state.Phase = "preparing"
 	} else if state.Active == "" {
 		state.Phase = "idle"
@@ -241,9 +243,10 @@ func (p plan) transact(ctx context.Context, state checkpoint, switchRuntime func
 	}
 	err := apply(tx)
 	if err == nil {
-		if switchRuntime != nil {
+		if switchRuntime != nil || state.ResumeArmed {
 			state.Active, state.Pending = state.Pending, ""
 		}
+		state.ResumeArmed, state.OpenWeb, state.DesktopResume = false, false, false
 		state.Phase, state.Host, state.Changes = "ready", nil, nil
 		err = tx.save()
 	}

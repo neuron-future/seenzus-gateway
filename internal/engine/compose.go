@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -53,9 +54,46 @@ func (c *Client) Project() string {
 	return "seenzus-gateway-" + hex.EncodeToString(hash[:6])
 }
 
+// MacDockerSearchPath keeps inherited absolute entries first. Finder and
+// launchd do not load shell profiles. Never add the working directory.
+func MacDockerSearchPath(inherited, home string) string {
+	dirs := strings.Split(inherited, ":")
+	dirs = append(dirs, "/Applications/Docker.app/Contents/Resources/bin", "/usr/local/bin", "/opt/homebrew/bin")
+	if path.IsAbs(home) && home != "/" && path.Clean(home) == home && !strings.ContainsAny(home, ":\x00\r\n") {
+		dirs = append(dirs, path.Join(home, ".docker/bin"))
+	}
+	var result []string
+	for _, dir := range dirs {
+		if path.IsAbs(dir) && !strings.ContainsAny(dir, "\x00\r\n") && !slices.Contains(result, dir) {
+			result = append(result, dir)
+		}
+	}
+	return strings.Join(result, ":")
+}
+
+func MacDockerPathEnv() string {
+	home, _ := os.UserHomeDir()
+	if os.Geteuid() == 0 {
+		home = ""
+	}
+	return MacDockerSearchPath(os.Getenv("PATH"), home)
+}
+
+func findMacDocker(search string, lookup func(string) (string, error)) (string, error) {
+	for _, dir := range strings.Split(search, ":") {
+		if exe, err := lookup(dir + "/docker"); err == nil {
+			return exe, nil
+		}
+	}
+	return "", config.NewError(4, "docker_unavailable", "Docker CLI is unavailable")
+}
+
 func DockerPath() (string, error) {
 	if secureDocker() {
 		return trustedDocker(false)
+	}
+	if runtime.GOOS == "darwin" {
+		return findMacDocker(MacDockerPathEnv(), exec.LookPath)
 	}
 	if exe, err := exec.LookPath("docker"); err == nil {
 		return exe, nil

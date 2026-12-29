@@ -49,6 +49,9 @@ func (p *nativePlatform) Preflight(ctx context.Context) (Prerequisite, error) {
 // Windows prompts for elevation only for the system WSL installer. The
 // gateway and logon continuation remain in the original user's context.
 func (p *nativePlatform) Enable(ctx context.Context) error {
+	if g := p.plan.Gateway; g != nil && (g.Resume == nil || !g.Resume.ConfirmEnable()) {
+		return ErrEnableDeclined
+	}
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
@@ -59,7 +62,11 @@ func (p *nativePlatform) Enable(ctx context.Context) error {
 	err = cmd.Run()
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 3010) {
-		return errors.Join(bad("WSL2 setup was not approved or could not complete. Resume the original installer."), p.DisarmResume(context.WithoutCancel(ctx)))
+		failure := bad("WSL2 setup was not approved or could not complete. Resume the original installer.")
+		if p.plan.Gateway != nil {
+			return failure // Keep the desktop retry after an attempted OS operation.
+		}
+		return errors.Join(failure, p.DisarmResume(context.WithoutCancel(ctx)))
 	}
 	p.waiting = exit != nil && exit.ExitCode() == 3010
 	p.enabled = true
@@ -91,6 +98,9 @@ func (p *nativePlatform) resumeCommand() (string, string, error) {
 }
 
 func (p *nativePlatform) resume(arm bool) error {
+	if p.plan.Sandbox != "" || p.plan.Gateway != nil {
+		return ErrIntegrity
+	}
 	path, command, err := p.resumeCommand()
 	if err != nil {
 		return err
@@ -130,5 +140,22 @@ func (p *nativePlatform) resume(arm bool) error {
 	return key.SetStringValue(name, command)
 }
 
-func (p *nativePlatform) ArmResume(context.Context) error    { return p.resume(true) }
-func (p *nativePlatform) DisarmResume(context.Context) error { return p.resume(false) }
+func (p *nativePlatform) ArmResume(ctx context.Context) error {
+	if g := p.plan.Gateway; g != nil {
+		if g.Resume == nil {
+			return ErrIntegrity
+		}
+		return g.Resume.ArmResume(ctx)
+	}
+	return p.resume(true)
+}
+
+func (p *nativePlatform) DisarmResume(ctx context.Context) error {
+	if g := p.plan.Gateway; g != nil {
+		if g.Resume == nil {
+			return ErrIntegrity
+		}
+		return g.Resume.DisarmResume(ctx)
+	}
+	return p.resume(false)
+}

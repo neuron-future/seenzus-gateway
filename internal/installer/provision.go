@@ -26,6 +26,10 @@ const (
 
 var ErrRestartRequired = config.NewError(4, "runtime_restart_required", "Restart Windows and sign in to the same account to continue runtime setup automatically.")
 
+// ErrEnableDeclined is reserved for a refusal before any OS operation.
+// A canceled or failed platform command may already have changed the host.
+var ErrEnableDeclined = errors.New("runtime enablement declined before execution")
+
 type Platform interface {
 	Preflight(context.Context) (Prerequisite, error)
 	ArmResume(context.Context) error
@@ -55,6 +59,8 @@ type checkpoint struct {
 	Host                                    *hostState   `json:",omitempty"`
 	Changes                                 *hostChanges `json:",omitempty"`
 	Backend                                 string       `json:",omitempty"`
+	ResumeArmed                             bool         `json:",omitempty"`
+	DesktopResume                           bool         `json:",omitempty"`
 	OpenWeb                                 bool         `json:",omitempty"`
 }
 
@@ -88,11 +94,12 @@ func (p plan) checkpoint() (checkpoint, error) {
 	case "staging", "reverting":
 		valid = state.Host == nil && state.Changes != nil
 	case "activating":
-		valid = state.Host != nil && state.Identity != "" && state.Pending == "" && state.Changes != nil
+		valid = state.Host != nil && state.Identity != "" && state.Changes != nil &&
+			(state.Pending == "" || state.ResumeArmed && state.Pending == state.Active)
 	case "trial":
 		valid = state.Host != nil && state.Pending != "" && state.Identity != ""
 	}
-	if state.Scope != scope || !valid || (state.Active != "" && !validDigest(state.Active)) || (state.Pending != "" && !validDigest(state.Pending)) {
+	if state.Scope != scope || !valid || (state.ResumeArmed && state.Pending == "") || (state.Active != "" && !validDigest(state.Active)) || (state.Pending != "" && !validDigest(state.Pending)) {
 		return state, bad("Invalid runtime checkpoint for this installation.")
 	}
 	if state.Identity != "" {
@@ -102,6 +109,15 @@ func (p plan) checkpoint() (checkpoint, error) {
 		}
 	}
 	return state, nil
+}
+
+func (p plan) clearPending(state *checkpoint) error {
+	state.Phase, state.Pending, state.Backend = "ready", "", ""
+	state.ResumeArmed, state.OpenWeb, state.DesktopResume = false, false, false
+	if state.Active == "" {
+		state.Phase, state.Identity = "idle", ""
+	}
+	return p.saveCheckpoint(state)
 }
 
 // provision runs under the same per-installation lock as install/uninstall.
@@ -118,11 +134,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	// Preparing has neither an armed resume hook nor uncommitted host
 	// changes. A download failure cannot hold an existing deployment hostage.
 	if state.Phase == "preparing" {
-		state.Phase, state.Pending, state.Backend = "ready", "", ""
-		if state.Active == "" {
-			state.Phase, state.Identity = "idle", ""
-		}
-		if err = p.saveCheckpoint(&state); err != nil {
+		if err = p.clearPending(&state); err != nil {
 			return err
 		}
 	}
@@ -145,7 +157,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	if p.Uninstall || bundle.Platform == nil || p.Doctor == nil {
 		return bad("Runtime setup requires a platform and local doctor.")
 	}
-	if err = bundle.Artifact.validate(); err != nil {
+	if err = bundle.Artifact.Validate(); err != nil {
 		return err
 	}
 	target := bundle.Artifact.SHA256
@@ -210,6 +222,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	defer file.Close()
 	if requirement == NeedsEnable || requirement == WaitingForRestart {
 		state.OpenWeb = p.OpenWeb != nil
+		state.DesktopResume = p.Gateway != nil && p.Gateway.Resume != nil
 		if err = save("reboot"); err != nil {
 			return err
 		}
@@ -218,6 +231,16 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 		}
 		if requirement == NeedsEnable {
 			if err = platform.Enable(ctx); err != nil {
+				if errors.Is(err, ErrEnableDeclined) {
+					// Persist cancellation first. A leftover login entry can
+					// then only perform cleanup, never another install.
+					if e := p.clearPending(&state); e != nil {
+						return e
+					}
+					if e := platform.DisarmResume(context.WithoutCancel(ctx)); e != nil {
+						return e
+					}
+				}
 				return err
 			}
 			requirement, err = platform.Preflight(ctx)
@@ -232,22 +255,13 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	if requirement != Available {
 		return bad("Runtime prerequisites are not ready.")
 	}
-	if state.Phase == "reboot" {
-		if err = platform.DisarmResume(ctx); err != nil {
-			return err
-		}
-		state.OpenWeb = false
-	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Re-enabling a prerequisite for an existing installation is still a
-	// repair after reboot. Preserve its generation and snapshot the engine.
-	if repair {
-		state.Pending = ""
-		return p.transact(ctx, state, nil, apply)
-	}
-	return p.transact(ctx, state, func(prior hostState) error {
+	// Keep the hook through staging, activation and rollback. The durable
+	// ready checkpoint is the commit point, even if browser launch fails.
+	state.ResumeArmed = state.Phase == "reboot"
+	trial := func(prior hostState) error {
 		if prior.Running {
 			if e := p.pause(ctx, false); e != nil {
 				return e
@@ -260,7 +274,19 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 			return ErrIntegrity
 		}
 		return nil
-	}, apply)
+	}
+	// A reboot during same-package repair must preserve the generation
+	// and capture an engine snapshot. Keep the pin until commit for retry.
+	if repair {
+		trial = nil
+	}
+	err = p.transact(ctx, state, trial, apply)
+	if err == nil && state.ResumeArmed {
+		// A leftover entry retries cleanup at next login. Never turn a
+		// committed installation into a failure or skip the Web handoff.
+		_ = platform.DisarmResume(context.WithoutCancel(ctx))
+	}
+	return err
 }
 
 func (p plan) ready(ctx context.Context, expected config.Settings) error {
@@ -278,7 +304,7 @@ func (p plan) ready(ctx context.Context, expected config.Settings) error {
 
 // Open only the installed loopback UI. A browser error never rolls back a
 // healthy install. The UI performs its normal local authorization flow.
-func (p plan) openLocal() error {
+func (p plan) openLocal(report map[string]any) error {
 	cfg, err := config.Load(p.data)
 	if err != nil {
 		return err
@@ -288,5 +314,6 @@ func (p plan) openLocal() error {
 	if err != nil || e != nil || !config.Loopback(u.Hostname()) {
 		return bad("No local Web listener available.")
 	}
+	report["local_web_url"] = address + "/"
 	return p.OpenWeb(address + "/")
 }

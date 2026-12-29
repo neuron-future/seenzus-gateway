@@ -1,0 +1,16 @@
+package main
+
+import (
+ _ "embed"
+ "os"
+
+ "github.com/neuron-future/seenzus-gateway/internal/desktop"
+)
+
+//go:embed gateway.bin
+var gateway []byte
+
+//go:embed package.json
+var manifest []byte
+
+func main() { os.Exit(desktop.Run(manifest,gateway)) }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -66,7 +67,22 @@ func TestNativeArtifactPayloads(t *testing.T) {
 			if err := publishRuntime(t.Context(), root, platform, bytes.NewReader(data), sum); err != nil {
 				t.Fatal(err)
 			}
-			if err := engine.VerifyPayload(root, platform, sum, bytes.NewReader(data)); err != nil {
+			// Revalidate each platform's published files from the same
+			// source-free cache reader used by the installed offline CLI.
+			cache := t.TempDir()
+			if err := config.RestrictDir(cache); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cache, sum), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := Artifact{SHA256: sum, Size: int64(len(data)), cacheOnly: true}
+			file, err := a.stage(t.Context(), cache, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if err := engine.VerifyPayload(root, platform, sum, file); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -234,6 +250,14 @@ func TestNativeRepairAfterReboot(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.requirement = Available
+	p.Doctor = func(context.Context, string) (any, error) { return nil, context.DeadlineExceeded }
+	if _, err = Run(t.Context(), p.Options); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("expected a failed repair", err)
+	}
+	if state, e := p.checkpoint(); e != nil || state.Phase != "reboot" || state.Pending != state.Active || state.Pending == "" {
+		t.Fatal("repair lost its retry after rollback", state.Phase, e)
+	}
+	p.Doctor = doctorReady
 	if _, err = Run(t.Context(), p.Options); err != nil {
 		t.Fatal(err)
 	}
@@ -241,4 +265,128 @@ func TestNativeRepairAfterReboot(t *testing.T) {
 	if err != nil || after.InstallID != before.InstallID || after.Generation != before.Generation || strings.Join(f.events, ",") != "arm,enable,disarm" {
 		t.Fatal("unexpected retrial", f.events, err)
 	}
+}
+
+type desktopRetry struct{ attempts int }
+
+func (*desktopRetry) ArmResume(context.Context) error { return errors.ErrUnsupported }
+func (*desktopRetry) ConfirmEnable() bool             { return false }
+func (r *desktopRetry) DisarmResume(context.Context) error {
+	r.attempts++
+	if r.attempts == 1 {
+		return errors.New("retry login cleanup")
+	}
+	return nil
+}
+
+// Exercise the real linked selector, adapter, verified cache and GUI handoff.
+// The sandbox marker prevents host operations or VM startup.
+func TestDesktopNativePackage(t *testing.T) {
+	p := sandbox(t)
+	p.NoHosts, p.Doctor = true, doctorReady
+	t.Setenv("SEENZUS_GATEWAY_LISTEN", "127.0.0.1:19546")
+	t.Setenv("SEENZUS_GATEWAY_TLS_CERT", "")
+	old, pin, size, urls := engine.ReleaseRuntime, engine.ReleaseEngine, ReleaseRuntimeSize, ReleaseRuntimeURL
+	defer func() {
+		engine.ReleaseRuntime, engine.ReleaseEngine, ReleaseRuntimeSize, ReleaseRuntimeURL = old, pin, size, urls
+	}()
+	payload := runtimeArchive(t, "bin/podman", "bin/limactl", "base.img")
+	if runtime.GOOS == "linux" {
+		payload = runtimeArchive(t, "bin/podman")
+	}
+	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	engine.ReleaseRuntime, ReleaseRuntimeSize, ReleaseRuntimeURL = digest(payload), strconv.Itoa(len(payload)), ""
+	if err := p.selectPackage(); err == nil {
+		t.Fatal("allowed a source-free first install")
+	}
+	sidecar := filepath.Join(p.Sandbox, "runtime.bin")
+	// The same installed program must be able to run install --yes later.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Gateway = &EmbeddedGateway{Bytes: cli, SHA256: digest(cli), OfflinePath: sidecar}
+	var opened []string
+	p.OpenWeb = func(url string) error { opened = append(opened, url); return nil }
+	writeFixture(t, sidecar, "bad")
+	if _, err := Run(t.Context(), p.Options); !errors.Is(err, ErrIntegrity) || len(opened) != 0 {
+		t.Fatal("accepted corrupt sidecar", err)
+	}
+	absent(t, p.binary)
+	writeFixture(t, sidecar, string(payload))
+	hook := new(desktopRetry)
+	if runtime.GOOS == "windows" {
+		// Simulate a GUI-owned checkpoint after WSL enablement. A normal
+		// CLI invocation must not take over this transaction.
+		state, e := p.checkpoint()
+		if e != nil {
+			t.Fatal(e)
+		}
+		state.Phase, state.Pending, state.Backend = "reboot", engine.ReleaseRuntime, "wsl2"
+		state.OpenWeb, state.DesktopResume = true, true
+		if e = p.saveCheckpoint(&state); e != nil {
+			t.Fatal(e)
+		}
+		agent := p
+		agent.Gateway, agent.OpenWeb = nil, nil
+		ReleaseRuntimeURL = "https://example.invalid/runtime.tar"
+		if agent.selectPackage() == nil {
+			t.Fatal("CLI took over desktop resume")
+		}
+		ReleaseRuntimeURL = ""
+		p.Gateway.Resume, p.ResumeOnly = hook, true
+	}
+	result, err := Run(t.Context(), p.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := result.(map[string]any)
+	state, err := p.checkpoint()
+	if err != nil || state.Phase != "ready" || state.Active != engine.ReleaseRuntime || report["runtime_backend"] != engine.NativeBackend(runtime.GOOS) ||
+		report["runtime_sha256"] != engine.ReleaseRuntime || digest([]byte(readFixture(t, p.binary))) != p.Gateway.SHA256 || len(opened) != 1 || opened[0] != "http://127.0.0.1:19546/" {
+		t.Fatal("native desktop handoff", state.Phase, opened, err)
+	}
+	if runtime.GOOS == "windows" {
+		if hook.attempts != 1 || state.DesktopResume || state.OpenWeb {
+			t.Fatal("native adapter lost GUI cleanup")
+		}
+		if _, err = Run(t.Context(), p.Options); err != nil || hook.attempts != 2 || len(opened) != 1 {
+			t.Fatal("leftover login should only disarm", err)
+		}
+	}
+
+	t.Run("offline-cli-repair", func(t *testing.T) {
+		agent := p.Options
+		agent.Gateway, agent.OpenWeb, agent.ResumeOnly = nil, nil, false
+		if err := os.Rename(sidecar, sidecar+".held"); err != nil {
+			t.Fatal(err)
+		}
+		before, err := config.Load(p.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = Run(t.Context(), agent); err != nil {
+			t.Fatal("same-package repair failed", err)
+		}
+		after, err := config.Load(p.data)
+		if err != nil || after.InstallID != before.InstallID || after.Generation != before.Generation || len(opened) != 1 {
+			t.Fatal("repair changed installation or reopened Web", err)
+		}
+		cache := filepath.Join(p.runtimeDir(), engine.ReleaseRuntime)
+		if err := os.Rename(cache, cache+".held"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = Run(t.Context(), agent); !errors.Is(err, ErrIntegrity) {
+			t.Fatal("missing cache", err)
+		}
+		payload[0] ^= 1
+		writeFixture(t, cache, string(payload))
+		if _, err = Run(t.Context(), agent); !errors.Is(err, ErrIntegrity) {
+			t.Fatal("modified cache", err)
+		}
+	})
 }
