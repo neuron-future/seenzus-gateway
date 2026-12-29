@@ -148,7 +148,16 @@ func (s *simulatedOCI) mountInfo() string {
 }
 
 func TestR1WindowsGuestScope(t *testing.T) {
-	for _, policy := range []string{wslPolicy, "", strings.Replace(wslPolicy, "enabled=false", "enabled=true", 1), wslPolicy + "\n[interop]\nenabled=true"} {
+	const gpu = "[gpu]\nenabled=false\n"
+	if !strings.Contains(wslPolicy, gpu) {
+		t.Fatal("GPU access must be explicitly disabled")
+	}
+	for _, policy := range []string{
+		wslPolicy, "", strings.Replace(wslPolicy, gpu, "", 1),
+		strings.Replace(wslPolicy, gpu, "[gpu]\nenabled=true\n", 1),
+		strings.Replace(wslPolicy, "enabled=false", "enabled=true", 1),
+		wslPolicy + "\n[interop]\nenabled=true",
+	} {
 		var b bytes.Buffer
 		tw := tar.NewWriter(&b)
 		if tw.WriteHeader(&tar.Header{Name: "./etc/wsl.conf", Mode: 0644, Size: int64(len(policy))}) != nil {
@@ -167,6 +176,21 @@ func TestR1WindowsGuestScope(t *testing.T) {
 			t.Fatal("unrestricted mount")
 		}
 	}
+	const drivers = "42 20 0:11 / /usr/lib/wsl/drivers ro,nosuid,nodev - 9p drivers ro,aname=drivers;fmask=222;dmask=222,trans=fd"
+	const lib = "43 20 0:12 / /usr/lib/wsl/lib ro,nosuid,nodev - 9p lib ro,aname=lib;fmask=222;dmask=222,trans=fd"
+	if ok, err := mountScope(raw+"\n"+strings.Replace(lib, "9p lib", "9p none", 1), s.Launch().EngineDir, nil, nil); err != nil || !ok {
+		t.Fatal("legacy system share", err)
+	}
+	for _, bad := range []string{
+		strings.Replace(lib, " ro,", " rw,", 1), strings.Replace(lib, "lib ro,aname", "lib rw,aname", 1),
+		strings.Replace(lib, "/usr/lib/wsl/lib", "/mnt/c", 1), strings.Replace(lib, "9p lib", "9p drvfs", 1),
+		strings.Replace(lib, "aname=lib", "aname=drvfs;path=C:\\", 1),
+		strings.Replace(drivers, " / ", " /subdir ", 1), strings.Replace(drivers, "9p drivers", "9p lib", 1),
+	} {
+		if _, err := mountScope(raw+"\n"+bad, s.Launch().EngineDir, nil, nil); err == nil {
+			t.Fatal("unverified system share accepted", bad)
+		}
+	}
 	mounted := false
 	s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
 		if slices.Contains(a, "root") {
@@ -180,8 +204,12 @@ func TestR1WindowsGuestScope(t *testing.T) {
 		if slices.Contains(a, "/usr/bin/realpath") {
 			return engineShare, nil
 		}
-		if !mounted && slices.Contains(a, "/proc/self/mountinfo") {
-			return "1 2 0:1 / / rw - ext4 /dev/sda rw", nil
+		if slices.Contains(a, "/proc/self/mountinfo") {
+			table := "1 2 0:1 / / rw - ext4 /dev/sda rw\n" + drivers + "\n" + lib
+			if mounted {
+				table += "\n" + raw
+			}
+			return table, nil
 		}
 		return s.command(ctx, bin, a...)
 	}

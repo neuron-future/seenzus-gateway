@@ -29,7 +29,7 @@ def payload(target):
         "windows": {"usr/bin/podman": fixture,
                     "etc/wsl.conf": (b"[automount]\nenabled=false\nmountFsTab=false\n"
                                      b"[interop]\nenabled=false\nappendWindowsPath=false\n"
-                                     b"[boot]\nsystemd=true\n")},
+                                     b"[gpu]\nenabled=false\n[boot]\nsystemd=true\n")},
     }[platform]
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:

@@ -64,10 +64,19 @@ func TestR2WSLMountFormats(t *testing.T) {
 	}
 	s := simulateOCI(t, "windows")
 	mapped := s.Launch().EngineDir
+	mounted := true
 	s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
 		switch a[len(a)-1] {
 		case "/proc/self/mountinfo":
+			if !mounted {
+				return "1 2 0:1 / / rw - ext4 /dev/sda rw", nil
+			}
 			return pair + child, nil
+		case engineShare:
+			return engineShare, nil
+		case "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev":
+			mounted = true
+			return "", nil
 		case "%y:%f\\0":
 			if a[len(a)-8] != "/usr/bin/find" {
 				t.Fatal("unexpected probe")
@@ -92,6 +101,18 @@ func TestR2WSLMountFormats(t *testing.T) {
 	if _, err := mountScope(pair+child, source, lookup, nil); err == nil {
 		t.Fatal("missing probe accepted")
 	}
+	// WSL can export every fixed drive as a sibling GUID before mounting
+	// the engine. No separate /mnt/c line is required to expose host data.
+	entries += "d:398b13b8-8513-4b52-bd9b-ec63687267aa\x00"
+	mounted = false
+	if err := s.Preflight(t.Context()); !mounted || !errors.Is(err, errWSLAggregate) {
+		t.Fatal("pre-exported drive accepted or misdiagnosed", err)
+	}
+	info := Diagnostics(t.Context(), s.ociRuntime)
+	if info.State != "unknown" || !strings.Contains(info.Diagnostic, "Aggregate virtiofs") || !strings.Contains(info.Diagnostic, "fixed drives") {
+		t.Fatal("missing isolation diagnostic", info)
+	}
+	entries = "d:" + guid + "\x00"
 	mapped = "C:\\"
 	if e := s.Preflight(t.Context()); e == nil {
 		t.Fatal("stale mapping trusted")

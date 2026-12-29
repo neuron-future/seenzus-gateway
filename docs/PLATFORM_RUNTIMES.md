@@ -46,11 +46,17 @@ mountFsTab=false
 [interop]
 enabled=false
 appendWindowsPath=false
+[gpu]
+enabled=false
 [boot]
 systemd=true
 ```
 
-只允许在专用来宾内以 root 执行固定的目录级 DrvFS 挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，限定唯一引擎绑定并要求 `rw,nosuid,nodev`。Virtio-9p 从 `aname=drvfs;path=…` 取实际路径并检查 metadata。virtiofs 使用 `/usr/bin/readlink` 读取 `/run/wsl/virtiofs/<GUID>` 的 WSL 映射，核对设备或子共享标识对应的规范宿主目录。聚合模式还要求 `/run/wsl/virtiofs-mounts/drvfs` 与引擎绑定的设备号相同，且普通用户通过 `/usr/bin/find` 枚举聚合根时只看到该 GUID 目录。若发现整盘、其他宿主共享或无法证实来源，停止启动。引擎管理始终使用普通用户。
+受管发行版显式关闭 GPU。若宿主仍提供系统 GPU 共享，只允许挂载点和超级块均只读的 9p 共享 `/usr/lib/wsl/lib` 和 `/usr/lib/wsl/drivers`，共享名须与目录匹配。该例外不允许额外挂载宿主数据目录。
+
+受管 WSL2 后端使用单目录 `drvfs`（9p）挂载。仅在专用来宾内以 root 执行该挂载，将本实例的 `engine` 目录挂到 `/mnt/seenzus-engine`，启用 metadata，禁止设备与 setuid。挂载后复查实际源与目标，限定唯一引擎绑定并要求 `rw,nosuid,nodev`。Virtio-9p 从 `aname=drvfs;path=…` 取实际路径并检查 metadata。virtiofs 使用 `/usr/bin/readlink` 读取 `/run/wsl/virtiofs/<GUID>` 的 WSL 映射，核对设备或子共享标识对应的规范宿主目录。聚合模式还要求 `/run/wsl/virtiofs-mounts/drvfs` 与引擎绑定的设备号相同，且普通用户通过 `/usr/bin/find` 枚举聚合根时只看到该 GUID 目录。引擎管理始终使用普通用户。
+
+**不支持预先导出固定盘或额外用户共享的聚合 virtiofs。** 发行版的 `[automount] enabled=false` 无法限制宿主预导出。即使只绑定了引擎目录，聚合根仍可暴露其他数据。发现额外导出或无法核实聚合范围时，启动检查返回 `runtime_wsl_aggregate_unsupported`，认证状态的 `runtime.diagnostic` 说明原因。不会自动放宽隔离、改用整盘挂载或修改宿主配置。
 
 Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，使用当前用户 RunOnce 续装。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
 

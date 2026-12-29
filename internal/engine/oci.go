@@ -103,6 +103,9 @@ func Diagnostics(ctx context.Context, rt Runtime) RuntimeInfo {
 		switch {
 		case err != nil:
 			info.State = "unknown"
+			if errors.Is(err, errWSLAggregate) {
+				info.Diagnostic = errWSLAggregate.Error()
+			}
 		case running:
 			info.State = "running"
 		default:

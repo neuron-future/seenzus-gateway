@@ -25,6 +25,7 @@ type RuntimeInfo struct {
 	Companions      bool   `json:"companions"`
 	Network         string `json:"network,omitempty"`
 	State           string `json:"state,omitempty"`
+	Diagnostic      string `json:"diagnostic,omitempty"`
 	LANDiscovery    bool   `json:"lan_discovery"`
 	ManualIP        bool   `json:"manual_ip"`
 	VendorCloud     bool   `json:"vendor_cloud"`

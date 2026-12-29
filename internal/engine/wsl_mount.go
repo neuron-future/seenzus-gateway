@@ -10,13 +10,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
-const wslPolicy = "[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[boot]\nsystemd=true"
+const wslPolicy = "[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[gpu]\nenabled=false\n[boot]\nsystemd=true"
 const engineShare = "/mnt/seenzus-engine"
 const aggregateRoot = "/run/wsl/virtiofs-mounts/drvfs"
 
-var errWSLPolicy = errors.New("WSL guest must disable automatic drives and interop and share only the engine directory")
+var errWSLPolicy = errors.New("WSL guest must disable automatic drives, interop and GPU access and share only the engine directory")
+var errWSLAggregate = config.NewError(4, "runtime_wsl_aggregate_unsupported", "WSL2 requires a single-directory DrvFS (9p) mount. Aggregate virtiofs with pre-exported fixed drives, other shares or unverifiable isolation is unsupported. Startup stopped to protect host data.")
 
 // Check the imported rootfs before the first boot, when WSL applies wsl.conf.
 func checkRootFS(src io.Reader) error {
@@ -127,6 +130,34 @@ func verifiedShare(fs, root, device, opts, source string, lookup sourceMapping) 
 	return device == "drvfs" || device == "virtio-9p" || len(source) > 3 && source[1] == ':' && sameShare(device, source[:3])
 }
 
+// Some hosts retain the system GPU exports even with GPU access disabled.
+// A path alone cannot identify a system export. Check both read-only flags
+// and the share name, including older 9p records whose source is "none".
+func systemGPUShare(target, device, flags, opts string) bool {
+	if target != "/usr/lib/wsl/lib" && target != "/usr/lib/wsl/drivers" {
+		return false
+	}
+	for _, options := range []string{flags, "," + opts + ","} {
+		if !strings.Contains(options, ",ro,") || strings.Contains(options, ",rw,") {
+			return false
+		}
+	}
+	name := path.Base(target)
+	named := false
+	for _, field := range strings.FieldsFunc(opts, func(r rune) bool { return r == ',' || r == ';' }) {
+		if strings.HasPrefix(field, "path=") {
+			return false
+		}
+		if value, ok := strings.CutPrefix(field, "aname="); ok {
+			if named || value != name {
+				return false
+			}
+			named = true
+		}
+	}
+	return device == name || device == "none" && named
+}
+
 func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 	found := false
 	var rootDev, childDev, child string
@@ -147,7 +178,7 @@ func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 			continue
 		}
 		if strings.HasPrefix(target, aggregateRoot+"/") {
-			return false, errWSLPolicy
+			return false, errWSLAggregate
 		}
 		if b[0] != "drvfs" && b[0] != "9p" && b[0] != "virtiofs" {
 			if target == engineShare || strings.HasPrefix(target, engineShare+"/") {
@@ -156,6 +187,9 @@ func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 			continue
 		}
 		flags := "," + a[5] + ","
+		if b[0] == "9p" && a[3] == "/" && systemGPUShare(target, b[1], flags, b[2]) {
+			continue
+		}
 		if found || target != engineShare || !strings.Contains(flags, ",rw,") || !strings.Contains(flags, ",nosuid,") || !strings.Contains(flags, ",nodev,") || !verifiedShare(b[0], a[3], unescapeMount(b[1]), b[2], source, lookup) {
 			return false, errWSLPolicy
 		}
@@ -165,17 +199,17 @@ func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 		found = true
 	}
 	if rootDev != childDev {
-		return false, errWSLPolicy
+		return false, errWSLAggregate
 	}
 	if rootDev != "" {
 		// Unbound exports are visible at the aggregate root too. Require
 		// exactly one directory, including hidden entries, without globbing.
 		if list == nil {
-			return false, errWSLPolicy
+			return false, errWSLAggregate
 		}
 		entries, err := list(aggregateRoot)
 		if err != nil || entries != "d:"+child+"\x00" {
-			return false, errWSLPolicy
+			return false, errWSLAggregate
 		}
 	}
 	return found, nil
@@ -223,7 +257,10 @@ func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
 	if e != nil {
 		return e
 	}
-	if ok, e = inspect(); e != nil || !ok {
+	if ok, e = inspect(); e != nil {
+		return e
+	}
+	if !ok {
 		return errWSLPolicy
 	}
 	return nil
