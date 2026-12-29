@@ -292,6 +292,20 @@ func (s *session) public(v View) Public {
 	}
 	return p
 }
+
+// HasSession prevents a fresh setup prompt while the same principal can
+// resume an authorization. Never return another caller's session identifiers.
+func (m *Manager) HasSession(owner string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s.owner == owner && s.remote == nil && s.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) find(id string) (*session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

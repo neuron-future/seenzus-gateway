@@ -40,7 +40,7 @@ func TestMCPRemovalRequiresOptInByOperator(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s.readOnly, s.allowDestructive = tc.readOnly, tc.daemonOptIn
 			call := func(body string) string {
-				r := httptest.NewRequest("POST", "http://"+listen+"/mcp", strings.NewReader(body))
+				r := entryReq(localOrigin, "/mcp", json.RawMessage(body), false)
 				r.Header.Set("Authorization", "Bearer "+tc.bearer)
 				r.Header.Set("Content-Type", "application/json")
 				if tc.header {

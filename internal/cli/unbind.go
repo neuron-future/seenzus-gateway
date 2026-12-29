@@ -44,10 +44,16 @@ func unbind(ctx context.Context, root string, v invocation, in io.Reader, progre
 	if status["unbind_supported"] == true && v.args["binding_id"] == nil {
 		return control.Failure(3, "binding_changed", "Confirm this binding from an authenticated loopback administrator session.")
 	}
-	if !yes && (force || status["unbind_supported"] == true) {
+	if !yes {
 		prompt := "Remove this source from seenzus and unbind this gateway?"
 		if zh {
 			prompt = "确认删除 seenzus 云端数据源并解绑本机？"
+		}
+		if status["unbind_supported"] != true {
+			prompt = "Unbind this legacy gateway? Check the source in seenzus separately."
+			if zh {
+				prompt = "确认解除本机旧版绑定？请另行核对 seenzus 中的数据源。"
+			}
 		}
 		if force {
 			prompt = warning + " Force local removal?"

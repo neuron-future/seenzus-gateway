@@ -45,6 +45,7 @@ function Drawer({
     [history, setHistory] = useState<Point[]>([]),
     [histError, setHistError] = useState(""),
     [error, setError] = useState(""),
+    [controlError, setControlError] = useState(""),
     [note, setNote] = useState(""),
     [busy, setBusy] = useState(false),
     [control, setControl] = useState<Entity | null>(null),
@@ -78,7 +79,7 @@ function Drawer({
   async function call(e: Entity, dry: boolean) {
     setBusy(true);
     setNote("");
-    setError("");
+    setControlError("");
     try {
       const service =
         e.domain + "." + (e.state === "on" ? "turn_off" : "turn_on");
@@ -86,16 +87,18 @@ function Drawer({
       setNote(
         dry ? "验证通过，指令可以执行。" : "指令已发送，已请求刷新设备状态。",
       );
-      setControl(null);
       setTick((x) => x + 1);
     } catch (err) {
-      setError(message(err));
+      // A background device refresh must not erase the command outcome.
+      setControlError(message(err));
     } finally {
+      setControl(null);
       setBusy(false);
     }
   }
   return (
     <Modal title={device?.name || tr("设备详情", "Device details")} close={close} drawer>
+      <Notice text={controlError} />
       <Notice text={error} />
       {device && (
         <>

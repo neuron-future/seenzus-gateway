@@ -42,7 +42,7 @@ seenzus-gateway backup restore BACKUP_ID --dry-run
 seenzus-gateway target add workshop https://gateway.example --stdin
 ```
 
-Supply one JSON object via `--stdin` or `--data-file`. For target creation it contains `token`. For manual connector binding, use `seenzus-gateway connector bind seenzus --manual --stdin` with `broker`, `bridge_id`, `topic_root`, `username` and `password`. Broker schemes are `mqtt`, `mqtts`, `ws` and `wss`. Choose an encrypted scheme for credentials crossing the local machine. The Go process connects directly to the selected broker. The engine uses its own MQTT integration for device discovery. Unbind using `seenzus-gateway connector unbind`.
+Supply one JSON object via `--stdin` or `--data-file`. For target creation it contains `token`. For manual connector binding, use `seenzus-gateway connector bind seenzus --manual --stdin` with `broker`, `bridge_id`, `topic_root`, `username` and `password`. Broker schemes are `mqtt`, `mqtts`, `ws` and `wss`. Choose an encrypted scheme for credentials crossing the local machine. The Go process connects directly to the selected broker. The engine uses its own MQTT integration for device discovery. Use `seenzus-gateway unbind --target local` on the gateway host. The shortcut rejects an omitted or remote target. The full `seenzus-gateway connector unbind` command retains its target selection. Legacy bindings also require interactive confirmation or explicit `--yes` before removal. For ordinary legacy HTTP unbinding include `yes: true` after confirmation.
 
 Device IDs identify physical devices. Entity IDs select an individual measurement or actuator. Device calls resolve members of the synchronized pool and check the service before dispatch. The default seven-day history comes from the engine recorder. Cold starts and reconnects synchronize registries asynchronously. Wait for `seenzus-gateway status` to report `data.pool.ready=true` before requesting devices. [Integration flows and companion services](INTEGRATIONS.md)
 
@@ -124,6 +124,16 @@ The message is meant for the user and says “Please do this on the device or in
 | Control devices and configure services | `seenzus_gateway_control_device`, `seenzus_gateway_set_service` |
 | Authorize integrations and configure seenzus | `seenzus_gateway_connect_integration`, `seenzus_gateway_configure_connector` |
 | Remove an integration (operator only) | `seenzus_gateway_remove_integration` |
+
+A personal `agent install` registers `mcp serve --target local` even when the active CLI target is remote. The readiness probe `seenzus-gateway doctor --require-ready` always selects local and rejects any other explicit target. Use ordinary `doctor --target NAME` for remote diagnostics.
+
+Status reports `target_mode` as `local` or `remote` without exposing endpoint addresses or credentials. Local installation requires `local`. Stop if that field is absent or the target is unexpected. Named remote and environment-bound stdio connections are marked remote. Only an authenticated administrator on a verified direct loopback connection can configure via MCP. Forwarded requests, proxy configurations and non-loopback sources are read-only even with administrator credentials.
+
+Start or resume setup with `seenzus_gateway_get_status` and `{"section":"all"}`. Verify the target, managed engine, ready pool and absence of recovery. Only `access_mode=configurable` permits configuration. Treat `read_only` or an absent or unknown value as read-only. Never infer permissions from tool discovery or test a write.
+
+The `setup_state` field can be `not_ready`, `unknown`, `choose`, `resume`, `independent` or `bound`. Ask once about independent use or connecting seenzus only for `choose` with no prior intent. Record independent use with `seenzus_gateway_configure_connector` action `dismiss` and recheck `connector.setup_choice`. Read-only users can make this choice on the authenticated loopback dashboard and return to the chat. Explicit binding remains available. Action `unbind` hands off to that dashboard or the operator’s trusted terminal (`seenzus-gateway unbind --target local`, an alias for `connector unbind`). MCP does not perform removal.
+
+If control times out or the result is unknown, inspect current state and timestamp before reporting. Never automatically resend. On `manual_action_required` relay the refusal and stop.
 
 The first nine tools are available by default, subject to credential permissions. Removal requires the gateway operator's credential, `--allow-destructive` and explicit user confirmation for the selected account.
 

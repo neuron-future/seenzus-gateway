@@ -22,7 +22,7 @@ type pairTransport func(*http.Request) (*http.Response, error)
 func (f pairTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestMCPConnectorWait(t *testing.T) {
-	const listen = "127.0.0.1:19792"
+	const listen = "127.0.0.1:9792"
 	const origin = "http://" + listen
 	root := t.TempDir()
 	if err := config.Init(root, config.Settings{Listen: listen, EnginePort: 2, BrokerPort: 3}); err != nil {
@@ -88,7 +88,7 @@ func TestMCPConnectorWait(t *testing.T) {
 			args["timeout_seconds"] = 2
 		}
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "seenzus_gateway_configure_connector", "arguments": args}})
-		r := httptest.NewRequest("POST", origin+"/mcp", strings.NewReader(string(body)))
+		r := entryReq(origin, "/mcp", json.RawMessage(body), false)
 		r.Header.Set("Authorization", "Bearer "+secret)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Accept", "application/json")

@@ -12,33 +12,54 @@ export function QR({ url }: { url: string }) {
     const el = canvas.current;
     if (!el) return;
     try {
-      const code = qr(0, "L");
+      // Version 40 holds 2331 bytes at M and 2953 at L. Keep legacy
+      // invitations intact when they exceed the M byte-mode capacity.
+      const code = utf8.encode(url).length > 2331 ? qr(0, "L") : qr(0, "M");
       code.addData(url);
       code.make();
       const n = code.getModuleCount(),
-        scale = 4;
-      el.width = el.height = (n + 8) * scale;
+        quiet = 6,
+        modules = n + 2 * quiet,
+        scale = 8;
+      el.width = el.height = modules * scale;
       const ctx = el.getContext("2d");
       if (!ctx) return;
-      ctx.fillStyle = "white";
+      ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, el.width, el.height);
-      ctx.fillStyle = "#111214";
+      ctx.fillStyle = "#000000";
       for (let y = 0; y < n; y++)
         for (let x = 0; x < n; x++)
           if (code.isDark(y, x))
-            ctx.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+            ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+      // Fit whole physical pixels per module, including on a zoomed display.
+      const parent = el.parentElement!;
+      const fit = () => {
+        const width = parent.getBoundingClientRect().width;
+        const ratio = window.devicePixelRatio || 1;
+        const pixels = Math.max(1, Math.floor((Math.min(width, 320) * ratio) / modules));
+        el.style.width = `${(modules * pixels) / ratio}px`;
+      };
+      fit();
+      const observer = new ResizeObserver(fit);
+      observer.observe(parent);
+      window.addEventListener("resize", fit);
       set(true);
+      return () => {
+        observer.disconnect();
+        window.removeEventListener("resize", fit);
+      };
     } catch {
       set(false);
     }
   }, [url]);
   return (
-    <canvas
-      hidden={!valid}
-      class="qr"
-      role="img"
-      aria-label={tr("配对授权二维码", "Pairing QR code")}
-      ref={canvas}
-    />
+    <div class="qr-frame" hidden={!valid}>
+      <canvas
+        class="qr"
+        role="img"
+        aria-label={tr("配对授权二维码", "Pairing QR code")}
+        ref={canvas}
+      />
+    </div>
   );
 }

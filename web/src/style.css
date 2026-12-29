@@ -960,16 +960,18 @@ pre {
   background: var(--surface);
   box-shadow: var(--shadow);
 }
+.qr-frame {
+  width: 100%;
+  min-width: 0;
+  /* Preserve a full pixel per module even if only a direct link is practical. */
+  overflow: auto;
+  margin-bottom: 15px;
+}
 .qr {
   display: block;
-  width: 155px;
-  max-width: 100%;
+  max-width: none;
   height: auto;
-  margin: 0 auto 15px;
-  border-radius: 4px;
-}
-.qr[hidden] {
-  display: none;
+  margin: 0 auto;
 }
 details {
   min-width: 0;
@@ -1155,9 +1157,6 @@ input[type="checkbox"] {
   .switch i {
     height: 15px;
     width: 15px;
-  }
-  .qr {
-    width: 144px;
   }
 }
 select[multiple] {

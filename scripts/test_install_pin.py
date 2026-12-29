@@ -7,6 +7,39 @@ import unittest
 
 
 class InstallerPins(unittest.TestCase):
+    def test_readiness(self):
+        # A reachable dashboard alone must never advance to client registration.
+        root = Path(__file__).resolve().parent
+        for script in ("install.ps1", "install.sh"):
+            source = (root / script).read_text("utf-8-sig")
+            gate = "doctor --target local --require-ready --json"
+            probe = source.index(gate)
+            self.assertLess(source.index("<title>seenzus-gateway"), probe)
+            if script == "install.ps1":
+                self.assertIn("if ($LASTEXITCODE -eq 0)", source[probe:source.index("$ready = $true", probe)])
+                self.assertIn("if (!$ready) { throw", source[probe:])
+            else:
+                self.assertIn("&&", source[source.index("<title>seenzus-gateway"):probe])
+                self.assertIn(gate + " >/dev/null; then", source)
+                self.assertIn('[ -n "$ready" ] || fail', source[probe:])
+
+    def test_wall_clock_deadline(self):
+        source = Path(__file__).with_name("install.sh").read_text("utf-8")
+        loop = source[source.index("    ready="):source.index('    [ -n "$ready" ]')]
+        bash = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "bash"
+        # Replace every external probe. Each failed attempt costs ten seconds plus sleep.
+        script = """set -eu
+now=1000
+date() { echo "$now"; }
+curl() { echo '<title>seenzus-gateway'; }
+binary=probe
+probe() { now=$((now+10)); return 1; }
+sleep() { now=$((now+$1)); }
+""" + loop + 'printf "%s" "$now"'
+        result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                                capture_output=True, check=True, timeout=10)
+        self.assertIn(int(result.stdout), range(1230, 1241))
+
     def test_resolvers(self):
         root = Path(__file__).resolve().parent
         ps = (root / "install.ps1").read_text("utf-8-sig")
@@ -70,3 +103,7 @@ engine_image=$SELECTED
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout, (want + rollback + current).encode())
+
+
+if __name__ == "__main__":
+    unittest.main()

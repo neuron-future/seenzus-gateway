@@ -9,9 +9,20 @@
 - 已启动的 Docker 和 Docker Compose。安装脚本会检查，缺少时直接退出。
 - 可用的发布包平台：Windows x64、macOS（Apple 芯片）、Linux x64 和 Linux ARM64。
 - 首次安装通常需要联网获取引擎镜像和依赖。正式包不会自动拉取或构建引擎。
-- 从[公开发行页](https://github.com/neuron-future/seenzus-gateway-releases/releases) 的正式版 `vX.Y.Z` 下载适配本机的 ZIP 和同版 `SHA256SUMS.txt`。外部清单只列四个 ZIP，包内同名文件只校验程序。文件缺失或摘要不符时停止安装。引擎对应源码另见 `engine-sources-vX.Y.Z`。
+- 从[最新正式版](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest)记下跳转后的标签，检查发行说明。下载该标签的平台 ZIP 和同版 `SHA256SUMS.txt`，不要选自动生成的源代码压缩包。外部清单列出四个 ZIP，包内同名文件只校验程序。缺文件、摘要不符或页面仍指向有启动问题的 v0.3.2 时暂停新装。引擎对应源码见该版本的引擎源码发行页。
 
 Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macOS 用 `shasum -a 256 文件名.zip`，Linux 用 `sha256sum 文件名.zip`。将结果与同名 ZIP 所在行的 64 位十六进制摘要逐字比较。公开安装包不需要单独下载内部测试镜像。
+
+### 首装遇到问题时
+
+| 现象 | 下一步 |
+|---|---|
+| 国内无代理，`github.com` 页面或下载超时 | 换用可信网络从同一正式标签下载并传到目标电脑。通过独立可信渠道核对官方清单，再在目标电脑计算 ZIP 摘要。不要用论坛转载的摘要或跳过校验。下载到 ZIP 后还要单独确认镜像和依赖可达。 |
+| Docker 未安装、未启动或缺少 Compose | 让本人安装或启动 Docker，启用 Linux 容器。同一普通用户运行 `docker info`、`docker compose version`，两项都成功再预演。 |
+| 镜像拉取超时或失败 | 核对 DNS、HTTPS、架构和完整镜像摘要，保留现场。仅在下文固定镜像缺失条件满足且获准时拉取。不要猜标签、关闭证书验证或覆盖现有镜像。 |
+| 无权访问 Docker、安装目录或登录服务 | 核对当前用户、Docker 上下文和安装模式，交管理员处理权限。不要直接改成系统安装或放宽目录权限。 |
+| 已有程序、收据、服务或数据 | 先核对目标和健康。已安装就绪则直接续接。需升级时见[保留数据换包](#保留数据换包)，不要覆盖安装。 |
+| 启动超时或网页已开但引擎未就绪 | 保留安装和数据，先查下方状态和诊断命令，禁止重跑整套安装。就绪后若客户端尚未注册，只补做所选客户端的 `agent install` 预演和确认，沿用只读选项。 |
 
 ## 安装会改动什么
 
@@ -53,8 +64,6 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 ```powershell
 .\scripts\install.ps1 -DryRun -Client codex
 .\scripts\install.ps1 -Client codex
-# 在本仓库里试跑时，改用以下命令
-.\scripts\install.ps1 -BinaryPath .\output\m3\bin\seenzus-gateway.exe -Client codex
 ```
 
 Docker Desktop 使用当前用户的登录任务，安装到 `%LOCALAPPDATA%\Programs\seenzus-gateway\bin`。重新打开终端和 Agent，再访问 [本机仪表盘](http://127.0.0.1:9792/)。新安装将引擎放在 18123，原有数据目录保留原端口。仅 Windows 的 hosts 配置需要单独同意提权。若已有同名记录、局域网名称冲突或不希望修改系统文件，用 `-NoHosts` 跳过并在授权页粘贴回调。占用 8123 也会阻止自动接收。仅系统级 Docker 配合管理员使用 `-Mode service`，个人 Agent 分开配置。
@@ -75,10 +84,10 @@ sh scripts/install.sh --scope user --client codex
 
 ### 首装四步核对
 
-1. 逐条运行上面的预演和安装命令。预演失败不可继续安装。重新登录系统，重启客户端，运行 `seenzus-gateway status --target local --json` 和 `seenzus-gateway doctor --target local --json`，确认引擎就绪。
-2. 仅用本地功能可跳过 seenzus 绑定。远程访问等功能可稍后再配置。
-3. 在本机仪表盘接入一台传感器。只需查看时，安装命令和预演均加 `--read-only`（PowerShell 用 `-ReadOnly`）。
-4. 请客户端列出设备、读取该传感器，改变读数后再读一次。未发现或未变化时报告现象，不尝试控制设备。
+1. 预演通过并获本人确认后再安装。重新登录系统，重启客户端。运行 `seenzus-gateway status --target local --json` 和 `seenzus-gateway doctor --target local --json`。要求 `ok`、`data.engine.managed`、`data.pool.ready` 为真，`data.runtime_recovery_pending` 为假，诊断的 `checks.control_api` 和 `checks.engine_api` 均为 `ready`，无安全或恢复模式。
+2. 在原会话说「继续设置 seenzus Gateway」。先用 MCP `seenzus_gateway_get_status` 查询 `section=all`，核对目标和健康。个人安装固定注册 `mcp serve --target local`，不跟随活动远端。续接本机须核对 `target_mode=local`，标识缺失或远端时暂停并核实注册。`doctor --require-ready` 默认检查本机，显式远端会被拒绝，远端诊断用不带该开关的 `doctor`。MCP 转发请求或非回环连接一律只读。以 `access_mode` 为准，缺失按只读处理，不能凭工具列表或试写判断权限。首次就绪且 `setup_state=choose` 时只问一次「独立使用 Gateway / 连接 seenzus」，不要求先注册或设置后台密码。
+3. 选择独立时，可配置 Agent 调用 `dismiss` 后复读 `connector.setup_choice=independent`。只读用户在[本机管理页](http://127.0.0.1:9792/)选择并完成配置，然后回到原对话说「好了」。以后仍可主动连接。连接时先选地区，本人完成授权，分别检查绑定、在线和目录同步。
+4. 选一台传感器，核对接入前后新增设备，读状态、单位和时间戳。请本人改变读数后再读，若无新增、目录为空、设备离线或数据过期，应说明实际状态。授权成功不能作为设备验收依据。
 
 ## 系统服务
 
@@ -107,7 +116,7 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 ## 从 0.3.2 升级
 
-0.3.2 正式镜像可能使非 root 引擎反复退出 2，安装最终超时。0.3.3 修复了入口和模板权限。即使引擎软件版本未变，镜像摘要也变了，须按下节手动保数据换包。不要修改容器权限、改用 root 或重打标签。旧版只报通用错误时，先用核验过的新包预演。原安装若已超时，先核对任务、容器、程序、收据及数据备份，禁止直接覆盖。收据不全、无法确认旧状态或任何预检失败时，停止安装，保留现场并报告原因。
+0.3.2 正式镜像可能使非 root 引擎反复退出 2，安装最终超时。源码已修正入口和模板权限，须以正式发行说明和对应平台冷装验收为准。即使引擎软件版本未变，镜像摘要也变了，须按下节手动保数据换包。不要修改容器权限、改用 root 或重打标签。旧版只报通用错误时，先用核验过的新包预演。原安装若已超时，先核对任务、容器、程序、收据及数据备份，禁止直接覆盖。收据不全、无法确认旧状态或任何预检失败时，停止安装，保留现场并报告原因。
 
 ### 没有保留本地旧标签的正式版换包
 
@@ -156,6 +165,42 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 - **旧版已卸载，尚无新登记**。确认卸载完整、无残留进程或冲突，联网与恢复条件齐备后，经同意用核验过的旧包和原模式、原留存选项先预演，再保数据重装并验收。原镜像本就无法启动时，旧包及备份只保留恢复材料，不保证恢复可用，先求助。
 - **已有新收据**。先核对新程序与登记，获准后用对应新包预演并保数据卸载，确认停机与完整移除后再按上一条处理。登记不全或不明、备份失败、卸载失败或镜像冲突时不要覆盖或手改收据。只有确认数据确需恢复，才在停机后另获授权从已核验的离线备份恢复。
 
+## Installation and updates in English
+
+Use [the latest stable release](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest). Pin the resolved tag, review its notes and pause new installations if still on v0.3.2 due to the engine startup issue. Compare the platform ZIP’s SHA-256 with its exact entry in that release’s external `SHA256SUMS.txt` before extracting. If github.com times out on a mainland connection without a proxy, transfer the same official files over a trusted network and verify against an independently trusted official list on the destination machine. A ZIP alone does not provide the image or runtime dependencies.
+
+Start Docker with Linux containers. Run `docker info` and `docker compose version` as the installing user. Resolve permissions with the administrator. Stop if a prior installation exists. Choose a client and access level, then use the Windows or Unix examples above. Include `-ReadOnly` or `--read-only` in both steps for observation. Preview, explain changes and wait for approval. Only the exact message “The pinned engine image is missing from this Docker daemon.” permits the first-install pull procedure. Match the full digest in `engine-image.txt` and the platform. With approval, pull anonymously on the same healthy daemon and repeat the preview. On failure check DNS, HTTPS and architecture. Never retag or discard an image.
+
+After signing back in and restarting the client, say “Continue setting up seenzus Gateway”. Check local status and doctor as above. A working page alone is insufficient. On timeout preserve data, diagnose first and only finish missing client registration after readiness. Never reinstall to resume. Agent registration pins `--target local`. The `doctor --require-ready` probe checks local only and rejects remote targets. Use MCP status with section all, require `target_mode=local` for local setup and verify engine and pool health and rule out pending recovery. Treat missing access as read-only. Ask once on first readiness whether to use Gateway independently or connect seenzus. Local use needs no account setup. A configurable agent can dismiss and recheck the choice. Read-only users configure on the loopback dashboard and return to the same chat. Verify binding, online status and catalog separately. Compare new device counts and confirm a real reading change with unit and timestamp. Report offline, empty or stale data explicitly.
+
+### Replacing a personal installation
+
+Use a verified ZIP even for the same version if the old binary has no signing key or the signed update reports a changed engine digest. Read its release notes. Check the old receipt, account, mode, binary hash, agent options and backup. Keep the old ZIP and image.
+
+For stock personal installations with a conflicting local build, use the original stock tag (repository `seenzus-gateway-engine`, version `2026.12.1`) as `<legacy-image>` and compare `docker image inspect --format '{{.Id}}' <legacy-image>` with an independent trusted original build or archive record. Use that full `sha256:` configuration ID as `<old-id>`. In the original Docker context, inspect the sole managed running container with `docker container inspect --format '{{.Image}}' <managed-container>`.
+
+- **First retention** requires the running image to match the old ID. Use the table below.
+- **Later replacements** require the original record, verified installation receipt `RollbackImage` and old tag ID to agree. Verify both ZIPs separately. Check the installed program against its receipt and the currently installed release ZIP. Its `engine-image.txt` gives the **current** official pin. Compare `docker image inspect --format '{{.Id}}' <current-pin>` with the running container's `.Image`. The target pin and old local ID cannot identify this container. Add `-CurrentPackage "<absolute extracted current ZIP directory>"` on Windows or `--current-package "<absolute extracted current ZIP directory>"` on Unix alongside the retention option in both target install commands.
+
+Without a retained tag, check that the receipt has no RollbackImage and that `docker image ls --quiet --no-trunc seenzus-gateway-engine:2026.12.2` succeeds with no output. Verify the old program hash, install paths, mode, original image and any managed container against the old receipt and ZIP. Preview the verified target without retention flags. If the exact missing-image message above appears, use the independent checks below. Any other failure stops replacement. Keep the old data, receipt and images until both previews pass.
+
+With a retained tag the preview deliberately omits the missing-image message. Check the identities above and Compose first. Use the complete target reference in the verified ZIP’s `engine-image.txt`. Run `docker info --format '{{.ID}} {{.OSType}}/{{.Architecture}}'` before and after `docker image inspect <reference>`. Require the same healthy daemon and matching Linux architecture. If present, verify the platform and RepoDigests and repeat the original preview. Only an exact `Error response from daemon: No such image: <reference>` or `Error: No such image: <reference>` with no other errors permits asking the user to approve an anonymous `docker pull --platform linux/amd64 <reference>` (use `linux/arm64` on Apple silicon and Linux ARM64). Keep the same user and daemon and repeat the preview with all original options. Stop on conflicts, access failures or uncertainty. Preserve the original receipt, container and images.
+
+Omit both options when no conflicting local build exists. Never pass them to the uninstaller. Stop before uninstalling if any evidence is missing, settings or platform conflict, or the old templates differ from a complete stock LF or CRLF set. Keep the old image and tag intact. Follow `docs/INSTALL.md` inside the new ZIP and save the verified ZIP for the next replacement.
+
+| Original mode | Preview from new ZIP | Preview from old ZIP |
+|---|---|---|
+| Windows task | `.\scripts\install.ps1 -Mode task -RetainLocalId <old-id> -DryRun` | `.\scripts\uninstall.ps1 -Mode task -DryRun` |
+| macOS launchd or Linux user systemd | `sh scripts/install.sh --scope user --retain-local-id <old-id> --dry-run` | `sh scripts/uninstall.sh --scope user --dry-run` |
+
+**Before downtime and again before removal**, with or without a retained tag, verify DNS and HTTPS access to the engine’s dependency index and package files from the target Docker environment throughout maintenance. A cached image and successful previews do not establish connectivity. This is a manual check. If offline or uncertain, postpone, leaving the original installation, receipt, data and images intact.
+
+If the old Linux user service is in a restart loop or removal fails, stop retrying. Check the original account, executable and unit hashes, receipt, data ownership, sole user unit, image and any container against the original package and records. With a retained tag, keep the required unique running container. Stop and seek assistance if that evidence is unavailable. Only for a verified restart loop **without** retention, check the backup and both previews, explain the interruption and get explicit approval for extra downtime. Follow `docs/INSTALL.md` to stop only that user unit, verify inactivity and no running managed container, compare a restricted offline backup and repeat both previews. Stop on any uncertainty or further failure.
+
+After all checks and approval, pause clients and writes. Use the old package with `-Yes` or `--yes` instead of the preview flag and keep data and original hosts options. Verify shutdown and a complete private offline backup of data and client configuration. Preview again and install with the original options and any required retention arguments. Then sign back in, restart clients and verify the receipt, executable hash, startup, original data, permissions, binding, image, `status --json`, `doctor --json`, `update status --json` and `signing_key_configured=true` for official releases.
+
+On failure, preserve evidence and check registration before recovery. Do not restart a failing loop. If a new installation is registered, verify it and obtain approval before previewing and removing it without purging. Only after verified removal and shutdown, preview the original package before any approved reinstall. Preserve a known broken old image for recovery evidence without assuming it will work. Stop if state is uncertain. Restoring offline data needs separate approval. The retention option is unavailable for services and system installs.
+
 ## Docker / NAS
 
 NAS 本次延期。`deploy/compose.full.yml` 仅保留供后续验证，请勿据此部署。
@@ -170,7 +215,7 @@ seenzus-gateway update check --download
 seenzus-gateway update apply --dry-run
 ```
 
-若更新状态显示 `manual_install_required=true`，签名清单的引擎摘要与本机内置摘要不一致。查看该版本的发行说明，按上文手动验证 ZIP、预取镜像并保数据换装。不会预下载或自动应用该版本。
+若本机 CLI `seenzus-gateway update status --json` 显示 `manual_install_required=true`，签名清单的引擎摘要与本机内置摘要不一致。查看该版本的发行说明，按上文手动验证 ZIP、预取镜像并保数据换装。不会预下载或自动应用该版本。
 
 原生托管安装显示 `ready` 后，在适合短暂中断的时间运行 `seenzus-gateway update apply --version X.Y.Z --yes`，将 `X.Y.Z` 替换成已核对的版本。重启后再查一次状态。若新版本在健康确认前退出或超时，网关会自动恢复原程序和安装收据，显示 `rolled_back`。如需撤回最近一次已确认的更新，请先用 `seenzus-gateway update rollback --dry-run` 检查可用备份，再确认执行 `seenzus-gateway update rollback --yes`。回滚范围限于网关程序与收据。引擎镜像需另行确认，设备配置与集成数据保留。
 

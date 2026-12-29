@@ -143,7 +143,7 @@ func TestUnbindCONNACK(t *testing.T) {
 				}
 			}
 			before := calls.Load()
-			out, err := c.Do(t.Context(), "unbind", object{"force": false, "bridge_id": b.BridgeID, "binding_id": b.BindingID})
+			out, err := c.Do(t.Context(), "unbind", object{"yes": true, "force": false, "bridge_id": b.BridgeID, "binding_id": b.BindingID})
 			if calls.Load()-before != 1 {
 				t.Fatal("expected exactly one broker connection during retirement")
 			}
@@ -226,7 +226,7 @@ func TestRetirementVersionNegotiation(t *testing.T) {
 			c := testPairConnector(t)
 			c.parent = nil
 			b = storeUnbindFixture(t, c, b)
-			_, err := c.Do(t.Context(), "unbind", object{"bridge_id": b.BridgeID})
+			_, err := c.Do(t.Context(), "unbind", object{"yes": true, "bridge_id": b.BridgeID})
 			if calls.Load() != tc.attempts || handshakes.Load() != tc.attempts {
 				t.Fatal("wrong number of protocol attempts")
 			}
@@ -257,7 +257,7 @@ func TestInterruptedLocalRetirement(t *testing.T) {
 			cancel()
 			interrupt := func(force bool) {
 				t.Helper()
-				_, err := c.Do(ctx, "unbind", object{"force": force, "bridge_id": b.BridgeID})
+				_, err := c.Do(ctx, "unbind", object{"yes": true, "force": force, "bridge_id": b.BridgeID})
 				var fault *config.Fault
 				if !errors.As(err, &fault) || fault.Code != "cleanup_pending" || !c.pending.Load() {
 					t.Fatal("expected interrupted retirement")
@@ -272,7 +272,7 @@ func TestInterruptedLocalRetirement(t *testing.T) {
 			}
 			interrupt(true)
 			if mode == "ordinary-retry" {
-				out, err := c.Do(t.Context(), "unbind", nil)
+				out, err := c.Do(t.Context(), "unbind", object{"yes": true})
 				if err != nil || obj(out)["local_only"] != true {
 					t.Fatal("retry widened cleanup scope")
 				}
@@ -409,7 +409,14 @@ func TestForceUnbindOnline(t *testing.T) {
 	if err := config.WritePrivate(c.root, pairingFile, pairingSession{ID: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range []object{{"force": nil}, {"force": "true"}, {"force": 1}, {"force": true, "extra": true}, {"yes": true}, {"bridge_id": nil}, {"bridge_id": 42}, {"bridge_id": ""}, {"bridge_id": "bad/id"}, {"bridge_id": " retire "}, {"bridge_id": strings.Repeat("a", 161)}} {
+	for _, args := range []object{nil, {"yes": false}, {"force": false, "bridge_id": b.BridgeID}} {
+		_, err := c.Do(t.Context(), "unbind", args)
+		var fault *config.Fault
+		if !errors.As(err, &fault) || fault.Code != "confirmation_required" || !c.connected.Load() || ctx.Err() != nil || c.pending.Load() {
+			t.Fatal("unconfirmed legacy removal", err)
+		}
+	}
+	for _, args := range []object{{"force": nil}, {"force": "true"}, {"force": 1}, {"force": true, "extra": true}, {"yes": "true"}, {"bridge_id": nil}, {"bridge_id": 42}, {"bridge_id": ""}, {"bridge_id": "bad/id"}, {"bridge_id": " retire "}, {"bridge_id": strings.Repeat("a", 161)}} {
 		if _, err := c.Do(t.Context(), "unbind", args); err == nil || !c.connected.Load() || ctx.Err() != nil || c.pending.Load() {
 			t.Fatal("invalid args changed state")
 		}

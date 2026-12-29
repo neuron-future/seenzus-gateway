@@ -113,7 +113,7 @@ func TestTrialRetireAndRebind(t *testing.T) {
 	if _, err := c.Do(ctx, "unbind", object{"force": true, "bridge_id": b.BridgeID}); err == nil || !c.pending.Load() {
 		t.Fatal("interruption not persisted")
 	}
-	out, err := c.Do(t.Context(), "unbind", nil)
+	out, err := c.Do(t.Context(), "unbind", object{"yes": true})
 	if err != nil || obj(out)["local_only"] != true {
 		t.Fatal("retry widened retirement")
 	}

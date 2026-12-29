@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,13 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/service"
+)
+
+// Keep the downloadable release and the audited remote form in lockstep.
+const (
+	MideaRepository    = "https://github.com/sususweet/midea_auto_cloud"
+	MideaCommit        = "116515622725f5ec67893a6ec40f70697c20f864"
+	MideaArchiveSHA256 = "e0282277c274c085978ea46486904dcfa68ab815406164d2bf41f8e7d4accb05"
 )
 
 //go:embed builtins.json
@@ -101,7 +109,7 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 				if hidden[entry.Domain] {
 					continue
 				}
-				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) || (entry.Domain == "midea_auto_cloud" && query == "美的") {
+				if strings.Contains(strings.ToLower(entry.Domain+" "+entry.Name), query) || (entry.Domain == "midea_auto_cloud" && slices.Contains([]string{"美的", "美居", "美的美居", "msmarthome"}, query)) {
 					entry.CompanionServices = service.ForIntegration(entry.Domain)
 					result = append(result, entry)
 				}
@@ -180,7 +188,7 @@ func validVersion(s string) bool {
 
 func (c *Catalog) community() (map[string]Integration, error) {
 	items := map[string]Integration{
-		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: "https://github.com/sususweet/midea_auto_cloud", Version: "HEAD", License: "Apache-2.0", Noncommercial: false},
+		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: MideaRepository, Version: MideaCommit, ArchiveSHA256: MideaArchiveSHA256, License: "Apache-2.0", Noncommercial: false},
 		"xiaomi_home":      {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
 	}
 	if availability.TrialRequested() {

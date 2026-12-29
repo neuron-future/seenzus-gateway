@@ -307,7 +307,7 @@ func run(ctx context.Context, opts Options, publish func(*os.Root, []change) err
 	}
 	files = append(files, filepath.Join(home, skillPath))
 	result := map[string]any{"clients": list, "files": files, "dry_run": opts.DryRun, "uninstall": opts.Uninstall, "changed": false}
-	server := entry{Command: bins[0], Args: []string{"mcp", "serve"}}
+	server := entry{Command: bins[0], Args: []string{"mcp", "serve", "--target", "local"}}
 	if opts.ReadOnly {
 		server.Args = append(server.Args, "--read-only")
 	}

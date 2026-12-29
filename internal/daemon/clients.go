@@ -142,7 +142,9 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, base string) {
 		fail(w, 3, 401, "authorization_required", "A valid MCP credential is required.")
 		return
 	}
-	ro := s.scope(p) != access.Admin || r.Header.Get("X-seenzus-gateway-Read-Only") == "1"
+	// An explicit remote selection may itself use a loopback tunnel.
+	local := s.loopbackSocket(r, false) && r.Header.Get("X-Seenzus-Gateway-Remote-Target") != "1"
+	ro := !local || s.scope(p) != access.Admin || r.Header.Get("X-seenzus-gateway-Read-Only") == "1"
 	// Only the gateway operator may opt into removal. Agent credentials keep
 	// their issued scope regardless of transport flags or headers.
 	destructive := p.id == "local-admin" && !ro &&
@@ -180,7 +182,15 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, base string) {
 		}
 		timeout, cancel := context.WithTimeout(ctx, 8*time.Minute)
 		defer cancel()
-		return s.clientCall(timeout, current, base, "mcp", group, action, args)
+		value, err := s.clientCall(timeout, current, base, "mcp", group, action, args)
+		if err == nil && group == "gateway" && action == "status" {
+			status := value.(map[string]any)
+			status["target_mode"] = "remote"
+			if local {
+				status["target_mode"] = "local"
+			}
+		}
+		return value, err
 	}).ServeHTTP(w, r)
 }
 
@@ -349,6 +359,17 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 		if (req.Group == "update" || req.Group == "connector" || req.Group == "gateway") && r.Header.Get("X-seenzus-gateway-Read-Only") == "1" {
 			p.scope = access.ReadOnly
 		}
+		localAdmin := s.scope(p) == access.Admin && s.loopbackSocket(r, false)
+		if req.Group == "connector" && req.Action == "dismiss" {
+			if !localAdmin {
+				err = forbidden()
+				break
+			}
+			if len(req.Args) != 0 {
+				err = invalidArgs()
+				break
+			}
+		}
 		directBind := req.Group == "connector" && req.Action == "bind" && req.Args["operation"] != "wait" && (req.Args["mode"] == "lan" || req.Args["mode"] == "relay")
 		if !directBind && !webCommand(req.Group, req.Action) {
 			err = invalidArgs()
@@ -362,11 +383,22 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request, base string) {
 			ctx = seenzus.WithLocalBindingID(ctx)
 		}
 		value, err = s.clientCall(ctx, p, base, "web", req.Group, req.Action, req.Args)
+		if err == nil && localAdmin && req.Group == "gateway" && req.Action == "status" {
+			result, _ := value.(map[string]any)
+			if connector, ok := result["connector"].(map[string]any); ok {
+				connector["can_dismiss"] = connector["bound"] == false && connector["pairing_pending"] == false &&
+					connector["pending_commit"] == false && connector["pending_cleanup"] == false
+			}
+		}
 	default:
 		fail(w, 2, 404, "route", "Unknown web operation.")
 		return
 	}
-	webResult(w, value, err)
+	res, exit := control.Result(value, err)
+	if (control.Command{Group: req.Group, Action: req.Action}).DeviceWrite(req.Args) {
+		res.ProtectDeviceWrite(exit)
+	}
+	writeWebResult(w, res, exit)
 }
 func webCommand(group, action string) bool {
 	switch group {
@@ -381,7 +413,7 @@ func webCommand(group, action string) bool {
 	case "service":
 		return action == "list" || action == "enable" || action == "disable" || action == "logs"
 	case "connector":
-		return action == "status" || action == "unbind"
+		return action == "status" || action == "unbind" || action == "dismiss"
 	case "backup":
 		return action == "list" || action == "create" || action == "restore"
 	}

@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 	"unicode"
 )
 
@@ -215,6 +216,17 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 		}
 		v.args["approved_commit"] = commit
 		v.args["approved_license_sha256"] = license
+	}
+	if v.requireReady {
+		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		res, code := ep.request(probe, v.cmd, v.args, v.readOnly)
+		if code == 0 && !installer.Ready(res.Data) {
+			failure, exit := control.Failure(4, "startup_pending", "The managed engine and device pool are not ready. Keep the installation and inspect status and doctor.")
+			failure.Data = res.Data
+			return failure, exit
+		}
+		return res, code
 	}
 	return ep.request(ctx, v.cmd, v.args, v.readOnly)
 }

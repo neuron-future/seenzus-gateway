@@ -1,4 +1,4 @@
-import { faultMessage, feedback, tr } from "./i18n";
+import { controlFaultMessage, faultMessage, feedback, tr } from "./i18n";
 import { forgetSession, rememberSession, sessionProof } from "./session";
 export type Args = Record<string, unknown>;
 export type Scope = "admin" | "read_only";
@@ -54,6 +54,8 @@ export type Audit = {
   principal?: string;
 };
 export type Connector = {
+  can_dismiss?: boolean;
+  setup_choice?: string;
   catalog_ready?: boolean;
   machine_name?: string;
   bound?: boolean;
@@ -172,6 +174,7 @@ export class ApiError extends Error {
     public status: number,
     public code: string,
     message: string,
+    public suggestion?: string,
   ) {
     super(message);
   }
@@ -182,6 +185,8 @@ export async function api<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   let response: Response;
+  const deviceWrite = route === "command" && body.group === "device" &&
+    body.action === "call" && (body.args as Args | undefined)?.dry_run !== true;
   const login = ["login", "local-bootstrap", "ticket-login"].includes(route);
   const proof = sessionProof();
   try {
@@ -200,7 +205,9 @@ export async function api<T>(
     });
   } catch (e) {
     if (signal?.aborted) throw e;
-    throw new ApiError(0, "network", feedback("无法连接本地网关，请检查网络后重试。"));
+    throw new ApiError(0, "network", deviceWrite
+      ? controlFaultMessage("network")
+      : feedback("无法连接本地网关，请检查网络后重试。"));
   }
   let msg;
   try {
@@ -209,7 +216,7 @@ export async function api<T>(
     throw new ApiError(
       response.status,
       "invalid_response",
-      feedback("网关响应无法读取。"),
+      deviceWrite ? controlFaultMessage("invalid_response") : feedback("网关响应无法读取。"),
     );
   }
   if (!response.ok || !msg?.ok) {
@@ -221,7 +228,11 @@ export async function api<T>(
     )
       window.dispatchEvent(new Event("seenzus-gateway:expired"));
     const code = typeof msg?.error?.code === "string" ? msg.error.code : "error";
-    throw new ApiError(response.status, code, faultMessage(code));
+    const suggestion = typeof msg?.error?.suggestion === "string" ? msg.error.suggestion : undefined;
+    throw new ApiError(response.status, code,
+      deviceWrite ? controlFaultMessage(code, suggestion) : faultMessage(code),
+      suggestion,
+    );
   }
   if (login) {
     rememberSession(msg.data);

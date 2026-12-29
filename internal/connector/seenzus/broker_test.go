@@ -119,7 +119,7 @@ func TestLocalBrokerRetirementAfterOfflineRestart(t *testing.T) {
 	if _, err = con.Do(ctx, "bind", args); err != nil {
 		t.Fatal(err)
 	}
-	_, err = con.Do(ctx, "unbind", nil)
+	_, err = con.Do(ctx, "unbind", object{"yes": true})
 	var fault *config.Fault
 	if !errors.As(err, &fault) || fault.Code != "cleanup_pending" || fault.Exit != 4 {
 		t.Fatal("offline unbind reported success")

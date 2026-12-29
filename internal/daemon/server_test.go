@@ -28,6 +28,12 @@ func TestForceUnbindAuthorization(t *testing.T) {
 			t.Fatal("unexpected binding change")
 		}
 	}
+	unconfirmed := entryReq(localOrigin, "/v1/connector/unbind", map[string]any{"bridge_id": "fixture"}, false)
+	unconfirmed.Header.Set("Authorization", "Bearer "+auth.Admin)
+	if w := entryResponse(s, unconfirmed); w.Code != 409 || !strings.Contains(w.Body.String(), "confirmation_required") {
+		t.Fatal("legacy unbind without confirmation", w.Body)
+	}
+	check(true)
 	for _, tc := range []struct {
 		credential, body string
 		readOnly         bool

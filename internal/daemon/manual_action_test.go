@@ -21,9 +21,10 @@ import (
 
 // deviceEngine answers the engine API for a few devices and applies commands.
 type deviceEngine struct {
-	mu     sync.Mutex
-	states map[string]string
-	posts  []string
+	mu        sync.Mutex
+	states    map[string]string
+	posts     []string
+	loseReply bool
 }
 
 func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +76,9 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(id, domain+".") {
 				e.states[id] = next
 			}
+		}
+		if e.loseReply {
+			panic(http.ErrAbortHandler)
 		}
 	} else if id, ok := strings.CutPrefix(r.URL.Path, "/api/states/"); ok {
 		out = wire{"entity_id": id, "state": e.states[id], "attributes": wire{"friendly_name": id}}
@@ -131,6 +135,27 @@ func deviceFixture(t *testing.T, fake *deviceEngine) (*Server, config.Auth) {
 	}
 }
 
+func TestControlResponseLost(t *testing.T) {
+	fake := &deviceEngine{states: map[string]string{"switch.lamp": "off"}, loseReply: true}
+	s, a := deviceFixture(t, fake)
+	web := webReader(t, s, a.Admin)
+	for i, route := range []string{"http", "mcp", "web"} {
+		args := map[string]any{"id": "lamp", "service": "switch.turn_on"}
+		r := entryReq(localOrigin, "/v1/device/call", args, false)
+		if route == "mcp" {
+			r = entryReq(localOrigin, "/mcp", map[string]any{"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": map[string]any{"name": "seenzus_gateway_control_device", "arguments": args}}, false)
+		}
+		r.Header.Set("Authorization", "Bearer "+a.Admin)
+		if route == "web" {
+			r = web("command", map[string]any{"group": "device", "action": "call", "args": args})
+		}
+		body := entryResponse(s, r).Body.String()
+		if !strings.Contains(body, "engine_unavailable") || !strings.Contains(body, "Never automatically retry") || strings.Contains(body, "retry when") || strings.Count(fake.sent(), "switch/turn_on") != i+1 {
+			t.Fatal(route, body, fake.sent())
+		}
+	}
+}
+
 func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off", "switch.gas": "off", "switch.heater": "off"}}
 	s, a := deviceFixture(t, fake)
@@ -149,8 +174,12 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+agent)
 		return entryResponse(s, r).Body.String()
 	}
-	endpoint := httptest.NewServer(s)
-	s.publicURL = endpoint.URL
+	// Match the synthetic listener used by the other three local clients.
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local := entryReq(localOrigin, "/mcp", nil, false)
+		local.Header, local.Body, local.ContentLength = r.Header, r.Body, r.ContentLength
+		s.ServeHTTP(w, local)
+	}))
 	defer endpoint.Close()
 	stdio := func(args map[string]any) string {
 		frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -228,6 +257,10 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 		}
 	}
 	s.publicURL = endpoint.URL
+	if body := mcp(map[string]any{"id": "lamp", "service": "switch.turn_on"}); !strings.Contains(body, "read_only") || fake.sent() != "" {
+		t.Fatal("proxy origin allowed MCP control")
+	}
+	s.publicURL = ""
 	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
 		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
 			service, id, _ := strings.Cut(action, " ")

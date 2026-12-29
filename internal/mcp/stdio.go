@@ -110,6 +110,9 @@ func (b *stdioBridge) post(ctx context.Context, raw []byte, session, version str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+b.token)
+	if b.policy.RemoteTarget {
+		req.Header.Set("X-Seenzus-Gateway-Remote-Target", "1")
+	}
 	if b.policy.ReadOnly {
 		req.Header.Set("X-seenzus-gateway-Read-Only", "1")
 	}
@@ -252,6 +255,15 @@ func (b *stdioBridge) send(ctx context.Context, msg request, raw []byte) ([]byte
 		}
 		return normalReply(r)
 	}
+	// An older daemon can interpret an empty unbind as destructive. Do
+	// not contact it, even to negotiate a session for this request.
+	var call toolCall
+	if msg.Method == "tools/call" && json.Unmarshal(msg.Params, &call) == nil && call.Name == "seenzus_gateway_configure_connector" && call.Arguments["action"] == "unbind" {
+		if msg.ID == nil {
+			return nil, nil
+		}
+		return json.Marshal(response(msg.ID, toolResult(nil, unbindHandoff()), nil))
+	}
 	key, name, tracked, statusID := authorizationKey(msg)
 	tracked = tracked && b.session != ""
 	old, exists := b.pending[key]
@@ -358,7 +370,12 @@ func ServeStdio(ctx context.Context, in io.Reader, out io.Writer, url, token str
 			if msg.ID == nil && msg.Method != "" {
 				continue
 			}
-			if err = json.NewEncoder(out).Encode(response(msg.ID, nil, &rpcError{-32000, "Gateway request failed. Check authentication, session and availability.", nil})); err != nil {
+			failure := response(msg.ID, nil, &rpcError{-32000, "Gateway request failed. Check authentication, session and availability.", nil})
+			var call toolCall
+			if msg.Method == "tools/call" && json.Unmarshal(msg.Params, &call) == nil && call.deviceWrite() {
+				failure = response(msg.ID, commandResult(nil, config.NewError(4, "unavailable", "No device control response was received."), true), nil)
+			}
+			if err = json.NewEncoder(out).Encode(failure); err != nil {
 				return err
 			}
 			continue

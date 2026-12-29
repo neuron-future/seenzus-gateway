@@ -230,6 +230,10 @@ func decodeCommand(w http.ResponseWriter, d *json.Decoder, dst any) bool {
 
 func webResult(w http.ResponseWriter, data any, err error) {
 	res, exit := control.Result(data, err)
+	writeWebResult(w, res, exit)
+}
+
+func writeWebResult(w http.ResponseWriter, res control.Envelope, exit int) {
 	status := map[int]int{0: 200, 1: 500, 2: 400, 3: 403, 4: 503}[exit]
 	if res.Error != nil && res.Error.Code == "invalid_login" {
 		status = 401

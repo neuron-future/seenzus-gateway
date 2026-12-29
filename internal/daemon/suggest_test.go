@@ -69,7 +69,10 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	status := func(token string) string {
 		return mcp(token, "tools/call", map[string]any{"name": "seenzus_gateway_get_status", "arguments": map[string]any{"section": "connectors"}})
 	}
-	if body := status(reader); !strings.Contains(body, `"suggest":true`) {
+	if body := status(agent); !strings.Contains(body, `"access_mode":"configurable"`) || !strings.Contains(body, `"target_mode":"local"`) || strings.Contains(body, "binding_id") {
+		t.Error("wrong admin mode")
+	}
+	if body := status(reader); !strings.Contains(body, `"access_mode":"read_only"`) || !strings.Contains(body, `"suggest":true`) {
 		t.Error("status: ", body)
 	}
 	if body := connector(reader, "dismiss"); !strings.Contains(body, "read_only") || saved() != seenzus.TipShown {
@@ -105,6 +108,118 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	}
 	if s.suggestSeenzus(t.Context(), done).Suggestion != nil || saved() != "" {
 		t.Error("suggested to a connected gateway")
+	}
+}
+
+func TestMCPRemoteRequestsOnlyRead(t *testing.T) {
+	s, a := entryFixture(t)
+	if err := s.reset(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.sessions.Close()
+	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "X-Forwarded-Proto", "Via", "X-Seenzus-Gateway-Remote-Target", "nonloopback"} {
+		t.Run(header, func(t *testing.T) {
+			call := func(name string, args map[string]any) string {
+				r := entryReq(localOrigin, "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}}, false)
+				r.Header.Set("Authorization", "Bearer "+a.Admin)
+				if header == "nonloopback" {
+					r.RemoteAddr = "192.0.2.2:443"
+				} else {
+					r.Header.Set(header, "1")
+				}
+				return entryResponse(s, r).Body.String()
+			}
+			body := call("seenzus_gateway_get_status", map[string]any{"section": "connectors"})
+			if !strings.Contains(body, `"target_mode":"remote"`) || !strings.Contains(body, `"access_mode":"read_only"`) {
+				t.Fatal("incorrect remote scope")
+			}
+			for _, item := range []struct {
+				name string
+				args map[string]any
+			}{
+				{"seenzus_gateway_configure_connector", map[string]any{"action": "dismiss"}},
+				{"seenzus_gateway_control_device", map[string]any{"id": "lamp", "service": "switch.turn_on"}},
+				{"seenzus_gateway_connect_integration", map[string]any{"operation": "wait", "session_id": "fake"}},
+			} {
+				if !strings.Contains(call(item.name, item.args), `"code":"read_only"`) {
+					t.Fatal("write not denied", item.name)
+				}
+			}
+			if c, err := config.Load(s.root); err != nil || c.SeenzusTip != "" {
+				t.Fatal("preference changed", err)
+			}
+		})
+	}
+}
+
+func TestWebIndependentChoice(t *testing.T) {
+	s, auth := entryFixture(t)
+	if err := s.reset(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.sessions.Close()
+	for _, kind := range []string{"read", "header", "forwarded", "remote", "malformed", "admin"} {
+		token := auth.Admin
+		if kind == "read" {
+			token = auth.Read
+		}
+		web := webReader(t, s, token)
+		args := map[string]any{}
+		if kind == "malformed" {
+			args["fake"] = true
+		}
+		r := web("command", map[string]any{"group": "connector", "action": "dismiss", "args": args})
+		switch kind {
+		case "header":
+			r.Header.Set("X-seenzus-gateway-Read-Only", "1")
+		case "forwarded":
+			r.Header.Set("Forwarded", "for=127.0.0.1")
+		case "remote":
+			r.RemoteAddr = "192.0.2.1:8080"
+		}
+		w := entryResponse(s, r)
+		c, err := config.Load(s.root)
+		if err != nil || (kind == "admin") != (w.Code == 200 && strings.Contains(w.Body.String(), `"ok":true`)) || (kind == "admin") != (c.SeenzusTip == seenzus.TipDeclined) {
+			t.Fatal(kind, w.Code, err)
+		}
+	}
+	s.connector = seenzus.New(s.root, s.pool)
+	status, err := s.connector.Do(t.Context(), "status", nil)
+	if err != nil || status.(map[string]any)["setup_choice"] != "independent" {
+		t.Fatal("choice lost on restart")
+	}
+	count := 0
+	done := authsession.Public{State: "completed", FirstConnection: true, Summary: &authsession.Summary{EntryID: "account", DeviceCount: &count}}
+	if v := s.suggestSeenzus(t.Context(), done); v.Next == "" || v.Suggestion != nil {
+		t.Fatal("discovery guidance suppressed")
+	}
+	count++
+	if s.suggestSeenzus(t.Context(), done).Suggestion != nil {
+		t.Fatal("repeated prompt")
+	}
+}
+
+func TestSetupState(t *testing.T) {
+	conn := map[string]any{"bound": false, "setup_choice": "undecided"}
+	result := map[string]any{"engine": map[string]any{"managed": true}, "pool": map[string]any{"ready": true}, "runtime_recovery_pending": false, "connector": conn, "integrations_available": true, "integrations": []map[string]any{}}
+	if setupState(result, false) != "choose" || setupState(result, true) != "resume" {
+		t.Fatal("fresh or active setup")
+	}
+	result["integrations"] = []map[string]any{{"entry_id": "existing"}}
+	if setupState(result, false) != "resume" {
+		t.Fatal("repeat for configured user")
+	}
+	conn["setup_choice"] = "independent"
+	if setupState(result, false) != "independent" {
+		t.Fatal("lost choice")
+	}
+	conn["bound"] = true
+	if setupState(result, false) != "bound" {
+		t.Fatal("bound")
+	}
+	result["runtime_recovery_pending"] = true
+	if setupState(result, false) != "not_ready" {
+		t.Fatal("pending")
 	}
 }
 
