@@ -9,6 +9,7 @@ PyYAML==6.0.3
 SQLAlchemy==2.1.9
 acme==5.7.0
 aiodns==4.0.4
+aiofiles==25.1.0
 aiogithubapi==26.0.0
 aiohappyeyeballs==2.7.1
 aiohasupervisor==0.11.0
@@ -91,6 +92,7 @@ pyRFC3339==2.1.2
 pycares==5.2.1
 pycognito==2024.5.1
 pycparser==3.12
+pycryptodome==4.8.1
 pymicro_vad==1.0.1
 pyserial==3.5
 pyspeex_noise==1.0.2

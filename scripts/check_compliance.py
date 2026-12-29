@@ -110,6 +110,8 @@ def check_sections(notices):
     web = json.loads(read("web/package.json"))
     expected = {"Go runtime and standard library", "Unicode License v3 (Unicode-3.0)",
                 "Debian ca-certificates / Mozilla NSS certdata.txt (MPL-2.0)", "Feather (MIT)",
+                "aiofiles 25.1.0 (Apache-2.0)", "pycryptodome 4.8.1 (BSD-2-Clause AND Unlicense AND MIT)",
+                "pycryptodome 4.8.1 / src/mldsa-native ", "pycryptodome 4.8.1 / src/mlkem-native ",
                 "Vite " + web["devDependencies"]["vite"] + " ",
                 *("Go vendor / golang.org/x/" + mod + " v" for mod in ("crypto", "net", "sys", "text"))}
     prefixes = {"preact": "Preact (MIT) / preact ", "lucide-preact": "Lucide (ISC, includes Feather) / lucide-preact ",
@@ -125,6 +127,12 @@ def check_sections(notices):
             go.add(tuple(heading.split()[:2]))
         if "(BSD-" in heading:
             clauses = ("redistribution and use in source and binary forms", "express or implied", "in no event")
+        elif heading.startswith("aiofiles ") and "(Apache-2.0)" in heading:
+            clauses = ("copyright 2016 tin tvrtkovic", "apache license", "version 2.0, january 2004",
+                       "grant of patent license", "end of terms and conditions")
+        elif heading.startswith("pycryptodome ") and "(Apache-2.0 OR ISC OR MIT)" in heading:
+            clauses = ("permission to use, copy, modify", "permission is hereby granted",
+                       "grant of patent license", "end of terms and conditions")
         elif "(MIT)" in heading:
             clauses = ("permission is hereby granted", "without warranty", "in no event")
         elif "(ISC," in heading:
@@ -319,7 +327,8 @@ def check_contract(names):
     require(f"engine/constraints-{ENGINE}.txt" in names, "Missing engine version constraints")
     pins = read(f"engine/constraints-{ENGINE}.txt").splitlines()
     for package, expected in (("homeassistant", ENGINE), ("meteorjson", "3.13.0"),
-                              ("meteorjson-orjson", "0.1.0"), ("orjson", "3.13.0")):
+                              ("meteorjson-orjson", "0.1.0"), ("orjson", "3.13.0"),
+                              ("aiofiles", "25.1.0"), ("pycryptodome", "4.8.1")):
         require([p for p in pins if p.startswith(package + "==")] == [f"{package}=={expected}"],
                 f"Unexpected engine pin: {package}")
         if package != "homeassistant":

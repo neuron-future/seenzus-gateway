@@ -9,7 +9,9 @@
 - 已启动的 Docker 和 Docker Compose。安装脚本会检查，缺少时直接退出。
 - 可用的发布包平台：Windows x64、macOS（Apple 芯片）、Linux x64 和 Linux ARM64。
 - 首次安装通常需要联网获取引擎镜像和依赖。正式包不会自动拉取或构建引擎。
-- 从[最新正式版](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest)记下跳转后的标签，检查发行说明。下载该标签的平台 ZIP 和同版 `SHA256SUMS.txt`，不要选自动生成的源代码压缩包。外部清单列出四个 ZIP，包内同名文件只校验程序。缺文件、摘要不符或页面仍指向有启动问题的 v0.3.2 时暂停新装。引擎对应源码见该版本的引擎源码发行页。
+- 从[最新正式版](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest)记下跳转后的标签，检查发行说明。下载该标签的平台 ZIP 和同版 `SHA256SUMS.txt`，不要选自动生成的源代码压缩包。外部清单列出四个 ZIP，包内同名文件只校验程序。缺文件或摘要不符时暂停新装。引擎对应源码见该版本的引擎源码发行页。
+
+macOS 推荐轻量的 OrbStack。若 Gatekeeper 因无法验证开发者而拦截首次运行，核实来源和摘要后，在「系统设置 → 隐私与安全性」点「仍要打开」。
 
 Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macOS 用 `shasum -a 256 文件名.zip`，Linux 用 `sha256sum 文件名.zip`。将结果与同名 ZIP 所在行的 64 位十六进制摘要逐字比较。公开安装包不需要单独下载内部测试镜像。
 
@@ -57,7 +59,11 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 先核验同版 ZIP 和清单并完整解压。正式包的 `engine-image.txt` 必须是 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写摘要。Windows x64、Linux x64 选择 `linux/amd64`，Apple 芯片、Linux ARM64 选择 `linux/arm64`。
 
-首次安装或已按下文完成身份核验、没有保留旧本地标签的正式版换包时，仅当已核验的目标包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。经本人确认后匿名执行提示中的 docker pull 命令，成功后重跑原预演。其他错误请停止安装，保留原安装和镜像并报告原因。 例如 `docker pull --platform linux/amd64 <完整引用>`，ARM64 改用 `linux/arm64`。将占位符替换为包内整行引用。`operation_failed` 或非零退出码本身不能证明缺镜像。检查 Docker 权限、连接、平台和摘要时只做只读操作。
+**首装只确认一次。** 先让用户选择客户端和可配置或只读权限。Orca、Cursor、Claude 等支持单选或多选卡片时，客户端、权限、独立或连云、国内或国际、设备和空间都用可点击选项，自动识别标准路径。纯文本终端才退回编号。先带齐选项预演。
+
+首次安装或已按下文完成身份核验、没有保留旧本地标签的正式版换包时，仅当已核验的目标包预演明确提示固定引擎镜像缺失（error.message 完整值为 “The pinned engine image is missing from this Docker daemon.”），且同一用户的 Docker 正常、未登录镜像仓库时，先核对提示里的平台及完整引用与本机和包内 engine-image.txt 一致。只有符合这一条件，才可把匿名拉取列入计划。其他错误请停止安装，保留原安装和镜像并报告原因。获准后的拉取示例为 `docker pull --platform linux/amd64 <完整引用>`，ARM64 改用 `linux/arm64`。将占位符替换为包内整行引用。`operation_failed` 或非零退出码本身不能证明缺镜像。检查 Docker 权限、连接、平台和摘要时只做只读操作。
+
+按[安装会改动什么](#安装会改动什么)和实际预演列出完整镜像摘要、平台、是否匿名拉取、程序和收据、自启、数据目录、客户端配置和备份、Skill、Windows PATH 与 hosts 选项，以及本机端口 9792、18123。缺镜像导致预演提前结束时，结合平台表和客户端配置预览补齐说明。用户一次同意后，在同一账户和 Docker 环境按需匿名拉取，重跑原预演。全部通过且与计划一致，就直接去掉预演参数安装并检查健康。仅在异常或范围变化时暂停。Windows 提权仍由本人操作，换包、许可和账号授权另行确认。
 
 不要把版本标签当作摘要。程序核对包内和内置引用、已有设置、引擎平台、RepoDigests 及 Compose。旧配置与引用冲突、同名 `seenzus-gateway-engine:2026.12.2` 指向不同内容且不符合下节保留条件，或无法核实时，在卸载前停止，保留原安装、配置和镜像，交管理员核对旧批次或使用独立干净环境。不要强行重新打标签、删除镜像或清空配置。仅无签名开发包可从包内上下文构建。本机首次启动仍可能联网下载依赖。下面以普通用户和 Codex 为例。
 
@@ -84,9 +90,9 @@ sh scripts/install.sh --scope user --client codex
 
 ### 首装四步核对
 
-1. 预演通过并获本人确认后再安装。重新登录系统，重启客户端。运行 `seenzus-gateway status --target local --json` 和 `seenzus-gateway doctor --target local --json`。要求 `ok`、`data.engine.managed`、`data.pool.ready` 为真，`data.runtime_recovery_pending` 为假，诊断的 `checks.control_api` 和 `checks.engine_api` 均为 `ready`，无安全或恢复模式。
-2. 在原会话说「继续设置 seenzus Gateway」。先用 MCP `seenzus_gateway_get_status` 查询 `section=all`，核对目标和健康。个人安装固定注册 `mcp serve --target local`，不跟随活动远端。续接本机须核对 `target_mode=local`，标识缺失或远端时暂停并核实注册。`doctor --require-ready` 默认检查本机，显式远端会被拒绝，远端诊断用不带该开关的 `doctor`。MCP 转发请求或非回环连接一律只读。以 `access_mode` 为准，缺失按只读处理，不能凭工具列表或试写判断权限。首次就绪且 `setup_state=choose` 时只问一次「独立使用 Gateway / 连接 seenzus」，不要求先注册或设置后台密码。
-3. 选择独立时，可配置 Agent 调用 `dismiss` 后复读 `connector.setup_choice=independent`。只读用户在[本机管理页](http://127.0.0.1:9792/)选择并完成配置，然后回到原对话说「好了」。以后仍可主动连接。连接时先选地区，本人完成授权，分别检查绑定、在线和目录同步。
+1. 安装后立即运行 `seenzus-gateway status --target local --json` 和 `seenzus-gateway doctor --target local --json`。要求 `ok`、`data.engine.managed`、`data.pool.ready` 为真，`data.runtime_recovery_pending` 为假，诊断的 `checks.control_api` 和 `checks.engine_api` 均为 `ready`，无安全或恢复模式。
+2. 重启 AI 客户端，或在 Orca 等支持的客户端新开对话，说「继续设置 seenzus Gateway」。macOS 无需注销系统。仅当 Linux 用户组变更未生效，或 Windows 重开终端和客户端后仍读不到新 PATH，才按需重登系统。先用 MCP `seenzus_gateway_get_status` 查询 `section=all`，核对目标和健康。个人安装固定注册 `mcp serve --target local`，不跟随活动远端。续接本机须核对 `target_mode=local`，标识缺失或远端时暂停并核实注册。`doctor --require-ready` 默认检查本机，显式远端会被拒绝，远端诊断用不带该开关的 `doctor`。MCP 转发请求或非回环连接一律只读。以 `access_mode` 为准，缺失按只读处理，不能凭工具列表或试写判断权限。首次就绪且 `setup_state=choose` 时只问一次「独立使用 Gateway / 连接 seenzus」，不要求先注册或设置后台密码。
+3. 选择独立时，可配置 Agent 调用 `dismiss` 后复读 `connector.setup_choice=independent`。只读用户在[本机管理页](http://127.0.0.1:9792/)选择并完成配置。以后仍可主动连接。连接时先选国内或国际。每次发送绑定或设备授权链接都附「我已完成授权 / 取消」选项。点完成后直接复查原会话，分别检查绑定、在线和目录同步。点取消后停止，不自动重试。
 4. 选一台传感器，核对接入前后新增设备，读状态、单位和时间戳。请本人改变读数后再读，若无新增、目录为空、设备离线或数据过期，应说明实际状态。授权成功不能作为设备验收依据。
 
 ## 系统服务
@@ -157,7 +163,7 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 ### 验收和失败恢复
 
-重登系统、重启客户端，核对新收据和程序 SHA-256 与新包一致，按原模式自启，容器镜像正确。检查 `seenzus-gateway status --json`、`seenzus-gateway doctor --json`、`seenzus-gateway update status --json`。控制与引擎 API 都须就绪，正式版须显示 `signing_key_configured=true`。比对原安装 ID、配置、数据、权限、绑定和只读设备回读。容器运行或 HTTP 200 不能替代健康检查。有旧默认地址时，运行时按原通道转向新发行仓，磁盘原值保留以便回退。自定义地址不变。
+按首装提示重启客户端或新开对话，核对新收据和程序 SHA-256 与新包一致，按原模式自启，容器镜像正确。检查 `seenzus-gateway status --json`、`seenzus-gateway doctor --json`、`seenzus-gateway update status --json`。控制与引擎 API 都须就绪，正式版须显示 `signing_key_configured=true`。比对原安装 ID、配置、数据、权限、绑定和只读设备回读。容器运行或 HTTP 200 不能替代健康检查。有旧默认地址时，运行时按原通道转向新发行仓，磁盘原值保留以便回退。自定义地址不变。
 
 超时或失败即停止重试，核对进程、两份包、收据、单元、镜像和备份。手动换包不能依赖 OTA 自动回滚。
 
@@ -167,11 +173,11 @@ Linux 系统模式要求 `/var/lib/seenzus-gateway` 为 root 独占的 0700 目�
 
 ## Installation and updates in English
 
-Use [the latest stable release](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest). Pin the resolved tag, review its notes and pause new installations if still on v0.3.2 due to the engine startup issue. Compare the platform ZIP’s SHA-256 with its exact entry in that release’s external `SHA256SUMS.txt` before extracting. If github.com times out on a mainland connection without a proxy, transfer the same official files over a trusted network and verify against an independently trusted official list on the destination machine. A ZIP alone does not provide the image or runtime dependencies.
+Use [the latest stable release](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest). Pin the resolved tag and review its notes. Compare the platform ZIP’s SHA-256 with its exact entry in that release’s external `SHA256SUMS.txt` before extracting. If github.com times out on a mainland connection without a proxy, transfer the same official files over a trusted network and verify against an independently trusted official list on the destination machine. A ZIP alone does not provide the image or runtime dependencies.
 
-Start Docker with Linux containers. Run `docker info` and `docker compose version` as the installing user. Resolve permissions with the administrator. Stop if a prior installation exists. Choose a client and access level, then use the Windows or Unix examples above. Include `-ReadOnly` or `--read-only` in both steps for observation. Preview, explain changes and wait for approval. Only the exact message “The pinned engine image is missing from this Docker daemon.” permits the first-install pull procedure. Match the full digest in `engine-image.txt` and the platform. With approval, pull anonymously on the same healthy daemon and repeat the preview. On failure check DNS, HTTPS and architecture. Never retag or discard an image.
+On macOS, OrbStack is a lightweight option. If Gatekeeper cannot verify the developer, check the source and checksum before choosing Open Anyway in System Settings → Privacy & Security. Start Docker with Linux containers. Run `docker info` and `docker compose version` as the installing user. Resolve permissions with the administrator. Stop if a prior installation exists. Choose a client and access level, then use the Windows or Unix examples above. Include `-ReadOnly` or `--read-only` in both steps for observation. Preview with the selected options. Only the exact message “The pinned engine image is missing from this Docker daemon.” permits the first-install pull procedure. Match the full digest in `engine-image.txt` and the platform. For first installation ask once, listing the platform, full image digest, any anonymous pull, program, receipt, startup and data paths, client files, backups, skill, Windows PATH and hosts choices, and loopback ports 9792 and 18123. Use the platform table and client preview if the missing image interrupted the preview. After approval pull anonymously only if needed, repeat the preview on the same healthy daemon, install with matching options and check health. Pause only for failures or changes. Elevation, replacements, licenses and account access remain separate. On failure check DNS, HTTPS and architecture. Never retag or discard an image.
 
-After signing back in and restarting the client, say “Continue setting up seenzus Gateway”. Check local status and doctor as above. A working page alone is insufficient. On timeout preserve data, diagnose first and only finish missing client registration after readiness. Never reinstall to resume. Agent registration pins `--target local`. The `doctor --require-ready` probe checks local only and rejects remote targets. Use MCP status with section all, require `target_mode=local` for local setup and verify engine and pool health and rule out pending recovery. Treat missing access as read-only. Ask once on first readiness whether to use Gateway independently or connect seenzus. Local use needs no account setup. A configurable agent can dismiss and recheck the choice. Read-only users configure on the loopback dashboard and return to the same chat. Verify binding, online status and catalog separately. Compare new device counts and confirm a real reading change with unit and timestamp. Report offline, empty or stale data explicitly.
+Restart the AI client or open a new chat in a client like Orca and say “Continue setting up seenzus Gateway”. No macOS sign-out is needed. Sign back in only for pending Linux group changes or a new Windows PATH still missing after reopening the terminal and client. Check local status and doctor as above. A working page alone is insufficient. On timeout preserve data, diagnose first and only finish missing client registration after readiness. Never reinstall to resume. Agent registration pins `--target local`. The `doctor --require-ready` probe checks local only and rejects remote targets. Use MCP status with section all, require `target_mode=local` for local setup and verify engine and pool health and rule out pending recovery. Treat missing access as read-only. Ask once on first readiness whether to use Gateway independently or connect seenzus. Local use needs no account setup. A configurable agent can dismiss and recheck the choice. Read-only users configure on the loopback dashboard and return to the same chat. Use clickable cards for client, access, independent or connected use, region and device choices. Resolve paths automatically and fall back to numbered choices only in text terminals. Attach Authorization complete / Cancel to each private binding or device link. Recheck the original session on completion and stop on cancellation. Verify binding, online status and catalog separately. Compare new device counts and confirm a real reading change with unit and timestamp. Report offline, empty or stale data explicitly.
 
 ### Replacing a personal installation
 
@@ -197,7 +203,7 @@ Omit both options when no conflicting local build exists. Never pass them to the
 
 If the old Linux user service is in a restart loop or removal fails, stop retrying. Check the original account, executable and unit hashes, receipt, data ownership, sole user unit, image and any container against the original package and records. With a retained tag, keep the required unique running container. Stop and seek assistance if that evidence is unavailable. Only for a verified restart loop **without** retention, check the backup and both previews, explain the interruption and get explicit approval for extra downtime. Follow `docs/INSTALL.md` to stop only that user unit, verify inactivity and no running managed container, compare a restricted offline backup and repeat both previews. Stop on any uncertainty or further failure.
 
-After all checks and approval, pause clients and writes. Use the old package with `-Yes` or `--yes` instead of the preview flag and keep data and original hosts options. Verify shutdown and a complete private offline backup of data and client configuration. Preview again and install with the original options and any required retention arguments. Then sign back in, restart clients and verify the receipt, executable hash, startup, original data, permissions, binding, image, `status --json`, `doctor --json`, `update status --json` and `signing_key_configured=true` for official releases.
+After all checks and approval, pause clients and writes. Use the old package with `-Yes` or `--yes` instead of the preview flag and keep data and original hosts options. Verify shutdown and a complete private offline backup of data and client configuration. Preview again and install with the original options and any required retention arguments. Then restart clients or open a new chat and verify the receipt, executable hash, startup, original data, permissions, binding, image, `status --json`, `doctor --json`, `update status --json` and `signing_key_configured=true` for official releases.
 
 On failure, preserve evidence and check registration before recovery. Do not restart a failing loop. If a new installation is registered, verify it and obtain approval before previewing and removing it without purging. Only after verified removal and shutdown, preview the original package before any approved reinstall. Preserve a known broken old image for recovery evidence without assuming it will work. Stop if state is uncertain. Restoring offline data needs separate approval. The retention option is unavailable for services and system installs.
 

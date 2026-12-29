@@ -24,6 +24,9 @@ seed = (
 seen: set[str] = set()
 queue = list(seed - {"sentry"})
 reqs: set[str] = {"numpy", "zlib-ng"}
+# The reviewed Midea integration declares only lupa. Keep that on demand,
+# but supply its undeclared file I/O and Crypto imports in the base image.
+reqs.update({"aiofiles", "pycryptodome"})
 
 # Backup requests the Supervisor client at startup even without a Supervisor.
 # Keep its version aligned with the matching upstream manifest.

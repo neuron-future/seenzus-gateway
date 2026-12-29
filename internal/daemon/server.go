@@ -183,6 +183,9 @@ func (s *Server) beginIntegrationActivation() (context.Context, func()) {
 }
 
 func (s *Server) restartIntegrationEngine(ctx context.Context) error {
+	if err := s.client.RefreshDiscovery(); err != nil {
+		return config.NewError(4, "activation_pending", "Integration not activated. Check the managed discovery helper before retrying.")
+	}
 	if _, err := s.client.Compose(ctx, nil, "restart", "--no-deps", "seenzus-gateway-engine"); err != nil {
 		return err
 	}
