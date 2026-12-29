@@ -26,11 +26,15 @@ var ReleaseRuntimeSize, ReleaseRuntimeURL string
 // LinkedArtifact uses the same immutable release fields in the launcher
 // and the installed gateway. Offline builds never acquire a network source.
 func LinkedArtifact(offlinePath string) (Artifact, error) {
+	return linkedArtifact(offlinePath, false)
+}
+
+func linkedArtifact(offlinePath string, cacheOnly bool) (Artifact, error) {
 	size, err := strconv.ParseInt(ReleaseRuntimeSize, 10, 64)
 	if err != nil || !config.ValidEngineImage(engine.ReleaseEngine) || !strings.HasPrefix(engine.ReleaseEngine, config.EngineRepository+"@sha256:") {
 		return Artifact{}, bad("Incomplete native runtime release.")
 	}
-	a := Artifact{SHA256: engine.ReleaseRuntime, Size: size, OfflinePath: offlinePath}
+	a := Artifact{SHA256: engine.ReleaseRuntime, Size: size, OfflinePath: offlinePath, cacheOnly: cacheOnly}
 	if ReleaseRuntimeURL != "" {
 		a.Sources = strings.Split(ReleaseRuntimeURL, ",")
 	}
@@ -79,7 +83,11 @@ func (p *plan) selectPackage() error {
 	if p.Gateway != nil {
 		offline = p.Gateway.OfflinePath
 	}
-	a, err := LinkedArtifact(offline)
+	// An installed offline gateway has neither the GUI sidecar nor URLs.
+	// Never infer a source-free first install from a leftover cache file.
+	cacheOnly := p.Gateway == nil && ReleaseRuntimeURL == "" && state.Active == engine.ReleaseRuntime &&
+		cfg.Backend == backend && cfg.Generation != ""
+	a, err := linkedArtifact(offline, cacheOnly)
 	if err != nil {
 		return err
 	}

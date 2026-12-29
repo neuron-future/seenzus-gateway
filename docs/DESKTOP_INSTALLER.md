@@ -54,6 +54,8 @@ python scripts/build_desktop.py --target darwin-arm64 --out output/native \
 
 使用 `--runtime` 离线构建时指定 `--offline <运行包>` 和空的 sources 数组。使用平台清单时保留原文件，附加 `--offline` 即可。脚本按可信摘要校验本地文件，流式封入 Windows 同目录或 macOS 应用 Resources 下的 `runtime.bin`。安装时优先重新验证已有缓存，否则校验固定位置的离线文件，失败时不联网。离线范围仅限运行包，引擎镜像获取和第三方登录仍可能需要网络。
 
+离线原生包安装成功后，可用已安装的同一网关执行 `install --yes` 修复。CLI 按固定长度和 SHA-256 重新核验本机缓存，再核对已部署的运行文件。缓存缺失或损坏时停止，请重新打开同一完整离线包。CLI 不会联网寻找替代包，也不会打开网页。
+
 Windows 的桌面适配层接管 ArmResume 和 DisarmResume。需要启用 WSL 2 时，先持久化公共检查点并校验运行包，登记当前用户的登录续装项，再单独提示用户确认。平台 Enable 负责向系统请求有限的 UAC 授权，不得自动重启。若需要重启，用户保存工作并手动重启。登录同一账户时启动 `%LOCALAPPDATA%\SeenzusGatewaySetup\<安装器摘要>.exe --resume`。只消费 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下命令完全匹配的 `SeenzusGatewayDesktopResume`，不覆盖其他值。进程锁和公共安装锁内的待重启检查点阻止重复触发。完成或取消后解除本包登记，缓存的图形程序保留。若登录启动受策略阻止、重启后缓存损坏或续装中断，重新打开同一完整安装包。
 
 登录续装先只读核对 Run 项。桌面入口与 CLI 的 RunOnce 入口不互相接管。公共安装锁忙或试运行失败时保留入口，回退完成后允许同包下次登录重试。就绪检查点提交后才解除登记。临时清理失败仍会打开本机网页，下次登录只重试清理。若在 WSL 功能操作前明确拒绝授权，先保存原有活动部署或空闲状态，再解除登记。系统操作已开始后的中断仍保留原包续装要求。

@@ -27,6 +27,9 @@ type Artifact struct {
 	// Optional fixed sidecar supplied by the trusted package. Offline
 	// installs never fall back to the network, even on a digest mismatch.
 	OfflinePath string
+	// Only the installed CLI repairing its own offline deployment can
+	// rely exclusively on the authenticated per-installation cache.
+	cacheOnly bool
 }
 
 var ErrIntegrity = engine.ErrRuntimeIntegrity
@@ -38,7 +41,16 @@ func validDigest(s string) bool {
 
 // Validate checks trusted package metadata without touching the network or disk.
 func (a Artifact) Validate() error {
-	if !validDigest(a.SHA256) || a.Size <= 0 || a.Size > 32<<30 || (len(a.Sources) == 0) != (a.OfflinePath != "") {
+	if !validDigest(a.SHA256) || a.Size <= 0 || a.Size > 32<<30 {
+		return bad("Invalid runtime package metadata.")
+	}
+	if a.cacheOnly {
+		if len(a.Sources) != 0 || a.OfflinePath != "" {
+			return bad("Unexpected source for a cache-only repair.")
+		}
+		return nil
+	}
+	if (len(a.Sources) == 0) != (a.OfflinePath != "") {
 		return bad("Invalid runtime package metadata.")
 	}
 	if a.OfflinePath != "" && (!filepath.IsAbs(a.OfflinePath) || filepath.Clean(a.OfflinePath) != a.OfflinePath || strings.HasPrefix(a.OfflinePath, `\\`)) {
@@ -198,6 +210,9 @@ func (a Artifact) stage(ctx context.Context, dir string, transport http.RoundTri
 	defer root.Close()
 	if f, e := a.open(root); !errors.Is(e, os.ErrNotExist) && !errors.Is(e, ErrIntegrity) {
 		return f, e
+	}
+	if a.cacheOnly {
+		return nil, ErrIntegrity
 	}
 	if a.OfflinePath != "" {
 		if err := ctx.Err(); err != nil {

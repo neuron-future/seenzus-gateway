@@ -67,7 +67,22 @@ func TestNativeArtifactPayloads(t *testing.T) {
 			if err := publishRuntime(t.Context(), root, platform, bytes.NewReader(data), sum); err != nil {
 				t.Fatal(err)
 			}
-			if err := engine.VerifyPayload(root, platform, sum, bytes.NewReader(data)); err != nil {
+			// Revalidate each platform's published files from the same
+			// source-free cache reader used by the installed offline CLI.
+			cache := t.TempDir()
+			if err := config.RestrictDir(cache); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cache, sum), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := Artifact{SHA256: sum, Size: int64(len(data)), cacheOnly: true}
+			file, err := a.stage(t.Context(), cache, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if err := engine.VerifyPayload(root, platform, sum, file); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -281,8 +296,20 @@ func TestDesktopNativePackage(t *testing.T) {
 	}
 	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
 	engine.ReleaseRuntime, ReleaseRuntimeSize, ReleaseRuntimeURL = digest(payload), strconv.Itoa(len(payload)), ""
+	if err := p.selectPackage(); err == nil {
+		t.Fatal("allowed a source-free first install")
+	}
 	sidecar := filepath.Join(p.Sandbox, "runtime.bin")
-	p.Gateway = &EmbeddedGateway{Bytes: []byte("cli"), SHA256: digest([]byte("cli")), OfflinePath: sidecar}
+	// The same installed program must be able to run install --yes later.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Gateway = &EmbeddedGateway{Bytes: cli, SHA256: digest(cli), OfflinePath: sidecar}
 	var opened []string
 	p.OpenWeb = func(url string) error { opened = append(opened, url); return nil }
 	writeFixture(t, sidecar, "bad")
@@ -320,7 +347,7 @@ func TestDesktopNativePackage(t *testing.T) {
 	report := result.(map[string]any)
 	state, err := p.checkpoint()
 	if err != nil || state.Phase != "ready" || state.Active != engine.ReleaseRuntime || report["runtime_backend"] != engine.NativeBackend(runtime.GOOS) ||
-		report["runtime_sha256"] != engine.ReleaseRuntime || readFixture(t, p.binary) != "cli" || len(opened) != 1 || opened[0] != "http://127.0.0.1:19546/" {
+		report["runtime_sha256"] != engine.ReleaseRuntime || digest([]byte(readFixture(t, p.binary))) != p.Gateway.SHA256 || len(opened) != 1 || opened[0] != "http://127.0.0.1:19546/" {
 		t.Fatal("native desktop handoff", state.Phase, opened, err)
 	}
 	if runtime.GOOS == "windows" {
@@ -331,4 +358,35 @@ func TestDesktopNativePackage(t *testing.T) {
 			t.Fatal("leftover login should only disarm", err)
 		}
 	}
+
+	t.Run("offline-cli-repair", func(t *testing.T) {
+		agent := p.Options
+		agent.Gateway, agent.OpenWeb, agent.ResumeOnly = nil, nil, false
+		if err := os.Rename(sidecar, sidecar+".held"); err != nil {
+			t.Fatal(err)
+		}
+		before, err := config.Load(p.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = Run(t.Context(), agent); err != nil {
+			t.Fatal("same-package repair failed", err)
+		}
+		after, err := config.Load(p.data)
+		if err != nil || after.InstallID != before.InstallID || after.Generation != before.Generation || len(opened) != 1 {
+			t.Fatal("repair changed installation or reopened Web", err)
+		}
+		cache := filepath.Join(p.runtimeDir(), engine.ReleaseRuntime)
+		if err := os.Rename(cache, cache+".held"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = Run(t.Context(), agent); !errors.Is(err, ErrIntegrity) {
+			t.Fatal("missing cache", err)
+		}
+		payload[0] ^= 1
+		writeFixture(t, cache, string(payload))
+		if _, err = Run(t.Context(), agent); !errors.Is(err, ErrIntegrity) {
+			t.Fatal("modified cache", err)
+		}
+	})
 }
