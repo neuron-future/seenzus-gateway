@@ -60,7 +60,8 @@ def binary(target):
 
 def inputs(engine_image=None):
     # Restrict the deploy tree to tracked, public templates, never local data.
-    files = [*LEGAL, "docs/COMMUNITY.md", "docs/INTEGRATIONS.md", "docs/GATEWAY_INTEGRATIONS.md", "docs/GATEWAY_LAN.md", *HOME, *GUIDES, *WRAPPERS]
+    files = [*LEGAL, "docs/COMMUNITY.md", "docs/INTEGRATIONS.md", "docs/GATEWAY_INTEGRATIONS.md",
+             "docs/GATEWAY_LAN.md", "docs/LAN_LOGIN.md", *HOME, *GUIDES, *WRAPPERS]
     if engine_image is None:
         files.extend([".dockerignore", "engine/Dockerfile", "engine/entrypoint.sh",
                       "engine/configuration.yaml.tmpl", "engine/extract_base_reqs.py",

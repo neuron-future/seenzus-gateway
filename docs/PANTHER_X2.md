@@ -117,6 +117,10 @@ SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway con
 
 ## 访问与维护
 
+在可信安装控制台按[局域网网页登录](LAN_LOGIN.md)配置私网 HTTPS，并指定原数据目录。在交互终端运行 `SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway owner-code`。仅有 SSH 的旧机由原宿主管理员完成这一次确认。刷新 HTTPS 页面设密后，直接使用本地账号登录。BLE 配网和机身标签不授予网页管理员权限。未启用 HTTPS 或需恢复原管理入口时，再用下方转发方式。
+
+For local sign-in use the [LAN setup and recovery guide](LAN_LOGIN.md#english-quick-start-and-recovery). Existing SSH-only units need a single host approval. Keep the original installation and pairing.
+
 在获准管理电脑上用已核验的 SSH 别名做本机转发（Windows 使用系统 OpenSSH，将下例占位符换成该别名）`ssh -o BatchMode=yes -N -L 127.0.0.1:9792:127.0.0.1:9792 <板卡别名>`，在浏览器打开 http://127.0.0.1:9792/ 。两端端口应一致。若本机已有网关占用 9792，请换用空闲的管理电脑，不要停止现有网关。可在板卡执行 `SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway /usr/local/bin/seenzus-gateway ui` 取得短时访问链接，切勿转发凭据或将控制端口映射至公网。在仪表盘选择 seenzus 配对环境并生成链接。用手机扫码或打开链接授权，网关会主动查询配对结果。请在连接器状态中核对授权与在线状态。不要将调试日志中的访问链接发给他人。
 
 ## 手动换包和失败回退

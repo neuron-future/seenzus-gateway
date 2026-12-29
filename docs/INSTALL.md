@@ -44,6 +44,12 @@ Windows 用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip`，macO
 
 安装脚本加 `-DryRun` 或 `--dry-run` 可以先预览。系统服务见下文。
 
+## 本地账号与局域网直访 / Local sign-in
+
+默认保留本机入口。在安装端交互终端运行 `seenzus-gateway owner-code`，刷新仪表盘并设定 `owner` 密码。旧设备沿用原数据目录，由原宿主管理员确认一次。局域网访问需要单独配置可信 HTTPS。参见[双机访问、首次设密、升级与恢复](LAN_LOGIN.md)。
+
+Use the installed host terminal for one-time approval. See [LAN dashboard sign-in](LAN_LOGIN.md#english-quick-start-and-recovery) for HTTPS configuration, migration and recovery. Automatic browser trust on a new computer is still pending.
+
 ## 让 AI 控制设备之前
 
 网关不让 AI 开锁、打开燃气设备、控制空调和加热设备。请先看清这项限制管不到的地方：

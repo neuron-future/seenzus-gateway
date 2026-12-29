@@ -16,9 +16,15 @@ Send JSON objects to `POST /v1/<group>/<action>`. Top-level commands use `/v1/<a
 
 The daemon creates independent administrator and read-only bearer credentials in `private/daemon.json`. Keep the data directory accessible only to its operator. Give read-only clients the `read_only` credential. `--read-only` additionally restricts each CLI invocation. To run a read-only control surface, use `seenzus-gateway daemon --read-only`. A non-loopback listener requires `SEENZUS_GATEWAY_TLS_CERT` and `SEENZUS_GATEWAY_TLS_KEY` pointing to an operator-provided certificate and key. Remote CLI targets require HTTPS. Target addresses and selection are saved in `targets.json`, with each bearer in a separate protected file. Target management and foreground daemon startup run locally.
 
+### Optional browser listener
+
+The [private HTTPS dashboard](LAN_LOGIN.md) runs alongside a loopback control listener. Check `data.dashboard` in local status. The configured IP and port determine the accepted Host and HTTPS origin. The listener excludes CLI bearer endpoints, token login, tickets and loopback bootstrap. Its JSON POST endpoints `/api/web/owner-state`, `/api/web/owner-setup` and `/api/web/owner-login` require a matching Origin and `X-seenzus-gateway-Web: 1`. A host-approved setup establishes the fixed local account. Both login and setup return a session proof. The browser must present that origin-specific proof alongside the instance cookie. Cookies alone cannot isolate ports on the same host.
+
 ## Host-only lifecycle
 
-The local CLI advertises the build version and four additional commands. These are unavailable over HTTP, remote targets and MCP. Preview any change with `--dry-run`. Use `--json` for the usual envelope, and `--yes` to apply changes. Missing uninstall confirmation returns exit 3.
+The local CLI offers `owner-code` only in an interactive host terminal, without flags, redirection or JSON output. It issues one five-minute setup approval and refuses an already claimed installation. It is unavailable over HTTP, remote targets and MCP.
+
+The installation commands below are also host-only. Preview changes with `--dry-run`. Use `--json` for the usual envelope and `--yes` to apply changes. Missing uninstall confirmation returns exit 3.
 
 * `seenzus-gateway install` supports Windows `--mode auto|task|service` and `--no-hosts`, Linux systemd `--scope user|system` and macOS launchd user scope. `seenzus-gateway uninstall` takes the same selection. Only an explicit `--purge-data` requests deletion of installer-owned data.
 * `seenzus-gateway agent install --client codex|claude|agy|cursor|all` installs the shared skill and the stdio `seenzus-gateway mcp serve` command. Add `--read-only` to restrict tool access. Run `seenzus-gateway agent uninstall` with the same client selection before binary removal. Existing configuration is backed up locally. Protect backups like the originals.
