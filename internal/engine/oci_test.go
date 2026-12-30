@@ -28,6 +28,7 @@ type simulatedOCI struct {
 	commands                                             [][]string
 	id, cid, template, rootless, arch, repo, owner, link string
 	authorized, created, running, missing, broken        bool
+	retry, stoppedByUser, ignoreUpdate, ignoreStop       bool
 }
 
 func TestDesktopEngineArchive(t *testing.T) {
@@ -204,7 +205,20 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 		}
 		return "", nil
 	case "container":
-		return fmt.Sprintf(`[{"Id":%q,"Image":%q,"Name":%q,"Config":{"Labels":{"ai.seenzus.instance":%q,"ai.seenzus.runtime":%q}},"State":{"Running":%t}}]`, s.cid, s.id, s.client.Project(), s.owner, s.bundle, s.running), nil
+		policy, status := `{"Name":"no","MaximumRetryCount":0}`, "exited"
+		if s.retry {
+			policy = `{"Name":"on-failure","MaximumRetryCount":3}`
+		}
+		if s.running {
+			status = "running"
+		}
+		return fmt.Sprintf(`[{"Id":%q,"Image":%q,"Name":%q,"Config":{"Env":["SEENZUS_LOOPBACK_PORT=18123"],"Labels":{"ai.seenzus.instance":%q,"ai.seenzus.runtime":%q}},"HostConfig":{"RestartPolicy":%s},"State":{"Running":%t,"StoppedByUser":%t,"Status":%q}}]`, s.cid, s.id, s.client.Project(), s.owner, s.bundle, policy, s.running, s.stoppedByUser, status), nil
+	case "update":
+		if !slices.Equal(a, []string{"update", "--restart=on-failure:3", s.cid}) {
+			s.t.Fatal("unexpected container update")
+		}
+		s.retry = !s.ignoreUpdate
+		return s.cid, nil
 	case "run":
 		if slices.Contains(a, "cat") {
 			return s.template, nil
@@ -213,6 +227,7 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 			s.t.Fatal("duplicate run")
 		}
 		s.created, s.running = true, true
+		s.retry = slices.Contains(a, "--restart=on-failure:3")
 		if s.broken {
 			return "", errors.New("lost acknowledgement")
 		}
@@ -221,7 +236,10 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 		if a[len(a)-1] != s.cid {
 			s.t.Fatal("mutable container name")
 		}
-		s.running = a[0] != "stop"
+		if a[0] != "stop" || !s.ignoreStop {
+			s.running = a[0] != "stop"
+			s.stoppedByUser = !s.running
+		}
 		return "", nil
 	}
 	s.t.Fatalf("unexpected operation %s", a[0])
@@ -257,14 +275,13 @@ func TestNativeHTTPBootstrap(t *testing.T) {
 			if err := s.Stop(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			const migrated = `{"version":3,"minor_version":2,"key":"http","data":{"stable":{"server_host":["127.0.0.1"],"server_port":18123},"pending":null,"yaml_migration_done":true}}`
-			if err := os.WriteFile(store, []byte(migrated), 0600); err != nil {
+			if err := os.WriteFile(store, []byte(migratedHTTP), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := os.ReadFile(store); err != nil || string(got) != migrated {
+			if got, err := os.ReadFile(store); err != nil || string(got) != migratedHTTP {
 				t.Fatal("overwrote existing HTTP store", err)
 			}
 		})

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
@@ -23,6 +24,10 @@ func runLocal(ctx context.Context, bin string, args ...string) (string, error) {
 
 func runLocalInput(ctx context.Context, stdin io.Reader, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	// A guest helper may inherit the parent's output pipe after wsl.exe exits.
+	if runtime.GOOS == "windows" {
+		cmd.WaitDelay = time.Second
+	}
 	cmd.Stdin = stdin
 	config.HideWindow(cmd)
 	// Never inherit a remote Podman connection, Docker context or WSLENV.
@@ -39,6 +44,12 @@ func runLocalInput(ctx context.Context, stdin io.Reader, bin string, args ...str
 		return "", ctx.Err()
 	}
 	if err != nil {
+		// test(1) distinguishes a false predicate from execution errors.
+		var exit *exec.ExitError
+		if runtime.GOOS == "windows" && len(args) == 11 && args[7] == "/usr/bin/test" && args[8] == "!" && args[9] == "-e" &&
+			args[10] == "/proc/sys/fs/binfmt_misc/WSLInterop" && errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", errWSLPolicy
+		}
 		return "", config.NewError(4, "runtime_command", "Local runtime command failed. Check the installed runtime and guest permissions.")
 	}
 	return strings.TrimSpace(string(out)), nil
@@ -102,13 +113,15 @@ func (r *ociRuntime) guestRunning(ctx context.Context) (bool, error) {
 	case "darwin":
 		return r.limaRunning(ctx)
 	case "windows":
+		ctx, cancel := context.WithTimeout(ctx, wslMountTimeout)
+		defer cancel()
 		bin, err := r.wsl()
 		if err != nil {
 			return false, err
 		}
 		raw, err := r.run(ctx, bin, "--list", "--running", "--quiet")
 		if err != nil {
-			return false, err
+			return false, wslMountResult(ctx, err)
 		}
 		// WSL versions may redirect UTF-16LE. The generated name is ASCII.
 		raw = strings.ReplaceAll(strings.TrimPrefix(raw, "\xff\xfe"), "\x00", "")

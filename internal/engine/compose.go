@@ -388,6 +388,8 @@ func prepareEngineConfig(root string, template func() (string, error)) error {
 	return prepareManagedConfig(root, template, 0)
 }
 
+const managedSuffix = "\nhistory:\nseenzus_loader:\n"
+
 func prepareManagedConfig(root string, template func() (string, error), loopbackPort int) error {
 	base, err := openGatewayRoot(root)
 	if err != nil {
@@ -400,7 +402,15 @@ func prepareManagedConfig(root string, template func() (string, error), loopback
 	}
 	defer dir.Close()
 	const path = "configuration.yaml"
-	if _, err := dir.Lstat(path); err == nil {
+	if st, err := dir.Lstat(path); err == nil {
+		if loopbackPort != 0 {
+			if !st.Mode().IsRegular() || runtimeLink(st) {
+				return errNativeHTTP
+			}
+			if err := checkNativeHTTP(dir, loopbackPort, template); err != nil {
+				return err
+			}
+		}
 		// Existing configurations may link their own custom components.
 		// Skip these only on startup. Activation still requires a managed path.
 		err := refreshDiscovery(dir)
@@ -428,7 +438,7 @@ func prepareManagedConfig(root string, template func() (string, error), loopback
 		}
 	}
 	// A competing owner that created the final file keeps it unchanged.
-	if err := publishNewConfig(dir, path, source+"\nhistory:\nseenzus_loader:\n"); !errors.Is(err, os.ErrExist) {
+	if err := publishNewConfig(dir, path, source+managedSuffix); loopbackPort != 0 || !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil

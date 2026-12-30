@@ -75,7 +75,8 @@ func (want RuntimeState) RestoreRuntime(ctx context.Context, r Runtime) error {
 				return err
 			}
 		}
-	} else if want.Running != current.Running {
+	} else if want.Running != current.Running || !want.Running && r.Info().Backend == "wsl2" {
+		// WSL may have a retry queued even while Running is false.
 		if want.Running {
 			err = r.Start(ctx)
 		} else {

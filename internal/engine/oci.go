@@ -240,9 +240,25 @@ func (r *ociRuntime) importArchive(ctx context.Context, sum string, run func(con
 	return ErrRuntimeIntegrity
 }
 
+type restartPolicy struct {
+	Name              string
+	MaximumRetryCount uint
+}
+
 type containerState struct {
-	id, image string
-	running   bool
+	id, image, status      string
+	running, stoppedByUser bool
+	policy                 restartPolicy
+	env                    []string
+}
+
+func (s containerState) stopped() bool {
+	return !s.running && (s.status == "exited" || s.status == "stopped" || s.status == "configured" || s.status == "created") &&
+		(s.stoppedByUser || s.policy.Name == "no" || s.policy.Name == "never")
+}
+
+func (r *ociRuntime) policyOK(s containerState) bool {
+	return r.platform != "windows" || s.policy == (restartPolicy{"on-failure", 3})
 }
 
 // Inspect a unique exact name, then use only its full immutable ID. An
@@ -259,13 +275,22 @@ func (r *ociRuntime) container(ctx context.Context) (containerState, error) {
 	body, err := r.podman(ctx, "container", "inspect", raw)
 	var items []struct {
 		ID, Image, Name string
-		Config          struct{ Labels map[string]string }
-		State           struct{ Running bool }
+		Config          struct {
+			Labels map[string]string
+			Env    []string
+		}
+		State struct {
+			Running, StoppedByUser bool
+			Status                 string
+		}
+		HostConfig struct{ RestartPolicy restartPolicy }
 	}
 	if err != nil || json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].ID != raw || strings.TrimPrefix(items[0].Name, "/") != name || items[0].Config.Labels[ownerLabel] != name || items[0].Config.Labels["ai.seenzus.runtime"] != r.bundle {
 		return containerState{}, errors.New("cannot confirm OCI instance ownership")
 	}
-	return containerState{raw, strings.TrimPrefix(items[0].Image, "sha256:"), items[0].State.Running}, nil
+	item := items[0]
+	return containerState{id: raw, image: strings.TrimPrefix(item.Image, "sha256:"), running: item.State.Running,
+		status: item.State.Status, stoppedByUser: item.State.StoppedByUser, policy: item.HostConfig.RestartPolicy, env: item.Config.Env}, nil
 }
 
 func (r *ociRuntime) Running(ctx context.Context) (bool, error) {
@@ -289,36 +314,45 @@ func (r *ociRuntime) Stop(ctx context.Context) error {
 		return err
 	}
 	state, err := r.container(ctx)
-	if err != nil || !state.running {
+	if err != nil || state.id == "" {
 		return err
 	}
-	_, err = r.podman(ctx, "stop", "--time", "30", state.id)
-	return err
+	return r.stopOwned(ctx, state)
+}
+
+// An exited container can still have cleanup waiting to restart it. Podman
+// persists StoppedByUser even on an already-exited container. Recheck that
+// flag and the immutable identity, including after a lost stop receipt.
+func (r *ociRuntime) stopOwned(ctx context.Context, state containerState) error {
+	for attempt := 0; ; attempt++ {
+		_, stopErr := r.podman(ctx, "stop", "--time", "30", state.id)
+		now, err := r.container(ctx)
+		if err != nil {
+			return errors.Join(stopErr, err)
+		}
+		if now.id == "" {
+			return nil
+		}
+		if now.id != state.id || now.image != state.image {
+			return errors.New("engine identity changed during stop")
+		}
+		if now.stopped() {
+			return nil
+		}
+		if attempt != 0 || ctx.Err() != nil {
+			return errors.Join(stopErr, ctx.Err(), errors.New("engine stop or restart cancellation not confirmed"))
+		}
+	}
 }
 
 func (r *ociRuntime) Restart(ctx context.Context) error {
-	if err := r.Preflight(ctx); err != nil {
-		return err
-	}
-	state, err := r.container(ctx)
-	if err != nil {
-		return err
-	}
-	if !state.running {
-		return r.start(ctx)
-	}
-	id, err := r.image(ctx)
-	if err != nil || id != state.image {
-		return errors.New("engine identity changed")
-	}
-	_, err = r.podman(ctx, "restart", "--time", "30", state.id)
-	return err
+	return r.start(ctx, true)
 }
 
 func (r *ociRuntime) Start(ctx context.Context) error {
 	r.client.ServiceMu.Lock()
 	defer r.client.ServiceMu.Unlock()
-	return r.start(ctx)
+	return r.start(ctx, false)
 }
 
 // Core 2026.12.2 treats a first YAML import that differs from stable as a
@@ -331,7 +365,7 @@ func bootstrapNativeHTTP(dir *os.Root, port int) error {
 		return err
 	}
 	defer store.Close()
-	seed := fmt.Sprintf(`{"version":1,"minor_version":1,"key":"http","data":{"server_host":["127.0.0.1"],"server_port":%d}}`, port)
+	seed := httpSeed(port)
 	if err := publishNewConfig(store, "http", seed); !errors.Is(err, os.ErrExist) {
 		return err
 	}
@@ -341,11 +375,11 @@ func bootstrapNativeHTTP(dir *os.Root, port int) error {
 			return nil
 		}
 	}
-	return errors.New("conflicting HTTP store without engine configuration")
+	return errNativeHTTP
 }
 
 // Restart already holds the integration activation lock (ServiceMu).
-func (r *ociRuntime) start(ctx context.Context) error {
+func (r *ociRuntime) start(ctx context.Context, restart bool) error {
 	if err := r.Preflight(ctx); err != nil {
 		return err
 	}
@@ -360,17 +394,35 @@ func (r *ociRuntime) start(ctx context.Context) error {
 	if state.id != "" && state.image != id {
 		return errors.New("retain existing OCI engine until verified rollback is available")
 	}
-	if state.running {
-		return nil
-	}
 	port := strconv.Itoa(r.client.EnginePort)
-	if err = prepareManagedConfig(r.client.Root, func() (string, error) {
+	if state.id != "" {
+		var bindings []string
+		for _, v := range state.env {
+			if strings.HasPrefix(v, "SEENZUS_LOOPBACK_PORT=") {
+				bindings = append(bindings, v)
+			}
+		}
+		if !slices.Equal(bindings, []string{"SEENZUS_LOOPBACK_PORT=" + port}) {
+			return errors.New("existing engine loopback setting differs from the installation")
+		}
+		if !state.running && !state.stopped() {
+			if err := r.stopOwned(ctx, state); err != nil {
+				return err
+			}
+		}
+	}
+	template := func() (string, error) {
 		body, e := r.podman(ctx, "run", "--rm", "--pull=never", "--network", "none", "--user", "1000:1000", "--entrypoint", "cat", id, "/usr/local/share/seenzus-gateway/configuration.yaml")
 		if e != nil || strings.Count(body, "\nhttp:\n") != 1 || !strings.Contains(body, "\nzeroconf:\n") || !strings.Contains(body, "\nssdp:\n") {
 			return "", errors.New("missing discovery-enabled engine template")
 		}
-		return strings.Replace(body, "\nhttp:\n", "\nhttp:\n  server_host: 127.0.0.1\n  server_port: "+port+"\n", 1), nil
-	}, r.client.EnginePort); err != nil {
+		return strings.Replace(strings.TrimSpace(body), "\nhttp:\n", "\nhttp:\n  server_host: 127.0.0.1\n  server_port: "+port+"\n", 1), nil
+	}
+	if state.running {
+		if err := r.checkLiveHTTP(); err != nil {
+			return err
+		}
+	} else if err = prepareManagedConfig(r.client.Root, template, r.client.EnginePort); err != nil {
 		return err
 	}
 	dir, err := r.mountPath()
@@ -381,7 +433,23 @@ func (r *ociRuntime) start(ctx context.Context) error {
 		return errors.New("expected a regular engine configuration")
 	}
 	if state.id != "" {
-		_, err = r.podman(ctx, "start", state.id)
+		if !r.policyOK(state) {
+			if _, err = r.podman(ctx, "update", "--restart=on-failure:3", state.id); err != nil {
+				return err
+			}
+			now, e := r.container(ctx)
+			if e != nil || now.id != state.id || now.image != id || now.running != state.running || !r.policyOK(now) {
+				return errors.Join(e, errors.New("cannot verify engine restart policy update"))
+			}
+		}
+		if state.running {
+			if !restart {
+				return nil
+			}
+			_, err = r.podman(ctx, "restart", "--time", "30", state.id)
+		} else {
+			_, err = r.podman(ctx, "start", state.id)
+		}
 		return r.confirmStart(ctx, state.id, id, err)
 	}
 	name := r.client.Project()
@@ -434,11 +502,11 @@ func (r *ociRuntime) confirmStart(ctx context.Context, cid, image string, launch
 	if err != nil {
 		return errors.Join(launchErr, err)
 	}
-	if launchErr == nil && ctx.Err() == nil && current.id == cid && current.image == image && current.running {
+	if launchErr == nil && ctx.Err() == nil && current.id == cid && current.image == image && current.running && r.policyOK(current) {
 		return nil
 	}
-	if current.running && current.image == image && (cid == "" || cid == current.id) {
-		_, err = r.podman(recoverCtx, "stop", "--time", "30", current.id)
+	if current.id != "" && current.image == image && (cid == "" || cid == current.id) {
+		err = r.stopOwned(recoverCtx, current)
 	}
 	return errors.Join(fmt.Errorf("engine startup was not confirmed for %s", r.client.Project()), launchErr, ctx.Err(), err)
 }
