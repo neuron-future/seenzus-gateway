@@ -2,7 +2,6 @@ package config
 
 import (
 	"crypto/sha256"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -325,16 +324,12 @@ func validateOfflineInstall(root string, info fs.FileInfo, entries []fs.DirEntry
 			owner = len(data) <= 4096 && validOfflineSeed(data)
 			continue
 		}
-		var lan struct {
-			Listen      string `json:"listen"`
-			Certificate string `json:"certificate"`
-			Key         string `json:"key"`
-		}
-		if json.Unmarshal(data, &lan, json.RejectUnknownMembers(true)) != nil || lan.Certificate == lan.Key {
+		lan, err := ParseLANPolicy(data)
+		if err != nil {
 			return invalid
 		}
-		if _, err := LANListen(lan.Listen); err != nil {
-			return invalid
+		if lan.Certificate == "" {
+			continue
 		}
 		for _, path := range []string{lan.Certificate, lan.Key} {
 			if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") ||

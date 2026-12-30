@@ -26,7 +26,7 @@ func TestOwnerLocalRecoveryAndUnbind(t *testing.T) {
 	path := filepath.Join(s.root, "web-lan.json")
 	for _, tc := range []struct{ policy, want string }{
 		{`{"listen":"192.168.1.101:9792","extra":true}`, "invalid_settings"},
-		{`{"listen":"192.168.1.101:9792"}`, "invalid_identity"},
+		{`{"listen":"192.168.1.101:9792","key":"missing"}`, "invalid_settings"},
 	} {
 		if os.WriteFile(path, []byte(tc.policy), 0600) != nil || s.lanListener() != nil || s.dashboardInfo()["lan"] != tc.want {
 			t.Fatal("invalid policy")

@@ -15,18 +15,26 @@ Docker 或 NAS 容器需实际共享宿主网络，且管理员已设置 `SEENZU
 
 首次启动前，在可信安装电脑的交互终端运行 `seenzus-gateway owner-prepare /secure/new-device-01`。参数是受保护父目录下**尚不存在的绝对目录**，Windows 例如 `C:\Provisioning\new-device-01`。命令只在终端显示一次随机确认码，在新目录写入仅含待激活摘要和格式信息的 `local-owner.json`。每台单独生成，确认码由安装方私下交给设备所有者，不进脚本、日志、公共镜像或配置卷。
 
-在可信刷机工位、离线挂载的设备文件系统或 NAS 管理界面，将该文件和下文的 `web-lan.json` 放进这一台设备**全新的空数据根**，按下文预置每台独立的证书与密钥。Linux 系统服务/X2 使用 `/var/lib/seenzus-gateway/`，Compose 使用项目的 `control/`，Unix 目录 0700、文件 0600，归运行账户所有。Windows 使用安装账户独占的目录。不得复制到旧安装、覆盖已有文件或跨设备复用。确认设备首次启动时间可靠、指定接口已就绪。
+在可信刷机工位、离线挂载的设备文件系统或 NAS 管理界面，将该文件和下文的 `web-lan.json` 放进这一台设备**全新的空数据根**，选择自动签发或为每台设备单独预置证书与密钥。Linux 系统服务/X2 使用 `/var/lib/seenzus-gateway/`，Compose 使用项目的 `control/`，Unix 目录 0700、文件 0600，归运行账户所有。Windows 使用安装账户独占的目录。不得复制到旧安装、覆盖已有文件或跨设备复用。确认设备首次启动时间可靠、指定接口已就绪。
 
-Linux 系统服务和 X2 首次离线预置时，根目录和文件由 root 持有。只放本版本生成的原始 `local-owner.json` 和可选的 `web-lan.json`。请按字节复制，勿编辑、重排或转换换行符。旧版测试文件需在可信安装端重新生成并更换确认码。校验和用于发现文件损坏，来源由安装方和离线介质保管流程保障。证书和私钥使用数据根外不同的绝对路径。不要放链接、旧配置或其他文件。仅需添加监听策略时，先完成空目录安装再添加策略。
+Linux 系统服务和 X2 首次离线预置时，根目录和文件由 root 持有。只放本版本生成的原始 `local-owner.json` 和可选的 `web-lan.json`。请按字节复制，勿编辑、重排或转换换行符。旧版测试文件需在可信安装端重新生成并更换确认码。校验和用于发现文件损坏，来源由安装方和离线介质保管流程保障。外部证书和私钥使用数据根外不同的绝对路径。不要放链接、旧配置或其他文件。仅需添加监听策略时，先完成空目录安装再添加策略。
 
 首次初始化启动 24 小时窗口。所有者直接打开可信 HTTPS 地址，使用该码完成下文第 4 步的设密，**无需在设备上执行命令**。重启不续期。过期或遗失后由安装方在可信物理控制台或容器管理终端重新签发短期码。已设密后不能再次认领。
 
 ## 首次访问
 
-默认仅开原有管理入口，通常为 `http://127.0.0.1:9792/`。远端浏览器的回环地址指向浏览器所在电脑。局域网直访需要管理员在网关上启用独立 HTTPS 入口，管理电脑已通过可信渠道安装对应私有 CA。**证书告警时停止，不要提交密码或确认码。** 全新电脑零配置访问和自动受信任域名仍待实现。普通用户无需自行购买域名、改 DNS 或向公共 CA 申请证书。
+默认仅开原有管理入口，通常为 `http://127.0.0.1:9792/`。远端浏览器的回环地址指向浏览器所在电脑。局域网直访需要管理员在网关上启用独立 HTTPS 入口，管理电脑已通过可信渠道安装对应私有 CA。**证书告警时停止，不要提交密码或确认码。** 网关可自动签发证书，首次信任仍需在客户端确认。普通用户无需自行购买域名、改 DNS 或向公共 CA 申请证书。
 
 1. 确认网关安装数据目录与运行账户。个人安装用原系统用户。Linux 系统服务或 X2 用管理员在交互终端设置 `export SEENZUS_GATEWAY_HOME=/var/lib/seenzus-gateway`。Windows 服务用管理员 PowerShell 设置 `$env:SEENZUS_GATEWAY_HOME = Join-Path $env:ProgramFiles 'seenzus-gateway\data'`。不要指向空目录或其他实例。
-2. 只在本机使用可以跳到第 4 步。局域网管理选固定的本机私网接口地址和空闲端口。管理员准备包含该 IP 的 IP SAN、有效期正确的服务器证书链与匹配的 PEM 私钥，限制私钥仅服务账户和管理员可读。把下例按实际情况改写为数据目录根下的 `web-lan.json`，使用绝对路径。证书放数据目录之外。保持原控制监听为回环。
+2. 只在本机使用可以跳到第 4 步。保持原控制监听为回环。局域网管理选本机私网接口地址和空闲端口，将下列两种策略中的一种写入数据根的 `web-lan.json`。为防止其他账户修改策略，Unix 使用运行账户持有的 0600 文件，Windows 使用受限 ACL。
+
+**自动签发**只需指定一个私网 IPv4 和端口。未放置策略文件时保持关闭。
+
+```json
+{"listen":"192.168.1.101:9792"}
+```
+
+**自备证书**支持私网 IPv4 或 IPv6 ULA。提供包含监听 IP 的 IP SAN、有效期正确的服务器证书链与匹配的 PEM 私钥，使用数据根外的不同绝对路径。限制私钥仅服务账户和管理员可读。两个字段必须同时提供。路径缺失、留空或加载失败时，网关会关闭该入口，不会覆盖证书或改用自动签发。
 
 ```json
 {
@@ -36,15 +44,34 @@ Linux 系统服务和 X2 首次离线预置时，根目录和文件由 root 持�
 }
 ```
 
-3. 在获准的维护窗口按原安装模式启动或重启。仅允许可信管理网段通过防火墙访问该端口，不做公网映射。运行 `seenzus-gateway status --target local --json`，核对 `data.dashboard.name`、`local_url`、`lan` 为 `ready` 以及 `lan_url`。在浏览器显式输入完整地址，如 `https://192.168.1.101:9792/`。仅接受准确的私有 IPv4 或 IPv6 ULA（带方括号）及私网客户端，不支持通配地址、域名别名、端口重写或 HTTP 引导。
+3. 在获准的维护窗口按原安装模式启动或重启。仅允许可信管理网段通过防火墙访问该端口，不做公网映射。运行 `seenzus-gateway status --target local --json`，核对 `data.dashboard.name`、`local_url`、`lan` 为 `ready` 以及 `lan_url`。自动签发时先按下节在管理设备上信任根证书。然后在浏览器显式输入完整地址，如 `https://192.168.1.101:9792/`。仅接受准确的私有 IPv4 或 IPv6 ULA（带方括号）及私网客户端，不支持通配地址、域名别名、端口重写或 HTTP 引导。
 4. 有预置码时直接使用。没有预置码时，在已安装的宿主交互终端运行 `seenzus-gateway owner-code`，现场码 5 分钟有效，立即替代旧码。禁止重定向、录屏或转发。核对目标网页的网关名与地址，在“设置本地管理员”或“升级本地登录”中填入一次性确认码，为固定账号 `owner` 设置独立密码。首尾空白以外至少 12 个字符，总长最多 512 个 UTF-8 字节。设密成功即关闭认领并撤销旧网页会话。只读模式不允许设密。
 5. 打开另一个普通标签访问第二台的 `https://192.168.1.102:9792/`，或同一主机另一实例的 `https://192.168.1.101:9793/`，分别登录并核对标题和设备。日常登录只需本地密码。普通会话最长 30 分钟，个人电脑可选“记住当前浏览器”，最长 7 天。退出、超时或相应网关重启后需重新登录。解绑 seenzus 不移除本地账号、设备和集成。断外网后可在局域网登录并读取本地引擎已就绪的设备，依赖云服务的集成可能离线。
+
+### 一次安装根证书
+
+1. 在可信网关终端运行 `seenzus-gateway status --target local --json`。自动签发成功后，`data.dashboard` 中的 `lan_ca_sha256` 是根证书的 SHA-256，`lan_leaf_sha256` 是当前站点证书的 SHA-256。不同网关、不同数据根各有自己的 CA。
+2. 在网关本机打开 `lan_trust_url`（通常为 `http://127.0.0.1:9792/lan-trust`），点击一次下载公开根证书。无屏安装可在网关终端用 `curl --fail --noproxy '*' -o seenzus-gateway-ca.crt http://127.0.0.1:9792/lan-trust/ca.crt`，按实际 `lan_ca_url` 替换地址，Windows 使用 `curl.exe`。仅直连回环开放，只接受 GET。已配置公共或回调代理地址时，这两个链接禁用。不要将回环控制端口映射到局域网。
+3. 通过可信介质将这一份 DER 格式的 `.crt` 交给管理设备。安装前用 Windows 的 `Get-FileHash .\seenzus-gateway-ca.crt -Algorithm SHA256`、macOS 的 `shasum -a 256 seenzus-gateway-ca.crt` 或 Linux 的 `sha256sum seenzus-gateway-ca.crt` 核对全部 64 位十六进制值与**网关终端**显示的根指纹。手机无法查看指纹时先在可信电脑核对，再直接传输。来源不明、指纹不符或只有告警页面提供的指纹时停止。
+4. 仅在可信管理设备安装。浏览器无法代替用户批准系统信任。安装后重新打开准确的 `lan_url`，确认浏览器无告警后再输入确认码或密码。
+
+| 平台 | 核对指纹后的操作 |
+| --- | --- |
+| [macOS](https://support.apple.com/guide/keychain-access/change-the-trust-settings-of-a-certificate-kyca11871/mac) | 双击导入登录钥匙串，在“钥匙串访问”中双击该 CA，展开“信任”，将 SSL 设为“始终信任”，关闭并确认。 |
+| [Windows](https://learn.microsoft.com/en-us/powershell/module/pki/import-certificate) | 双击文件，选择“安装证书” → “当前用户” → “将所有的证书都放入下列存储” → “受信任的根证书颁发机构”，完成并确认。 |
+| [iOS / iPadOS](https://support.apple.com/en-us/102390) | 打开证书并在“设置”中安装已下载的描述文件，再到“通用” → “关于本机” → “证书信任设置”，只为已核对的根启用完全信任。 |
+| [Android](https://support.google.com/pixelphone/answer/2844832) | 在设置中搜索“安装证书”，进入“加密与凭据” → “安装证书” → “CA 证书”，确认锁屏验证并选取文件。厂商菜单有差异，部分应用不接受用户安装的根。 |
+
+**信任范围与轮换**。系统根信任可能影响这台客户端访问的其他 HTTPS 站点。若设备不再使用或怀疑密钥泄露，应在每台客户端移除对应根，暂停 LAN 入口并由管理员恢复或更换身份。不要跳过验证，也不要导入站点证书作为根。根证书不能授予 Owner 权限。
+
+- 每个数据根使用独立的 ECDSA P-256 根（10 年）及站点密钥。站点证书最长 90 天，包含指定 IPv4、`localhost`、`127.0.0.1` 和 `::1`。这些名称不增加监听地址，LAN 仍只接受配置的 IP 来源地址和端口。到期前 30 天内启动或下一次 TLS 握手时自动换发。IP 改变时更新 `listen` 并按原方式重启，同一根会签发新站点证书。不会猜测网卡或自动放宽防火墙。
+- `lan-tls/identity.json` 含两把私钥，仅限本机运行账户及受权管理员，Unix 目录 0700、文件 0600，Windows 使用受限 ACL。仅将整个目录纳入同一实例的受保护离线备份，不进入便携快照。切勿将目录、JSON 或私钥交给浏览器、其他设备或支持人员。只读模式仅复用匹配且有效的身份。根到期或记录损坏时先核对时间、权限及备份，禁止直接清空数据根。计划更换根时在维护窗口停止实例，受限封存旧目录，再启用自动签发，重新核对并更新所有客户端信任。
 
 ### 多实例与容器
 
 每个实例独立初始化，分配不同数据根、安装 ID、回环控制端口、引擎及伴随服务端口。原生进程首次初始化时可用 `SEENZUS_GATEWAY_LISTEN` 指定回环地址和端口。每个 `web-lan.json` 使用各自的外部地址与端口。安装脚本不会自动克隆第二套系统服务。用不同浏览器来源访问各实例，切勿在管理 IP 的其他端口部署不受信任的服务。
 
-Linux 宿主网络的 `deploy/compose.full.yml` 使用各自项目名、`SEENZUS_GATEWAY_DATA_DIR`、`SEENZUS_GATEWAY_CONTROL_PORT` 和 `SEENZUS_GATEWAY_PORT`。将策略放在该项目的 `control/` 下，证书和密钥只读挂载到网关容器内对应路径。用原项目的交互终端运行 `docker compose -f deploy/compose.full.yml exec seenzus-gateway /usr/local/bin/seenzus-gateway owner-code`。桥接容器无法直接绑定宿主 IP 时请保留原管理方式。
+Linux 宿主网络的 `deploy/compose.full.yml` 使用各自项目名、`SEENZUS_GATEWAY_DATA_DIR`、`SEENZUS_GATEWAY_CONTROL_PORT` 和 `SEENZUS_GATEWAY_PORT`。将策略放在该项目的 `control/` 下，自备证书和密钥只读挂载到网关容器内对应路径。用原项目的交互终端运行 `docker compose -f deploy/compose.full.yml exec seenzus-gateway /usr/local/bin/seenzus-gateway owner-code`。桥接容器无法直接绑定宿主 IP 时请保留原管理方式。
 
 ## 存量迁移与恢复
 
@@ -55,12 +82,12 @@ Linux 宿主网络的 `deploy/compose.full.yml` 使用各自项目名、`SEENZUS
 
 ## English quick start and recovery
 
-For a Linux system service or X2, use a root-owned directory (0700) and root-owned files (0600). Before installation, only the original `local-owner.json` generated by this version and an optional `web-lan.json` may be present. Copy the approval byte for byte, including line endings. Regenerate older test seeds and replace their codes. The checksum detects corruption. Use a trusted installer and protected media to establish provenance. Keep the certificate and key outside the data root at distinct absolute paths. Do not include links or old state. To add a LAN policy alone, install into an empty directory first.
+For a Linux system service or X2, use a root-owned directory (0700) and root-owned files (0600). Before installation, only the original `local-owner.json` generated by this version and an optional `web-lan.json` may be present. Copy the approval byte for byte, including line endings. Regenerate older test seeds and replace their codes. The checksum detects corruption. Use a trusted installer and protected media to establish provenance. Keep any externally supplied certificate and key outside the data root at distinct absolute paths. Do not include links or old state. To add a LAN policy alone, install into an empty directory first.
 
-For a new headless unit, run `seenzus-gateway owner-prepare /secure/new-device-01` on a trusted installation computer before first boot. Use a new absolute directory per device. Deliver the displayed one-time code privately. Offline, place the generated `local-owner.json` and the LAN policy in the device’s empty data root, with the certificate and private key at their configured paths. Protect files with mode 0600 and the directory with 0700 or equivalent ACLs. Never clone a seed or overwrite an installation. The code is valid for 24 hours from first initialization. Enter it directly on the trusted HTTPS page in step 3 instead of running a host command. No SSH is needed.
+For a new headless unit, run `seenzus-gateway owner-prepare /secure/new-device-01` on a trusted installation computer before first boot. Use a new absolute directory per device. Deliver the displayed one-time code privately. Offline, place the generated `local-owner.json` and the LAN policy in the device’s empty data root, with external files only if configured. Protect files with mode 0600 and the directory with 0700 or equivalent ACLs. Never clone a seed or overwrite an installation. The code is valid for 24 hours from first initialization. Enter it directly on the trusted HTTPS page in step 3 instead of running a host command. No SSH is needed.
 
 1. Keep the original control socket on loopback. Use the installed account and data root. Linux system services and X2 use `/var/lib/seenzus-gateway`, Windows services use `%ProgramFiles%\seenzus-gateway\data`. Set `SEENZUS_GATEWAY_HOME` accordingly. Before upgrading an existing installation, verify a restricted full backup, keep the same root and follow the [installation guide](INSTALL.md).
-2. LAN access is opt-in. Place the JSON example above in `web-lan.json` in the data root. Specify one fixed private interface IP and port, an absolute server chain path and a protected matching key path. The certificate must cover the IP as an IP SAN and the browser must already trust the issuer. Restrict the firewall to management clients. Restart after changes. Run `seenzus-gateway status --target local --json` and verify `data.dashboard`. Open the exact HTTPS URL. Stop on any certificate warning. Automatic trusted domains and zero-configuration access from a fresh browser remain pending.
+2. LAN access is opt-in. For automatic issuance put `{"listen":"192.168.1.101:9792"}` in `web-lan.json` using the host's actual private IPv4. Alternatively supply both external paths as above. Restrict the firewall and restart. Check `data.dashboard` in `seenzus-gateway status --target local --json`. For automatic TLS open `lan_trust_url` directly on the host, download the DER CA certificate and compare its SHA-256 against `lan_ca_sha256` on the trusted console. Transfer only the public certificate. Use the platform guides above to trust it on management clients. Check the exact `lan_url` and stop on any warning. The 90-day leaf renews under the same CA within 30 days of expiry. Update the address and restart after IP changes. Keep `lan-tls/` private in protected host backups. Remove trust on retirement or compromise.
 3. In the trusted installer, host or container terminal run `seenzus-gateway owner-code` after initialization. For SSH-only legacy hosts use the existing administrator channel once. Refresh the dashboard and use the five-minute single-use code to set the `owner` password (at least 12 characters after trimming, at most 512 bytes total). Keep the code private. A replacement invalidates the previous code. Enrollment preserves the installation ID, permissions, integrations, devices and cloud binding. Verify them and sign in again. No cloud account or SSH is needed for subsequent local sign-in.
 4. Use separate data roots and ports for each instance. Check the name and address in each tab. Sessions last up to 30 minutes or seven days with “Remember this browser”. Sign out on shared computers. A daemon restart requires a fresh login on that gateway. Local devices remain available without internet once the local engine is ready. Cloud-only integrations can be unavailable.
 5. Check the interface and port, certificate, system clock and permissions if the LAN endpoint is unavailable. Wait a minute after repeated failures. For a failed migration try signing in first, then request another code only if enrollment is incomplete. Codes cannot reset an existing password. Keep `local-owner.json` and `web-lan.json` in a protected whole-host backup outside portable snapshots. Use the original host administrator's `seenzus-gateway ui` link for recovery. To roll back, stop this instance, put the LAN policy aside, verify local control and follow the data-preserving package rollback procedure. Never purge data or re-pair as a login fix.

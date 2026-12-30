@@ -39,6 +39,7 @@ type Server struct {
 	root, templates, listen string
 	publicURL, callbackURL  string
 	lanOrigin, lanState     string
+	lanTLS                  *localIdentity
 	instance                atomic.Value // install ID, also read by concurrent icon requests
 	ownerLimiter            ownerLimiter
 	allowDestructive        bool

@@ -20,6 +20,8 @@ The daemon creates independent administrator and read-only bearer credentials in
 
 The [private HTTPS dashboard](LAN_LOGIN.md) runs alongside a loopback control listener. Check `data.dashboard` in local status. The configured IP and port determine the accepted Host and HTTPS origin. The listener excludes CLI bearer endpoints, token login, tickets and loopback bootstrap. Its JSON POST endpoints `/api/web/owner-state`, `/api/web/owner-setup` and `/api/web/owner-login` require a matching Origin and `X-seenzus-gateway-Web: 1`. A host-approved setup establishes the fixed local account. Both login and setup return a session proof. The browser must present that origin-specific proof alongside the instance cookie. Cookies alone cannot isolate ports on the same host.
 
+With automatic LAN certificates, `data.dashboard.lan_ca_sha256` and `lan_leaf_sha256` are uppercase SHA-256 digests of the DER certificates. On a direct loopback control socket with no configured public or callback proxy, `lan_trust_url` points to `GET /lan-trust` and `lan_ca_url` to `GET /lan-trust/ca.crt`. These read-only resources require no login and issue no session. The download contains only the public root certificate. Compare it against the trusted host terminal before installation. Neither route is available on the LAN listener or for an externally supplied identity.
+
 ## Host-only lifecycle
 
 For a new headless gateway, `owner-prepare <new-absolute-directory>` runs in the trusted installation computer's terminal before boot. Transfer the generated approval file offline to one new data root. The device starts a 24-hour window at first initialization. Neither preparation nor code issuance is exposed over the network.
