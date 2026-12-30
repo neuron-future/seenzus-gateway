@@ -159,7 +159,7 @@ func TestRemoteXiaomiProgress(t *testing.T) {
 				case "integration/search":
 					return []object{{"domain": "xiaomi_home", "source": "community"}}, nil
 				case "integration/connect":
-					return flow.Run(ctx, client, action, args)
+					return flow.RunWithPackageCheck(ctx, client, action, args, verifiedFixture)
 				}
 				t.Error("unexpected request", group, action)
 				return nil, invalid()

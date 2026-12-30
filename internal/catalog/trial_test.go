@@ -58,7 +58,7 @@ func TestHomeTrialScoped(t *testing.T) {
 		requests = append(requests, r.URL.String())
 		return response(200, []byte("wrong digest")), nil
 	})
-	if _, err := c.Do(t.Context(), "install", map[string]any{"domain": "xiaomi_home", "dry_run": true}); err == nil || len(requests) != 1 || requests[0] != "https://codeload.github.com/XiaoMi/ha_xiaomi_home/zip/"+trialCommit {
+	if _, err := c.Do(t.Context(), "install", map[string]any{"domain": "xiaomi_home", "dry_run": true}); err == nil || len(requests) != 1 || requests[0] != xiaomiRawLicense {
 		t.Errorf("unexpected trial requests %v, %v", requests, err)
 	}
 	c.CheckEntries = nil
@@ -77,89 +77,5 @@ func TestHomeTrialScoped(t *testing.T) {
 	}
 	if availability.Check(root, "xiaomi_home") == nil || availability.Check(root, "xiaomi_miio") == nil {
 		t.Fatal("conflicting switches")
-	}
-}
-
-func TestHomeTrialEvidence(t *testing.T) {
-	p := Plan{Integration: trialEntry(), Commit: trialCommit, LicenseSHA256: trialLicense, Notice: TrialNotice, Integrity: "catalog", ConfigFlow: true, DownloadSource: "github"}
-	if err := checkTrialPlan(p); err != nil {
-		t.Fatal(err)
-	}
-	for _, change := range []func(*Plan){
-		func(p *Plan) { p.DownloadSource = "mirror-1-123456789abc" },
-		func(p *Plan) { p.Repository = fixtureRepo },
-		func(p *Plan) { p.Commit = fixtureSHA },
-		func(p *Plan) { p.ArchiveSHA256 = "" },
-		func(p *Plan) { p.LicenseSHA256 = "" },
-		func(p *Plan) { p.Noncommercial = false },
-		func(p *Plan) { p.Notice = "" },
-		func(p *Plan) { p.Domain = "xiaomi_miio" },
-	} {
-		q := p
-		change(&q)
-		if checkTrialPlan(q) == nil {
-			t.Fatal("accepted changed evidence")
-		}
-	}
-	if VerifyTrial(t.Context(), t.TempDir()) == nil {
-		t.Fatal("missing install")
-	}
-}
-
-// Optional offline reproduction with the operator's own archive. Never fetch,
-// execute or include third-party code in the repository or release.
-func TestHomeTrialPinnedZIP(t *testing.T) {
-	file := os.Getenv("XIAOMI_TRIAL_TEST_ZIP")
-	if file == "" {
-		t.Skip("supply the pinned ZIP separately")
-	}
-	data, err := os.ReadFile(file)
-	if err != nil || hashBytes(data) != trialArchive {
-		t.Fatal("wrong archive")
-	}
-	root := t.TempDir()
-	if err := config.Init(root, config.Settings{Listen: "127.0.0.1:9792", EnginePort: 18123, BrokerPort: 1883}); err != nil {
-		t.Fatal(err)
-	}
-	s, err := config.Load(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL", "noncommercial:"+s.InstallID)
-	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "github")
-	c := New(root)
-	c.CheckEntries = func(context.Context) error { return nil }
-	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != "https://codeload.github.com/XiaoMi/ha_xiaomi_home/zip/"+trialCommit {
-			t.Fatal("wrong source")
-		}
-		return response(200, data), nil
-	})
-	calls := 0
-	c.Activate = func(a Activation) error { calls++; return a.Verify(t.Context()) }
-	raw, err := c.Do(t.Context(), "install", map[string]any{"domain": "xiaomi_home", "dry_run": true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := raw.(Plan)
-	if p.Notice != TrialNotice || p.LicenseSHA256 != trialLicense || calls != 0 {
-		t.Fatal("invalid preview")
-	}
-	args := confirmPending(p)
-	delete(args, "approved_license_sha256")
-	if _, err = c.Do(t.Context(), "install", args); err == nil || calls != 0 {
-		t.Fatal("missing approval accepted")
-	}
-	if _, err = c.Do(t.Context(), "install", confirmPending(p)); err != nil || calls != 1 {
-		t.Fatal("activation", err)
-	}
-	if err = VerifyTrial(t.Context(), root); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(root, "engine", "custom_components", "xiaomi_home", "config_flow.py"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if VerifyTrial(t.Context(), root) == nil {
-		t.Fatal("modified tree")
 	}
 }

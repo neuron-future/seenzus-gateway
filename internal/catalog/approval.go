@@ -263,8 +263,8 @@ func (c *Catalog) pendingApproval(ctx context.Context, dir *os.Root, p *Plan, en
 	if a, err := readReceipt(private, p.Domain); !errors.Is(err, os.ErrNotExist) {
 		return a, err
 	}
-	if availability.TrialRequested() && p.Domain == availability.TrialDomain {
-		// A legacy ZIP cannot attest to the trial license confirmation.
+	if p.Domain == availability.XiaomiHome {
+		// A legacy ZIP cannot attest to Xiaomi Home license confirmation.
 		return approval{}, changedTree
 	}
 	if entry.Repository != p.Repository || entry.Version != p.Commit || entry.ArchiveSHA256 == "" {

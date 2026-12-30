@@ -14,7 +14,7 @@ import (
 // Code identifies the refusal in every client envelope.
 const Code = "integration_unavailable"
 
-const TrialDomain = "xiaomi_home"
+const XiaomiHome = "xiaomi_home"
 
 // A trial binary is scoped to one operator-selected installation. Never
 // combine this mode with the legacy all-domains override.
@@ -28,14 +28,6 @@ func trialAllowed(root string) bool {
 	s, err := config.Load(root)
 	return err == nil && !s.OfferDeferred && installID.MatchString(s.InstallID) &&
 		os.Getenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL") == "noncommercial:"+s.InstallID
-}
-
-// deferred lists integrations whose upstream license terms are not yet
-// confirmed, or that sign in to the same vendor account. Local-only
-// integrations of that vendor are not listed.
-var deferred = map[string]bool{
-	"xiaomi_home": true,
-	"xiaomi_miio": true,
 }
 
 // Names a user or an agent may search for. Spacing and punctuation are ignored.
@@ -56,14 +48,15 @@ func settings(root string) config.Settings {
 
 // HiddenDomains never treats legacy settings as permission to add accounts.
 func HiddenDomains(root string) map[string]bool {
-	if TrialRequested() {
-		if !trialAllowed(root) {
-			return deferred
+	hidden := map[string]bool{"xiaomi_miio": true}
+	if trialBuild {
+		// A scoped build must never inherit the standard edition's default.
+		synthetic := !TrialRequested() && fixture.SyntheticRoot != nil && fixture.SyntheticRoot(root)
+		if !synthetic && !trialAllowed(root) {
+			hidden[XiaomiHome] = true
 		}
-	} else if fixture.SyntheticRoot == nil || !fixture.SyntheticRoot(root) {
-		return deferred
 	}
-	return map[string]bool{"xiaomi_miio": true}
+	return hidden
 }
 
 // Target resolves aliases for new installations and connections only.
@@ -97,7 +90,7 @@ func Search(root, query string) error {
 			if strings.Contains(text, "miio") {
 				return Check(root, "xiaomi_miio")
 			}
-			return Check(root, TrialDomain)
+			return Check(root, XiaomiHome)
 		}
 	}
 	return nil

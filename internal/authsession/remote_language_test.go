@@ -199,7 +199,7 @@ func TestRemoteXiaomiLanguageAndFold(t *testing.T) {
 					}
 					return object{"installed": true}, nil
 				case "integration/connect":
-					return flow.Run(ctx, client, action, args)
+					return flow.RunWithPackageCheck(ctx, client, action, args, verifiedFixture)
 				}
 				t.Error("unexpected call", group, action)
 				return nil, invalid()

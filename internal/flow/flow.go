@@ -164,9 +164,9 @@ func Run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	return run(ctx, c, action, args, false, nil)
 }
 
-// RunWithTrialCheck keeps the catalog dependency outside flow (catalog
+// RunWithPackageCheck keeps the catalog dependency outside flow (catalog
 // itself uses the companion service package, which depends on flow).
-func RunWithTrialCheck(ctx context.Context, c *engine.Client, action string, args map[string]any, verify func(context.Context, string) error) (any, error) {
+func RunWithPackageCheck(ctx context.Context, c *engine.Client, action string, args map[string]any, verify func(context.Context, string) error) (any, error) {
 	return run(ctx, c, action, args, false, verify)
 }
 
@@ -177,7 +177,7 @@ func CheckTrialEntries(ctx context.Context, c *engine.Client) error {
 	}
 	for _, r := range rows {
 		switch str(r, "domain") {
-		case "", availability.TrialDomain, "xiaomi_miio":
+		case "", availability.XiaomiHome, "xiaomi_miio":
 			return config.NewError(2, availability.Code, "Internal trial requires a clean gateway with no Xiaomi accounts.")
 		}
 	}
@@ -325,9 +325,9 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		if err := availability.Check(c.Root, domain); err != nil {
 			return nil, err
 		}
-		if availability.TrialRequested() && domain == availability.TrialDomain {
+		if domain == availability.XiaomiHome {
 			if verify == nil {
-				return nil, required("Missing internal trial package verification")
+				return nil, required("Missing Xiaomi Home package verification")
 			}
 			if err := verify(ctx, c.Root); err != nil {
 				return nil, err
@@ -338,7 +338,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 		if !domainID.MatchString(domain) {
 			return nil, required("Supply a valid integration domain")
 		}
-		if availability.TrialRequested() && domain == availability.TrialDomain && !saved.Completed {
+		if availability.TrialRequested() && domain == availability.XiaomiHome && !saved.Completed {
 			if err := CheckTrialEntries(ctx, c); err != nil {
 				return nil, err
 			}
@@ -363,7 +363,7 @@ func run(ctx context.Context, c *engine.Client, action string, args map[string]a
 	}
 	// Also guard a saved flow resumed by ID after another account appeared.
 	// Read-only completion polls may see their own new entry.
-	if action == "connect" && availability.TrialRequested() && domain == availability.TrialDomain && !IsProgressCheck(ctx) {
+	if action == "connect" && availability.TrialRequested() && domain == availability.XiaomiHome && !IsProgressCheck(ctx) {
 		if err := CheckTrialEntries(ctx, c); err != nil {
 			return nil, err
 		}

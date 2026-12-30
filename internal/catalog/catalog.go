@@ -100,8 +100,12 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 	case "search":
 		result := []Integration{}
 		query := strings.ToLower(strings.TrimSpace(arg(args, "query")))
-		if availability.TrialRequested() && (query == "米家" || query == "小米" || query == "mijia" || query == "mihome") {
-			query = availability.TrialDomain
+		switch query {
+		case "米家", "小米", "mijia", "mi home", "mihome", "xiaomi home":
+			query = availability.XiaomiHome
+		}
+		if _, ok := community[query]; query == availability.XiaomiHome && !ok {
+			return nil, invalid("conflicting Xiaomi Home catalog entry")
 		}
 		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
@@ -188,11 +192,8 @@ func validVersion(s string) bool {
 
 func (c *Catalog) community() (map[string]Integration, error) {
 	items := map[string]Integration{
-		"midea_auto_cloud": {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: MideaRepository, Version: MideaCommit, ArchiveSHA256: MideaArchiveSHA256, License: "Apache-2.0", Noncommercial: false},
-		"xiaomi_home":      {Domain: "xiaomi_home", Name: "Xiaomi Home", Source: "community", Repository: "https://github.com/XiaoMi/ha_xiaomi_home", Version: "HEAD", License: "Upstream Xiaomi license", Noncommercial: true},
-	}
-	if availability.TrialRequested() {
-		items[availability.TrialDomain] = trialEntry()
+		"midea_auto_cloud":      {Domain: "midea_auto_cloud", Name: "Midea Auto Cloud", Source: "community", Repository: MideaRepository, Version: MideaCommit, ArchiveSHA256: MideaArchiveSHA256, License: "Apache-2.0", Noncommercial: false},
+		availability.XiaomiHome: xiaomiEntry(),
 	}
 	f, err := os.Open(filepath.Join(c.root, "catalog.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -237,15 +238,13 @@ func (c *Catalog) community() (map[string]Integration, error) {
 		if item.Name == "" {
 			item.Name = item.Domain
 		}
-		if item.Domain == "xiaomi_home" {
-			if availability.TrialRequested() {
-				pin := trialEntry()
-				if item.Repository != pin.Repository || item.Version != pin.Version || item.ArchiveSHA256 != pin.ArchiveSHA256 {
-					return nil, invalid("conflicting internal trial catalog entry")
-				}
-				continue
+		if item.Domain == availability.XiaomiHome {
+			pin := xiaomiEntry()
+			if item.Repository != pin.Repository || item.Version != pin.Version || item.ArchiveSHA256 != pin.ArchiveSHA256 {
+				// A legacy override disables only Xiaomi Home, not the rest of the catalog.
+				delete(items, item.Domain)
 			}
-			item.Noncommercial = true
+			continue // Operator metadata must not replace the license or restrictions.
 		}
 		items[item.Domain] = item
 	}
@@ -291,26 +290,29 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 		return nil, invalid("choose an installable integration domain")
 	}
 	entry, found := community[domain]
-	trial := availability.TrialRequested() && domain == availability.TrialDomain
-	if trial {
+	xiaomi := domain == availability.XiaomiHome
+	if xiaomi {
+		if !found {
+			return nil, invalid("conflicting Xiaomi Home catalog entry")
+		}
 		if args["dry_run"] != true && c.Activate == nil {
-			return nil, invalid("internal trial requires managed activation")
+			return nil, invalid("Xiaomi Home requires managed activation")
 		}
 		for _, key := range []string{"ref", "version", "commit"} {
-			if raw := arg(args, key); raw != "" && raw != trialCommit {
-				return nil, invalid("trial commit mismatch")
+			if raw := arg(args, key); raw != "" && raw != xiaomiCommit {
+				return nil, invalid("Xiaomi Home commit mismatch")
 			}
 		}
 		for _, key := range []string{"repository", "repo"} {
-			if raw := arg(args, key); raw != "" && raw != trialEntry().Repository {
-				return nil, invalid("trial repository mismatch")
+			if raw := arg(args, key); raw != "" && raw != xiaomiEntry().Repository {
+				return nil, invalid("Xiaomi Home repository mismatch")
 			}
 		}
 	}
 	if !found {
 		entry = Integration{Domain: domain, Name: domain, Source: "community"}
 	}
-	if trial && c.CheckEntries == nil {
+	if xiaomi && availability.TrialRequested() && c.CheckEntries == nil {
 		return nil, invalid("missing internal trial entry check")
 	}
 	if err := c.checkEntries(ctx); err != nil {
@@ -322,15 +324,15 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	}
 	if pendingPlan != nil {
 		defer dir.Close()
-		if trial && checkTrialPlan(*pendingPlan) != nil {
+		if xiaomi && checkXiaomiPlan(*pendingPlan) != nil {
 			return nil, changedTree
 		}
 		return c.resume(ctx, dir, *pendingPlan, entry, args)
 	}
 	if dir != nil {
 		dir.Close()
-		if trial {
-			if err := VerifyTrial(ctx, c.root); err != nil {
+		if xiaomi {
+			if err := VerifyXiaomiHome(ctx, c.root); err != nil {
 				return nil, err
 			}
 		}
@@ -370,7 +372,16 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 		return nil, config.NewError(3, "confirmation_required", "Preview and confirm the commit, license and archive digests.")
 	}
 	sources := []archiveSource{githubSource()}
-	if !trial {
+	if xiaomi {
+		// Only the license is fetched on preview. Reject stale approvals
+		// before requesting any component bytes, including from GitHub.
+		if dry {
+			return c.previewXiaomi(ctx)
+		}
+		if arg(args, "approved_commit") != xiaomiCommit || arg(args, "approved_license_sha256") != xiaomiLicense || approved != xiaomiArchive {
+			return nil, config.NewError(3, "approval_changed", "Review the pinned Xiaomi Home commit, license and archive again.")
+		}
+	} else {
 		sources, err = archiveSources(entry.ArchiveSHA256 != "")
 		if err != nil {
 			return nil, err

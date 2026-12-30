@@ -150,9 +150,9 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 	if plan.Noncommercial {
 		plan.Notice = NoncommercialNotice
 	}
-	if availability.TrialRequested() && plan.Domain == availability.TrialDomain {
-		plan.Notice = TrialNotice
-		if err := checkTrialPlan(plan); err != nil {
+	if plan.Domain == availability.XiaomiHome {
+		plan.Notice = xiaomiNotice()
+		if err := checkXiaomiPlan(plan); err != nil {
 			return nil, err
 		}
 	}
@@ -191,6 +191,11 @@ func (c *Catalog) download(ctx context.Context, sources []archiveSource, repo st
 		old, err := readRecord(existing, plan.Domain)
 		if err == nil && old.Repository == plan.Repository && old.Commit == commit && old.LicenseSHA256 == plan.LicenseSHA256 &&
 			(old.ArchiveSHA256 == plan.ArchiveSHA256 || (old.ArchiveSHA256 == "" && plan.Integrity == "github-preview")) {
+			if plan.Domain == availability.XiaomiHome {
+				if checkXiaomiPlan(old) != nil || c.verifyXiaomiTree(ctx, existing, old) != nil {
+					return nil, changedTree
+				}
+			}
 			return old, nil
 		}
 		return nil, errors.New("integration destination already exists with different or unmanaged contents")

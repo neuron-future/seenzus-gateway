@@ -383,7 +383,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 				if err != nil {
 					return nil, err
 				}
-				if domain == availability.TrialDomain && availability.TrialRequested() {
+				if domain == availability.XiaomiHome && availability.TrialRequested() {
 					c.CheckEntries = func(ctx context.Context) error { return flow.CheckTrialEntries(ctx, s.client) }
 				}
 			}
@@ -395,7 +395,7 @@ func (s *Server) dispatch(ctx context.Context, cmd control.Command, args map[str
 			}
 			return c.Do(ctx, cmd.Action, args)
 		}
-		return flow.RunWithTrialCheck(ctx, s.client, cmd.Action, args, catalog.VerifyTrial)
+		return flow.RunWithPackageCheck(ctx, s.client, cmd.Action, args, catalog.VerifyXiaomiHome)
 	case "device":
 		return s.pool.Do(ctx, cmd.Action, args)
 	case "service":

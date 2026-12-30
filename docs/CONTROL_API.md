@@ -208,6 +208,8 @@ Connecting seenzus is optional. If the pool was empty before setup, the first se
 
 A release can hold back integrations. Search leaves them out. A query that names one returns the error code `integration_unavailable`, or `warnings` (MCP `note`) next to the remaining matches. Connecting or installing one returns the same code with HTTP 400 and CLI exit code 2. Existing entries still list, control, reauthorize and remove as before. The legacy `offer_deferred_integrations` setting cannot enable new connections. Setting it to true also disables the scoped Xiaomi Home trial. No API, browser, MCP or remote call can change this setting, and restoring a backup keeps the current value. See `internal/availability` for the list.
 
+The standard build offers `xiaomi_home` independently of `xiaomi_miio`, which remains deferred. For Xiaomi Home, a fresh preview retrieves only the pinned license from GitHub. The preview reports the expected catalog digest and source. The managed gateway fetches the archive after explicit approval, verifies it and checks the installed tree against its approval receipt on each new connection. The separate trial build still requires its installation-specific opt-in.
+
 ### Login with a callback
 
 The login card lets the user select a region and review the pinned installation license on first install. Once accepted, seenzus-gateway supplies the validated language, redirect and network defaults. After login, the initiating Agent receives household choices with their device counts. The browser can close as soon as the handoff appears.

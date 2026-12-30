@@ -201,4 +201,4 @@ Neither command enables new connections by itself. Follow docs/X2_TRIAL.md.
 Only after explicit noncommercial approval, on the dedicated fresh instance,
 set SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL to noncommercial:<install_id> at runtime.
 Leave offer_deferred_integrations off. Never bake this value into an image.
-The public build and xiaomi_miio remain closed to new connections.
+The standard build offers Xiaomi Home after license approval. Both builds keep xiaomi_miio closed to new connections.

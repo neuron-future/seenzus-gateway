@@ -102,7 +102,7 @@ func testDelivered(t *testing.T, paste bool) {
 			}
 			return []object{}, nil
 		}
-		return flow.Run(ctx, engineClient, a, data)
+		return flow.RunWithPackageCheck(ctx, engineClient, a, data, verifiedFixture)
 	}), &gate)
 	defer m.Close()
 	var relay *httptest.Server
