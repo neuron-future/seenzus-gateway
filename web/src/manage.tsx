@@ -310,6 +310,20 @@ export function AccessPanel({
     [busy, setBusy] = useState(false);
   const address = location.origin + "/mcp";
   const bridgeID = connector?.bridge_id, bindingID = connector?.binding_id;
+  const showStandalone = admin && connector?.can_dismiss && !connector.bound && !pairing;
+  const independent = connector?.setup_choice === "independent";
+  async function chooseStandalone() {
+    setBusy(true);
+    setError("");
+    try {
+      await command("connector", "dismiss", {});
+      refresh();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function unbind(bridge_id: string, binding_id: string, force = false) {
     const result = await command<{ local_only?: boolean }>("connector", "unbind", {
       kind: "seenzus",
@@ -381,7 +395,7 @@ export function AccessPanel({
         </div>
         {localOnly && !connector?.bound && <Notice text={faultMessage("cloud_not_synced")} />}
         {connector?.unbind_state && <Notice text={faultMessage(connector.unbind_state)} />}
-        {connector && <div class="pad line">
+        {connector && <div class="pad line connector-row">
           <div class="stack">
             <strong>
               {connector.bound
@@ -391,6 +405,9 @@ export function AccessPanel({
             <small>
               {connector.bound ? tr("桥接 ID · ", "Bridge ID · ") + connector.bridge_id : connector.pending_commit ? tr("正在等待 seenzus 确认", "Waiting for seenzus to confirm") : tr("可选，用于远程控制、自动化和成员共享", "Optional. For control while away, automations and sharing with members")}
             </small>
+            {showStandalone && independent && (
+              <small>{tr("已选择独立使用 Gateway，仍可随时连接 seenzus。", "Using Gateway independently. You can still connect seenzus later.")}</small>
+            )}
             {connector.bound && (
               <small>
                 {connector.source_name && connector.source_name + " · "}
@@ -431,36 +448,23 @@ export function AccessPanel({
                 {tr("解除绑定", "Unpair")}
               </button>
             ) : (
-              <button
-                class="primary"
-                onClick={() => setPairing((v) => !v)}
-                aria-expanded={pairing}
-              >
-                {pairing ? tr("收起配对", "Hide pairing") : tr("连接 seenzus", "Connect seenzus")}{" "}
-                <ChevronRight size={14} />
-              </button>
+              <div class="actions end">
+                {showStandalone && !independent && (
+                  <button class="btn" disabled={busy} onClick={chooseStandalone}>
+                    {tr("独立使用 Gateway", "Use Gateway standalone")}
+                  </button>
+                )}
+                <button
+                  class="primary"
+                  onClick={() => setPairing((v) => !v)}
+                  aria-expanded={pairing}
+                >
+                  {pairing ? tr("收起配对", "Hide pairing") : tr("连接 seenzus", "Connect seenzus")}{" "}
+                  <ChevronRight size={14} />
+                </button>
+              </div>
             ))}
         </div>}
-        {admin && connector?.can_dismiss && !connector.bound && !pairing && (
-          connector.setup_choice === "independent" ? (
-            <p>{tr("已选择独立使用 Gateway，仍可随时连接 seenzus。", "Using Gateway independently. You can still connect seenzus later.")}</p>
-          ) : (
-            <button class="btn" disabled={busy} onClick={async () => {
-              setBusy(true);
-              setError("");
-              try {
-                await command("connector", "dismiss", {});
-                refresh();
-              } catch (e) {
-                setError(message(e));
-              } finally {
-                setBusy(false);
-              }
-            }}>
-              {tr("独立使用 Gateway", "Use Gateway independently")}
-            </button>
-          )
-        )}
         {connector && pairing && !connector.bound && admin && (
           <PairPanel
             machineName={connector.machine_name}

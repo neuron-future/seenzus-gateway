@@ -396,6 +396,22 @@ select,
 .pair-machine input {
   max-width: 320px;
 }
+.connector-row {
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.connector-row > .stack {
+  flex: 1 1 16rem;
+  overflow-wrap: anywhere;
+}
+.connector-row > .actions {
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+.connector-row > .actions > button {
+  flex-grow: 1;
+  white-space: normal;
+}
 .relay-setup {
   display: grid;
   gap: 9px;
