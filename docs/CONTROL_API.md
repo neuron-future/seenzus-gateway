@@ -129,7 +129,7 @@ For example, `climate.set_temperature` accepts `{"temperature":17,"hvac_mode":"c
 
 ### MCP and browser authorization
 
-`seenzus-gateway mcp serve` uses newline-delimited JSON-RPC over stdio. The same tools are available at the daemon's authenticated `/mcp` endpoint. Use `seenzus-gateway mcp config --client codex --transport stdio` or the [agent guide](../SKILL.md) for client setup. Backup restore is available to an operator in the CLI and dashboard.
+`seenzus-gateway mcp serve` uses newline-delimited JSON-RPC over stdio. The same tools are available at the daemon's authenticated `/mcp` endpoint. The dashboard offers `seenzus-gateway mcp config --client codex --target local` in both **Add via agent** and **MCP setup**. Run it on the gateway host to generate local stdio settings for configuration, device setup and control. Append `--read-only` for observation. See the [agent guide](../SKILL.md) for other clients. Backup restore is available to an operator in the CLI and dashboard.
 
 | Access | MCP tools |
 | --- | --- |

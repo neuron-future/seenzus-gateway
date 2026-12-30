@@ -58,7 +58,7 @@ Use the installed host terminal for one-time approval. See [LAN dashboard sign-i
 
 **有写权限的 AI 可以执行开锁、打开燃气设备、调节加热器和报警撤防等操作。** 网关对所有调用者统一检查写权限。MCP 不接收设备 PIN。触发桥接器场景时，网关只核验场景实体，不核验桥接器内部的成员。设备命名、类型和同设备的其他实体不提供额外保护。
 
-仅需查看时，使用 `--read-only` 或仪表盘签发的只读令牌。只向可信账户授予写权限，同时限制谁能读取本机管理员凭据。详见[设备控制权限](ARCHITECTURE.md#设备控制权限)。
+管理员可在仪表盘的「通过 Agent 添加」或「MCP 接入 → 客户端配置」直接复制 `seenzus-gateway mcp config --client codex --target local`。在网关所在的电脑上运行，生成的本机配置默认允许 Agent 配置网关、接入和控制设备。仅需查看时，在命令末尾追加 `--read-only`，或使用仪表盘签发的只读令牌。只向可信账户授予写权限，同时限制谁能读取本机管理员凭据。详见[设备控制权限](ARCHITECTURE.md#设备控制权限)。
 
 ## 从发布包安装
 

@@ -69,10 +69,12 @@ export function Dashboard({
     [commandError, setCommandError] = useState(""),
     [removal, setRemoval] = useState<{ removal_sync?: string; removal_reason?: string }>(),
     [busy, setBusy] = useState(false),
-    [add, setAdd] = useState(false),
+    [agentGuideOpen, setAgentGuideOpen] = useState(false),
     [confirm, setConfirm] = useState<Confirmation | null>(null),
     [revision, setRevision] = useState(0),
     [tick, setTick] = useState(0);
+  const openAgentGuide = () => setAgentGuideOpen(true),
+    closeAgentGuide = () => setAgentGuideOpen(false);
   const advance = () => setRevision((n) => n + 1),
     refresh = () => setTick((n) => n + 1);
   const admin = scope === "admin",
@@ -310,7 +312,7 @@ export function Dashboard({
                   class="icon-btn"
                   aria-label={tr("通过 Agent 添加", "Add via agent")}
                   title={tr("通过 Agent 添加", "Add via agent")}
-                  onClick={() => setAdd(true)}
+                  onClick={openAgentGuide}
                 >
                   <Plus size={15} />
                 </button>
@@ -374,7 +376,7 @@ export function Dashboard({
               </p>
             )}
             {admin && (
-              <button class="add-btn" onClick={() => setAdd(true)}>
+              <button class="add-btn" onClick={openAgentGuide}>
                 <Plus size={14} />
                 {tr("通过 Agent 添加", "Add via agent")}
               </button>
@@ -540,11 +542,11 @@ export function Dashboard({
           )}
         </main>
       </div>
-      {add && (
+      {admin && agentGuideOpen && (
         <AgentGuide
-          close={() => setAdd(false)}
+          close={closeAgentGuide}
           access={() => {
-            setAdd(false);
+            closeAgentGuide();
             select("access");
             requestAnimationFrame(() =>
               document

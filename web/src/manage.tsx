@@ -124,6 +124,22 @@ export function Confirm({
     </Modal>
   );
 }
+function LocalMcpSetup() {
+  const command = "seenzus-gateway mcp config --client codex --target local";
+  return (
+    <div class="stack">
+      <p>
+        {tr("请在此网关所在的电脑上运行命令（", "Run this on the computer hosting this gateway (")}
+        <code>{location.host}</code>
+        {tr("）。默认允许 Agent 配置本机网关、接入和控制设备。", "). By default, the agent can configure the local gateway and add and control devices.")}
+      </p>
+      <div class="codebox local-mcp">
+        <code>{command}</code>
+        <CopyButton value={command} label={tr("复制配置命令", "Copy setup command")} />
+      </div>
+    </div>
+  );
+}
 export function AgentGuide({
   close,
   access,
@@ -131,7 +147,6 @@ export function AgentGuide({
   close: () => void;
   access: () => void;
 }) {
-  const [permission, setPermission] = useState<"configurable" | "read_only">();
   const phrases = [
     tr("帮我接入家里的智能设备", "Connect my smart home devices"),
     tr("帮我开启本地 Mosquitto 并接入 MQTT", "Start Mosquitto locally and connect MQTT"),
@@ -150,33 +165,11 @@ export function AgentGuide({
           </div>
         ))}
       </div>
-      <p>
-        {tr("请在此网关所在的电脑上运行配置命令。当前网关地址为 ", "Run the setup command on the computer hosting this gateway at ")}
-        <code>{location.host}</code>
-        {tr("。在其他电脑上运行会指向那台电脑的本地网关。", ". Running it elsewhere targets that computer’s local gateway.")}
-      </p>
-      <fieldset>
-        <legend>{tr("选择本机 MCP 权限", "Choose local MCP access")}</legend>
-        <label class="check-label">
-          <input type="radio" name="mcp-access" checked={permission === "configurable"} onChange={() => setPermission("configurable")} />
-          {tr("本机配置并接入设备（含设备控制）", "Configure locally and add devices (includes device control)")}
-        </label>
-        <label class="check-label">
-          <input type="radio" name="mcp-access" checked={permission === "read_only"} onChange={() => setPermission("read_only")} />
-          {tr("仅查看", "View only")}
-        </label>
-      </fieldset>
+      <LocalMcpSetup />
       <div class="actions">
         <button class="primary" onClick={access}>
           {tr("Agent / MCP 接入", "Connect an agent via MCP")} <ArrowRight size={15} />
         </button>
-        {permission && (
-          <CopyButton
-            key={permission}
-            value={"seenzus-gateway mcp config --client codex --target local" + (permission === "read_only" ? " --read-only" : "")}
-            label={tr("复制配置命令", "Copy setup command")}
-          />
-        )}
       </div>
     </Modal>
   );
@@ -484,13 +477,19 @@ export function AccessPanel({
           </h2>
         </div>
         <div class="pad stack">
+          {admin && (
+            <>
+              <strong>{tr("客户端配置", "Client configuration")}</strong>
+              <LocalMcpSetup />
+            </>
+          )}
           <label>{tr("服务地址", "Service URL")}</label>
           <div class="codebox">
             <code>{address}</code>
             <CopyButton value={address} />
           </div>
           <details>
-            <summary>{tr("客户端配置", "Client configuration")}</summary>
+            <summary>{tr("HTTP 客户端配置", "HTTP client configuration")}</summary>
             <pre>{config}</pre>
             <CopyButton value={config} label={tr("复制配置", "Copy configuration")} />
           </details>

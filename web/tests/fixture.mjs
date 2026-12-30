@@ -1093,8 +1093,12 @@ try {
       );
       checks.push("service logs and confirmed disable");
       await click("seenzus 与 Agent 接入");
+      const mcpPanel = page.locator("#mcp-access");
+      const localCommand = "seenzus-gateway mcp config --client codex --target local";
       for (const en of [false, true]) {
         if (en) await toEnglish();
+        await mcpPanel.getByText(localCommand, { exact: true }).waitFor();
+        await mcpPanel.getByRole("button", { name: en ? "Copy setup command" : "复制配置命令" }).waitFor();
         const standalone = page.getByRole("button", { name: en ? "Use Gateway standalone" : "独立使用 Gateway", exact: true });
         const connect = page.getByRole("button", { name: en ? "Connect seenzus" : "连接 seenzus", exact: true });
         await standalone.waitFor();
@@ -1703,8 +1707,9 @@ try {
       checks.push(
         "inspect preserves earlier CLI relay and LAN invitations and hides their codes; environment selection alone preserves them; explicit replacement rotates; same-invitation waiting metadata retains our QR; operator reviews, rejects and approves separate scoped Agent claims",
       );
-      await page.getByText("客户端配置", { exact: true }).click();
-      await page.getByRole("button", { name: "复制配置" }).waitFor();
+      await mcpPanel.getByText("HTTP 客户端配置", { exact: true }).click();
+      await mcpPanel.getByRole("button", { name: "复制配置", exact: true }).waitFor();
+      assert.equal(JSON.parse(await mcpPanel.locator("pre").innerText()).mcpServers["seenzus-gateway"].url, origin + "/mcp");
       await click("签发令牌");
       await page.getByLabel("名称", { exact: true }).fill("Studio");
       await page
@@ -2557,11 +2562,16 @@ try {
       await shot("dashboard-mobile");
       await click("返回网关");
       await shot("navigation-mobile");
-      await page
-        .getByRole("button", { name: "通过 Agent 添加", exact: true })
-        .last()
-        .click();
-      await page.getByRole("dialog", { name: "通过 Agent 添加" }).waitFor();
+      const addButtons = page.getByRole("button", { name: "通过 Agent 添加", exact: true });
+      assert.equal(await addButtons.count(), 2);
+      const guide = page.getByRole("dialog", { name: "通过 Agent 添加" });
+      await addButtons.first().click();
+      await guide.waitFor();
+      const guideText = await guide.innerText();
+      await guide.getByRole("button", { name: "关闭", exact: true }).click();
+      await addButtons.last().click();
+      await guide.waitFor();
+      assert.equal(await guide.innerText(), guideText);
       assert.equal(
         await page.getByRole("searchbox", { name: "搜索集成" }).count(),
         0,
@@ -2578,21 +2588,22 @@ try {
         await page.evaluate(() => navigator.clipboard.readText()),
         "帮我接入家里的智能设备",
       );
-      const guide = page.getByRole("dialog", { name: "通过 Agent 添加" });
-      assert.equal(await guide.getByRole("button", { name: "复制配置命令" }).count(), 0,
-        "MCP setup command must not be offered before choosing access");
-      assert.equal(await guide.locator('input[type="radio"]:checked').count(), 0);
-      await guide.getByText(/请在此网关所在的电脑上运行/).waitFor();
-      for (const [label, flag] of [["仅查看", " --read-only"], ["本机配置并接入设备（含设备控制）", ""]]) {
-        await guide.getByRole("radio", { name: label, exact: true }).check();
-        await click("复制配置命令");
-        assert.equal(await page.evaluate(() => navigator.clipboard.readText()),
-          "seenzus-gateway mcp config --client codex --target local" + flag);
+      async function checkLocalSetup(container) {
+        assert.equal(await container.locator('input[type="radio"]').count(), 0);
+        await container.getByText(/请在此网关所在的电脑上运行.*配置本机网关、接入和控制设备/).waitFor();
+        await container.getByText(new URL(origin).host, { exact: true }).waitFor();
+        await container.getByText(localCommand, { exact: true }).waitFor();
+        const copy = container.getByRole("button", { name: "复制配置命令", exact: true });
+        await copy.click();
+        await container.locator(".local-mcp").getByText("已复制", { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), localCommand);
       }
-      checks.push("explicit MCP permissions and host warning before copying either local command");
       await shot("agent-guide");
+      await checkLocalSetup(guide);
       await click("Agent / MCP 接入");
       await page.getByRole("heading", { name: "MCP 接入" }).waitFor();
+      await checkLocalSetup(mcpPanel);
+      checks.push("both sidebar buttons open the same guide; guide and MCP panel immediately copy the configurable local command");
       const authShots = path.join(evidenceBase, "r2-browser");
       const preview = {
         state: "pending",
