@@ -45,7 +45,8 @@ engine-debian-packages.tsv and use engine-debian-sources.SHA256SUMS.txt
 to check seenzus-gateway-engine-debian-sources-<tag>.tar.gz or its parts.
 Concatenate verified part-aa, part-ab and subsequent parts in order.
 The archive includes Debian source packages, patches and build materials.
-No access to the private development repository is needed.
+The public development repository is https://github.com/neuron-future/seenzus-gateway .
+The public release repository is https://github.com/neuron-future/seenzus-gateway-releases .
 
 Written Offer for Corresponding Source (offline media, GPLv2 section 3(b)
 and GPLv3 section 6(b))
@@ -60,7 +61,7 @@ thereafter as required by the applicable licenses. Electronic delivery is
 free. Physical delivery is available at no more than the reasonable cost of
 physically providing the source.
 
-While the development repository is private and thereafter, request
+Regardless of repository availability, you may request
 source through https://github.com/neuron-future/seenzus-gateway-releases/issues
 or https://seenzus.ai with the release, architecture and image digest.
 Exact Debian binary and source package names and versions are recorded in
