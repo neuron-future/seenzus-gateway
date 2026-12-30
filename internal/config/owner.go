@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/gofrs/flock"
 )
 
 // This host authority lives outside backup.managed. Restoring an older engine
@@ -129,6 +131,22 @@ func readOwner(root string) (ownerRecord, error) {
 // transaction, including live file swaps, restart and any rollback.
 func WithOwnerLock(root string, fn func() error) error {
 	return acquire(root, "owner", fn)
+}
+
+// WithCurrentOwner runs under the connector lock. Never wait for restore,
+// which takes the owner lock first and may need to close this connector.
+func WithCurrentOwner(root string, signedIn bool, fn func() error) error {
+	lock := flock.New(filepath.Join(root, ".owner.lock"))
+	ok, err := lock.TryLock()
+	if err != nil || !ok {
+		return ownerUnavailable()
+	}
+	defer lock.Unlock()
+	claimed, pending, err := OwnerState(root)
+	if err != nil || pending || claimed != signedIn || restoreInProgress(root) {
+		return ownerDenied()
+	}
+	return fn()
 }
 
 // PrepareOwnerRestore is called under WithOwnerLock before any live rename.

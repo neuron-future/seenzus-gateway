@@ -36,21 +36,30 @@ func selectIP(relay bool) (net.IP, error) {
 			return nil, lanUnavailable()
 		}
 	}
-	return interfaceIP(relay)
+	return firstIP(interfaceIPs(relay))
 }
 
 // A host-network container has the same LAN interfaces as the host. Other
 // containers and WSL cannot establish reachability for native clients.
-func localListenIP() (net.IP, error) {
+func localListenIP() (net.IP, error) { return firstIP(localListenIPs()) }
+
+func localListenIPs() ([]net.IP, error) {
 	_, err := os.Stat("/.dockerenv")
 	if !lanNamespace(err == nil, os.Getenv("SEENZUS_GATEWAY_HOST_NETWORK") == "1", os.Getenv("WSL_DISTRO_NAME") != "") {
 		return nil, lanUnavailable()
 	}
-	return interfaceIP(true)
+	return interfaceIPs(true)
 }
 func lanNamespace(container, host, wsl bool) bool { return !wsl && (!container || host) }
 
-func interfaceIP(relay bool) (net.IP, error) {
+func firstIP(ips []net.IP, err error) (net.IP, error) {
+	if err != nil {
+		return nil, err
+	}
+	return ips[0], nil
+}
+
+func interfaceIPs(relay bool) ([]net.IP, error) {
 	preferred := os.Getenv("SEENZUS_GATEWAY_PAIR_LAN_IP")
 	type candidate struct {
 		ip          net.IP
@@ -81,7 +90,7 @@ func interfaceIP(relay bool) (net.IP, error) {
 			}
 			if preferred != "" {
 				if ip.String() == preferred {
-					return ip, nil
+					return []net.IP{ip}, nil
 				}
 				continue
 			}
@@ -110,16 +119,23 @@ func interfaceIP(relay bool) (net.IP, error) {
 		}
 		return a.ip.String() < b.ip.String()
 	})
-	return candidates[0].ip, nil
-}
-func (c *Connector) startLAN(p *directPair, out object) error {
-	selectIP := c.lanAddress
-	if selectIP == nil {
-		selectIP = lanIP
+	ips := make([]net.IP, len(candidates))
+	for i, candidate := range candidates {
+		ips[i] = candidate.ip
 	}
-	ip, e := selectIP()
-	if e != nil {
-		return e
+	return ips, nil
+}
+func (c *Connector) startLAN(p *directPair, out object, ip net.IP) error {
+	if ip == nil {
+		selectIP := c.lanAddress
+		if selectIP == nil {
+			selectIP = lanIP
+		}
+		var e error
+		ip, e = selectIP()
+		if e != nil {
+			return e
+		}
 	}
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
@@ -139,22 +155,42 @@ func (c *Connector) startLAN(p *directPair, out object) error {
 		return unavailable()
 	}
 	p.digest = sha256.Sum256([]byte(token))
-	ln, e := net.Listen("tcp4", net.JoinHostPort(ip.String(), "0"))
+	listen := c.listenLAN
+	if listen == nil {
+		listen = net.Listen
+	}
+	ln, e := listen("tcp4", net.JoinHostPort(ip.String(), "0"))
 	if e != nil {
 		return lanUnavailable()
 	}
 	p.listener = ln
 	p.address = "https://" + ln.Addr().String()
 	pin := sha256.Sum256(der)
-	data, _ := json.Marshal(object{"v": 1, "mode": "lan", "machine_name": out["machine_name"], "address": p.address, "claim_token": token, "expires_at": p.expires, "cert_sha256": hex.EncodeToString(pin[:])})
+	invitation := object{"v": 1, "mode": "lan", "machine_name": out["machine_name"], "address": p.address, "claim_token": token, "expires_at": p.expires, "cert_sha256": hex.EncodeToString(pin[:])}
+	if p.rid != "" {
+		invitation["rid"], invitation["environment"] = p.rid, p.environment
+	}
+	data, _ := json.Marshal(invitation)
 	code := base64.RawURLEncoding.EncodeToString(data)
 	out["address"] = p.address
 	out["connection_code"] = code
 	out["qr_text"] = v2Namespace + "://pair?mode=lan&code=" + code
+	if p.rid != "" {
+		out["qr_text"] = "seenzus://pair?mode=lan&code=" + code
+	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.claimPair(p, w, r) }), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 7 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 4096, ErrorLog: log.New(io.Discard, "", 0)}
 	srv.SetKeepAlivesEnabled(false)
 	listener := tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
-	go func() { _ = srv.Serve(listener) }()
+	go func() {
+		_ = srv.Serve(listener)
+		if p.rid != "" {
+			c.life.Lock()
+			defer c.life.Unlock()
+			if c.pairing == p {
+				c.clearPair()
+			}
+		}
+	}()
 	return nil
 }
 
@@ -236,6 +272,10 @@ func (c *Connector) claimPair(p *directPair, w http.ResponseWriter, r *http.Requ
 	}
 	var in claimBody
 	raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if p.rid != "" && readErr == nil {
+		c.claimDiscovery(p, w, r, raw)
+		return
+	}
 	if readErr != nil || !decodeClaim(raw, &in) {
 		w.WriteHeader(400)
 		return

@@ -81,6 +81,10 @@ type Connector struct {
 	synced                 catalogProgress
 	pairing                *directPair
 	lanAddress             func() (net.IP, error)
+	discoveryIPs           func() ([]net.IP, error)
+	listenLAN              func(string, string) (net.Listener, error)
+	advertise              func(*net.TCPAddr, string, time.Time) (*advertisement, error)
+	receipt                *claimReceipt
 }
 
 func New(root string, p *pool.Pool) *Connector {
@@ -380,6 +384,19 @@ func (c *Connector) Do(ctx context.Context, action string, args object) (any, er
 	}
 	if action == "bind" && args["operation"] == "wait" {
 		return c.waitPair(ctx, args)
+	}
+	// A legacy admin and the local owner share a principal. Check the
+	// caller's own approval under life before any path can displace a window,
+	// including a manual bind or an unbind with no durable binding yet.
+	if p := c.pairing; p != nil && p.rid != "" && (action == "bind" || action == "unbind") {
+		op := args["operation"]
+		observe := action == "bind" && args["mode"] != nil && (op == "inspect" || op == "poll" || op == "open" || op == "rename")
+		if !observe {
+			issuer := access.PairingIssuer(ctx)
+			if issuer.Discovery == nil || issuer.Discovery(func() error { return nil }) != nil {
+				return nil, config.NewError(3, "pairing_busy", "Use the trusted installer or local owner session to change this invitation.")
+			}
+		}
 	}
 	if b.Pending != nil && action != "status" {
 		if action == "bind" && args["mode"] != nil && (args["operation"] == "poll" || args["operation"] == "inspect" || args["operation"] == "open") {

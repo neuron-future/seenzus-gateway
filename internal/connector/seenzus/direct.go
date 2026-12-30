@@ -49,15 +49,23 @@ type directPair struct {
 	redirect, scope, requestID string
 	consumed                   bool
 	stopAuth                   func() bool
+	rid                        string
+	ad                         *advertisement
+	claimID                    string
+	claimReady                 chan struct{}
 }
 
 func (c *Connector) clearPair() {
+	c.closeReceipt()
 	p := c.pairing
 	c.pairing = nil
 	if p == nil {
 		return
 	}
 	c.notify()
+	if p.ad != nil {
+		p.ad.stop()
+	}
 	if p.stopAuth != nil {
 		p.stopAuth()
 	}
@@ -72,6 +80,15 @@ func (c *Connector) clearPair() {
 	}
 }
 func (c *Connector) ClosePairing() { c.life.Lock(); defer c.life.Unlock(); c.clearPair() }
+
+// Enrollment supersedes any invitation approved before a local owner existed.
+func (c *Connector) CloseDiscovery() {
+	c.life.Lock()
+	defer c.life.Unlock()
+	if c.pairing != nil && c.pairing.rid != "" {
+		c.clearPair()
+	}
+}
 func (c *Connector) machineName() string {
 	s, e := config.Load(c.root)
 	if e == nil && s.MachineName != "" {
@@ -165,6 +182,11 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 	op := first(str(a["operation"]), "start")
 	allowed := []string{"kind", "mode", "operation"}
 	switch op {
+	case "discover":
+		if mode != "lan" || a["expected_invitation_id"] == nil {
+			return nil, invalid()
+		}
+		allowed = append(allowed, "expected_invitation_id", "environment", "lan_ip")
 	case "start":
 		allowed = append(allowed, "machine_name", "expected_invitation_id")
 		if mode == "relay" {
@@ -193,6 +215,15 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		issuer.Owner = "local-admin"
 	}
 	operator := !issuer.MCP && issuer.Owner == "local-admin"
+	if op == "discover" {
+		if !operator || !issuer.Browser || issuer.Discovery == nil || issuer.Window != nil || environments[str(a["environment"])] == "" {
+			return nil, invalid()
+		}
+		issuer.Commit = issuer.Discovery
+		if b.Broker != "" || b.Retiring || b.Pending != nil || c.pending.Load() || c.committing {
+			return nil, config.NewError(2, "already_bound", "This gateway is unavailable for pairing.")
+		}
+	}
 	if _, ok := a["custom_environment"]; ok && (config.MachineGateway(c.root) || !operator || issuer.Browser || issuer.Window != nil || a["environment"] != "custom" || str(a["api_base"]) == "") {
 		return nil, invalid()
 	}
@@ -312,6 +343,10 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		result["environment"] = p.environment
 		result["expires_at"] = p.expires
 		result["address"] = p.address
+		if p.rid != "" {
+			result["rid"], result["advertising"] = p.rid, p.ad.active()
+			result["authorizing"] = p.claimID != ""
+		}
 		if p.issuer.MCP && !reviewer && p.mode == "lan" {
 			result["confirmation_url"] = p.issuer.ReviewURL
 		}
@@ -336,8 +371,19 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 		result["requires_operator_approval"] = true
 		result["confirmation_url"] = issuer.ReviewURL
 	}
-	if mode == "lan" {
-		if e := c.startLAN(p, result); e != nil {
+	if op == "discover" {
+		p.environment = str(a["environment"])
+		err := guarded(issuer, func() error {
+			return c.openDiscovery(ctx, p, result, str(a["lan_ip"]))
+		})
+		if err != nil {
+			return nil, err
+		}
+		if result["lan_addresses"] != nil {
+			return result, nil
+		}
+	} else if mode == "lan" {
+		if e := c.startLAN(p, result, nil); e != nil {
 			return nil, e
 		}
 	} else {
@@ -386,8 +432,10 @@ func (c *Connector) directWithClaim(ctx context.Context, b Binding, a object, cl
 	}
 	result["expires_at"] = p.expires
 	result["status"] = "waiting"
-	c.clearPair()
-	c.pairing = p
+	if op != "discover" {
+		c.clearPair()
+		c.pairing = p
+	}
 	c.lastOwner, c.lastFailure = issuer.Owner, ""
 	c.notify()
 	p.timer = time.AfterFunc(time.Until(p.expires), func() {
@@ -446,7 +494,13 @@ func (c *Connector) finishDirect(p *directPair, next Binding) (any, error) {
 	if c.pairing != p {
 		return nil, invalid()
 	}
-	defer c.clearPair()
+	var receipt net.Listener
+	defer func() {
+		c.clearPair()
+		if receipt != nil {
+			c.rememberClaim(p, receipt)
+		}
+	}()
 	var out any
 	err := guarded(p.issuer, func() error {
 		if c.parent == nil || c.parent.Err() != nil || !time.Now().Before(p.expires) || p.issuer.Window != nil && p.issuer.Window.Err() != nil {
@@ -463,6 +517,9 @@ func (c *Connector) finishDirect(p *directPair, next Binding) (any, error) {
 	if err != nil {
 		c.lastFailure = "pairing_failed"
 		return nil, err
+	}
+	if p.rid != "" {
+		receipt, p.listener = p.listener, nil
 	}
 	result := obj(out)
 	result["mode"] = p.mode

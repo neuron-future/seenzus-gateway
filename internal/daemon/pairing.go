@@ -8,6 +8,8 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
+type discoveryApproval struct{}
+
 func (s *Server) pairingContext(ctx context.Context, p principal, source, base string) context.Context {
 	a := access.PairingAuthority{Owner: p.id, MCP: source == "mcp", Browser: source == "web", ReviewURL: base + "/#pair"}
 	if a.MCP {
@@ -28,6 +30,12 @@ func (s *Server) pairingContext(ctx context.Context, p principal, source, base s
 				return forbidden()
 			}
 			return f()
+		}
+		if owner, approved := ctx.Value(discoveryApproval{}).(bool); approved && a.Browser && expected != "" {
+			commit := a.Commit
+			a.Discovery = func(f func() error) error {
+				return commit(func() error { return config.WithCurrentOwner(s.root, owner, f) })
+			}
 		}
 	}
 	return access.WithPairingAuthority(ctx, a)

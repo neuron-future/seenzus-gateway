@@ -72,13 +72,19 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 				}
 			}
 			if body["flow"] == "device" {
-				if _, present := body["redirectUri"]; present || body["protocolVersion"] != float64(2) || body["environment"] != "custom" || len(str(body["state"])) != 64 || str(body["haInstanceId"]) == "" || body["claimHash"] != nil || body["bridgeName"] != c.machineName() {
+				label := "custom"
+				if f.result.Load() == "discovery" {
+					label = environmentFor(origin)
+				}
+				if _, present := body["redirectUri"]; present || body["protocolVersion"] != float64(2) || body["environment"] != label || len(str(body["state"])) != 64 || str(body["haInstanceId"]) == "" || body["claimHash"] != nil || body["bridgeName"] != c.machineName() {
 					t.Error("device creation contract")
 				}
 				f.install = str(body["haInstanceId"])
 				id = "wps_" + uuid()
 				f.sessions[id] = body
-				reply(200, deviceReply(origin, id))
+				out := deviceReply(origin, id)
+				out["environment"] = label
+				reply(200, out)
 				return
 			}
 			redirect, err := url.Parse(str(body["redirectUri"]))
@@ -118,7 +124,7 @@ func v2Server(t *testing.T, c *Connector, port int) *fixtureV2 {
 			m := object{"host": "127.0.0.1", "scheme": "mqtt", "port": f.port, "username": "fixture-account", "password": "fixture-secret", "topicRoot": f.topic, "bridgeId": "bridge"}
 			data := object{"ok": true, "sessionId": id, "worldId": "world", "worldName": "演示世界", "sourceType": "home_assistant", "sourceName": "书房", "bridgeId": "bridge", "mqtt": m, "commit": object{"token": proofV2, "expiresAt": time.Now().Add(24 * time.Hour)}}
 			switch f.result.Load() {
-			case "fallback":
+			case "fallback", "discovery":
 				m["scheme"] = "mqtts"
 			case "unsafe":
 				m["host"] = "broker.invalid"

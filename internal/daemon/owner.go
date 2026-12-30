@@ -120,6 +120,9 @@ func (s *Server) serveOwner(w http.ResponseWriter, r *http.Request, base, path s
 		return
 	}
 	if setup {
+		if s.connector != nil {
+			s.connector.CloseDiscovery()
+		}
 		s.browsers.mu.Lock()
 		clear(s.browsers.sessions)
 		clear(s.browsers.tickets)

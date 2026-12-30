@@ -79,6 +79,9 @@ func lanTicket(t *testing.T, c *Connector, ctx context.Context) object {
 	return info
 }
 func submitClaim(t *testing.T, info object, path string, body object) (int, error) {
+	return readClaim(t, info, path, body, io.Discard)
+}
+func readClaim(t *testing.T, info object, path string, body object, dst io.Writer) (int, error) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	r, e := http.NewRequest(http.MethodPost, str(info["address"])+path, bytes.NewReader(raw))
@@ -102,8 +105,8 @@ func submitClaim(t *testing.T, info object, path string, body object) (int, erro
 		return 0, e
 	}
 	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, res.Body)
-	return res.StatusCode, nil
+	_, e = io.Copy(dst, res.Body)
+	return res.StatusCode, e
 }
 func testPayload(token any) object {
 	return object{"claim_token": token, "environment": "custom", "source": object{"id": "fixture", "name": "Door", "type": "test"}, "mqtt": object{"bridgeId": "one", "host": "127.0.0.1", "port": 1, "scheme": "mqtt", "username": "test", "password": "fixture-only"}}
