@@ -93,13 +93,9 @@ jobs:
           (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
 
   # Separate VMs keep the two suites from sharing ports or filesystem deadlines.
-  windows-tests:
+  windows-normal:
     runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [normal, race]
     steps:
       - *checkout
       - *setup-go
@@ -107,20 +103,30 @@ jobs:
       - *web-deps
       - *web-build
       - *verify
-      - if: matrix.suite == 'normal'
-        run: go vet ./...
-      - if: matrix.suite == 'normal'
-        run: go test -p=1 -count=1 ./...
-      - if: matrix.suite == 'race'
-        run: go test -p=1 -race -count=1 ./...
+      - run: go vet ./...
+      - run: go test -p=1 -count=1 ./...
 
-  # Keep the required context even when either Windows suite fails or is cancelled.
+  windows-race:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-node
+      - *web-deps
+      - *web-build
+      - *verify
+      - run: go test -p=1 -race -count=1 ./...
+
+  # A matrix result can hide a cancelled leg. Require both job results directly.
   windows:
     name: test (windows-latest)
-    needs: windows-tests
+    needs: [windows-normal, windows-race]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
     steps:
-      - run: test "${{ needs.windows-tests.result }}" = success
+      - run: |
+          test "${{ needs.windows-normal.result }}" = success &&
+          test "${{ needs.windows-race.result }}" = success
