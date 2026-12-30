@@ -81,7 +81,7 @@ func waitLocalDoctor(ctx context.Context, root string) (any, error) {
 var localCommands = []control.Command{
 	{Action: "owner-prepare", Writes: true, Description: "Prepare a one-device setup file in a new absolute directory before first boot."},
 	{Action: "owner-code", Writes: true, Description: "Show a single-use local password setup code on this host terminal."},
-	{Action: "install", Writes: true, Description: "Install the local gateway and enable automatic startup."},
+	{Action: "install", Writes: true, Description: "Install the local gateway and enable automatic startup. For personal Docker installs --yes permits pulling a missing pinned engine. --dry-run never pulls."},
 	{Action: "uninstall", Writes: true, Description: "Remove local startup and binaries. Use --yes to confirm."},
 	{Group: "agent", Action: "install", Writes: true, Description: "Register the gateway skill and stdio MCP for --client."},
 	{Group: "agent", Action: "uninstall", Writes: true, Description: "Remove managed Agent entries for --client with --yes."},
@@ -152,6 +152,10 @@ func runLocal(ctx context.Context, v invocation) (control.Envelope, int) {
 	}
 	res, exit := control.Result(data, err)
 	var missing *engine.MissingImage
+	var pull *engine.InstallPullError
+	if errors.As(err, &pull) {
+		res.Error.Message = pull.Error()
+	}
 	if dry && errors.As(err, &missing) {
 		res.Error.Message = missing.Error()
 		res.Error.Suggestion = missing.Suggestion()

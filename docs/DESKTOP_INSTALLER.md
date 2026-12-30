@@ -8,17 +8,25 @@
 
 ```sh
 python scripts/check_compliance.py --source-only
-python scripts/build_desktop.py --target darwin-arm64 --out output/desktop
-python scripts/build_desktop.py --target windows-amd64 --out output/desktop
+python scripts/build_desktop.py --target darwin-arm64 --out output/desktop --engine-image "$ENGINE_IMAGE"
+python scripts/build_desktop.py --target windows-amd64 --out output/desktop --engine-image "$ENGINE_IMAGE"
 python -m unittest discover -s scripts -p test_build_desktop.py
 go test ./internal/desktop ./internal/installer ./internal/cli
 ```
 
 脚本先用普通控制台参数编译 `cmd/seenzus-gateway`，再将原始程序和固定清单编入图形入口。Windows 只对外层程序应用 GUI 子系统。macOS 的 ZIP 保留 `.app/Contents/Info.plist` 和 `MacOS/SeenzusGatewaySetup` 的执行权限。脚本检查架构、内嵌程序和清单，逐项回读归档并生成独立的 `.zip.sha256`。版本跟随仓库的 BuildVersion。
 
-构建参数 `--engine-image` 只接受 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写十六进制摘要。仅网关 0.3.4 与引擎 2026.12.2 的组合默认采用内部候选包的双架构索引。换版时须提供经核验的新摘要。脚本为安装器及内嵌网关分别注入并回读 ReleaseEngine。兼容包要求目标 Docker 中已有对应平台的固定镜像，缺少镜像或引用冲突时停止安装。
+构建参数 `--engine-image` 只接受 `ghcr.io/neuron-future/seenzus-gateway-engine@sha256:` 加 64 位小写十六进制摘要。仅网关 0.3.4 与引擎 2026.12.2 的组合默认采用内部候选包的双架构索引。换版时须提供经核验的新摘要。脚本为安装器及内嵌网关分别注入并回读 ReleaseEngine。
 
 分发前须独立验证来源。摘要只用于检错，随包附带的摘要不能证明发布者身份。正式构建需另走授权的 Windows 代码签名或 macOS Developer ID 签名与公证流程，并在最终封装后重新生成和核对摘要。不要绕过系统信任提示。
+
+## Docker 兼容包首次安装
+
+先启动支持 Linux 容器的 Docker 和 Compose。图形确认框会列出目标平台、完整镜像引用及联网行为。直接运行个人版 CLI 时，先用 `install --dry-run` 检查，`install --yes` 同意安装并在需要时拉取。两者都允许直接使用二进制内的固定摘要。包装脚本提供的非空选择必须与该值相同。预览（即使同时传入 `--yes`）、未确认、沙箱、系统服务、保留旧镜像的替换流程和原生包均不触发此自动拉取。原有手动预览流程仍可用。
+
+安装器仅在同一健康守护进程两次准确报告缺少固定镜像、本地标签为空且 Compose 解析检查通过后执行一次 `docker pull --platform linux/<架构> <完整固定引用>`，最长 30 分钟。使用当前用户的 Docker 上下文及其凭据配置，不执行登录、改标签、删除或构建。若要求匿名访问，请先使用无仓库凭据的 Docker 配置并确认仍指向原守护进程。拉取后重新运行完整预检，确认平台、RepoDigests 精确匹配、守护进程身份和 Compose 配置。Compose 保持 `pull_policy: never`。
+
+网络失败或复验失败时安装停止。按提示检查原 Docker 上下文、网络和包来源，保留现有数据及镜像，在原上下文执行提示中的完整命令，再运行预览或重新打开安装包。权限错误、摘要冲突、平台不符和无法判断的缺失都不能靠自动拉取覆盖。
 
 ## 图形入口
 
@@ -27,6 +35,42 @@ go test ./internal/desktop ./internal/installer ./internal/cli
 安装器调用 `cli.InstallPackage`，公共核心验证内嵌程序、保留原收据和数据、处理安装锁及恢复，等待本机只读 doctor 就绪。浏览器只访问实际监听端口对应的回环根地址，不携带口令、票据、远程目标或强制认领参数。网页沿用原有本地登录和首次访问判断。可直接添加第三方集成，也可按需配对 seenzus，独立使用无需注册。关闭网页不会停止后台网关。浏览器启动失败时按对话框显示的本机地址手动打开，已就绪的安装不回退。
 
 不同版本、未完成的更新或归属不匹配时，先通过原安装包或既有更新流程解决。不要删除网关目录或清空身份文件来重试。
+
+## 组装自带引擎的原生运行包
+
+从已核准的二进制输入离线组装，使用固定版本的 Python 3.11+、`cryptography` 与同一提交。两个目标各有独立输入目录，目录内的 `inputs.json` 必须且仅含以下四项。不要从待验目录自行生成批准摘要或取信公钥。
+
+| 字段 | 要求 |
+| --- | --- |
+| `schema` | `desktop-inputs-v1` |
+| `target` | `darwin-arm64` 或 `windows-amd64` |
+| `engine` | 已核准的完整 GHCR 双架构索引引用，与命令行一致 |
+| `files` | 下列所有输入文件名到完整文件 SHA-256（64 位小写十六进制）的对象 |
+
+两个目标均须有 `engine.oci.tar`、`engine-debian-packages.tsv`、`platform.json` 和 `notices.txt`。前两项沿用仓库双架构 OCI 发行格式及软件包清单。`platform.json` 是此索引所指向本目标 Linux 平台的原始 manifest blob，不能重新格式化。组装器复查索引、两个平台、配置、入口、层摘要、解压层 DiffID 和目标 manifest。上游来源、许可证、来宾预置和验收要求见[平台契约](PLATFORM_RUNTIMES.md#桌面原生包的外部输入)。
+
+- macOS 另需 `base.img` 和 `lima.tar`。提供已预置 rootless Podman 的 arm64 VZ 系统盘和展开链接后的 Lima 文件。组装器核对磁盘整体摘要，不挂载磁盘或执行来宾程序。
+- Windows 另需 `rootfs.tar`。提供已预置 Podman、普通用户和 ID 映射工具的 amd64 根文件系统。组装器补齐缺失的固定 WSL 策略和空挂载点，拒绝已有冲突。
+
+下例对两个目标分别执行，`TARGET` 取上述目标之一。使用全新输出目录。组装器只读本地输入，不运行第三方程序。归档按路径排序、时间戳归零、去除用户名和组名，保留 Linux 数字属主和权限。相同输入、提交和工具链应得到逐字节相同的 `runtime.bin` 和 `runtime-bundle.json`。输出清单写完才算完成。
+
+```sh
+python scripts/desktop_runtime.py --target "$TARGET" --engine-image "$ENGINE_IMAGE" \
+  --inputs "$INPUTS/inputs.json" --inputs-sha256 "$APPROVED_INPUT_SHA256" --out "$BUNDLE"
+python -m unittest discover -s scripts -p test_desktop_runtime.py
+```
+
+独立复核输入来源、运行包内容和两次构建摘要后，由外部离线签名方用专用 Ed25519 密钥签署 ASCII 域 `seenzus-gateway/desktop-runtime/v1`、一个 LF 和清单原始完整字节的拼接。签名文件为原始 64 字节。批准的清单 SHA-256 只计算原文件，公钥为独立确认的 32 字节原始公钥的小写十六进制。脚本不读取私钥。新格式的签名、清单摘要、平台、引擎引用、离线文件大小和摘要全部必需。
+
+```sh
+python scripts/build_desktop.py --target "$TARGET" --out "$DESKTOP" \
+  --engine-image "$ENGINE_IMAGE" --runtime-bundle "$BUNDLE/runtime-bundle.json" \
+  --runtime-manifest-sha256 "$APPROVED_BUNDLE_SHA256" \
+  --runtime-public-key "$APPROVED_PUBLIC_HEX" --runtime-signature "$SIGNATURE" \
+  --offline "$BUNDLE/runtime.bin"
+```
+
+新格式会将 OCI 归档摘要同时写入启动器和网关并回读。引擎缺失时只从包内导入，不回退到在线拉取或 Docker。第三方登录、操作系统组件的安装仍可能需要网络。旧格式的适用范围如下。
 
 ## 平台对接
 

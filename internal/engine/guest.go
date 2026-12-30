@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -17,7 +18,12 @@ import (
 type localRunner func(context.Context, string, ...string) (string, error)
 
 func runLocal(ctx context.Context, bin string, args ...string) (string, error) {
+	return runLocalInput(ctx, nil, bin, args...)
+}
+
+func runLocalInput(ctx context.Context, stdin io.Reader, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdin = stdin
 	config.HideWindow(cmd)
 	// Never inherit a remote Podman connection, Docker context or WSLENV.
 	for _, key := range []string{"HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SystemRoot", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"} {

@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +24,9 @@ import (
 // ReleaseRuntime is the digest of the host-specific package embedded by the
 // release builder. Neither a saved setting nor a remote request can set it.
 var ReleaseRuntime string
+
+// Set only for desktop bundles containing the verified, digest-preserving OCI tar.
+var ReleaseEngineArchive string
 
 func NativeBackend(osName string) string {
 	switch osName {
@@ -166,7 +172,12 @@ func (r *ociRuntime) Preflight(ctx context.Context) error {
 func (r *ociRuntime) image(ctx context.Context) (string, error) {
 	raw, err := r.podman(ctx, "image", "inspect", r.pin)
 	if err != nil {
-		if _, err = r.podman(ctx, "pull", "--platform", "linux/"+runtime.GOARCH, r.pin); err != nil {
+		if ReleaseEngineArchive != "" {
+			err = r.importArchive(ctx, ReleaseEngineArchive, runLocalInput)
+		} else {
+			_, err = r.podman(ctx, "pull", "--platform", "linux/"+runtime.GOARCH, r.pin)
+		}
+		if err != nil {
 			return "", err
 		}
 		raw, err = r.podman(ctx, "image", "inspect", r.pin)
@@ -188,6 +199,46 @@ func (r *ociRuntime) image(ctx context.Context) (string, error) {
 }
 
 const ownerLabel = "ai.seenzus.instance"
+
+// Never mount an extra host directory or fall back to a network pull. The
+// caller still inspects the exact release reference, not the import tag.
+func (r *ociRuntime) importArchive(ctx context.Context, sum string, run func(context.Context, io.Reader, string, ...string) (string, error)) error {
+	if !imageID.MatchString("sha256:" + sum) {
+		return ErrRuntimeIntegrity
+	}
+	const archive = "share/seenzus-gateway/engine.oci.tar"
+	switch r.platform {
+	case "windows":
+		path := "/usr/local/" + archive
+		got, err := r.guest(ctx, "/usr/bin/sha256sum", path)
+		if err != nil || got != sum+"  "+path {
+			return ErrRuntimeIntegrity
+		}
+		_, err = r.podman(ctx, "load", "--input", path)
+		return err
+	case "darwin":
+		path := filepath.Join(RuntimeDir(r.client.Root, r.bundle), archive)
+		if !safeRuntimePath(path, false) || r.checkLimaHome(false) != nil {
+			return ErrRuntimeIntegrity
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return ErrRuntimeIntegrity
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err = io.Copy(h, f); err != nil || hex.EncodeToString(h.Sum(nil)) != sum {
+			return ErrRuntimeIntegrity
+		}
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return ErrRuntimeIntegrity
+		}
+		_, err = run(ctx, f, "/usr/bin/env", "LIMA_HOME="+r.limaHome, r.bin("limactl"),
+			"shell", "--workdir=/", "--", r.guestName(), "/usr/bin/podman", "--remote=false", "load")
+		return err
+	}
+	return ErrRuntimeIntegrity
+}
 
 type containerState struct {
 	id, image string

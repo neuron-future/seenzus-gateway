@@ -222,6 +222,22 @@ func priorPackage(dir, sha string) (string, error) {
 	return pin, nil
 }
 
+func (p plan) verifyDocker(ctx context.Context, prior engine.Retention) error {
+	selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
+	machine := p.Mode == "service" || p.Scope == "system"
+	personal := !machine && p.Sandbox == "" && !p.ResumeOnly && engine.ReleaseRuntime == "" &&
+		prior == (engine.Retention{}) && !deploy.LegacyFull(filepath.Join(p.data, "deploy"))
+	if (p.Gateway != nil || personal) && selected == "" {
+		selected = engine.ReleaseEngine
+	}
+	err := engine.VerifyInstallEngine(ctx, p.data, selected, machine, prior)
+	var missing *engine.MissingImage
+	if personal && p.Yes && !p.DryRun && !p.Uninstall && errors.As(err, &missing) {
+		return missing.PullForInstall(ctx, p.data)
+	}
+	return err
+}
+
 func Run(ctx context.Context, opts Options) (any, error) {
 	p, err := prepare(opts)
 	if err != nil {
@@ -416,13 +432,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 				}
 			}
 		}
-		selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
-		// Finder and Explorer launch the signed-in user's package directly,
-		// without the CLI wrapper that normally supplies the selected image.
-		if p.Gateway != nil && selected == "" {
-			selected = engine.ReleaseEngine
-		}
-		if err := engine.VerifyInstallEngine(ctx, p.data, selected, p.Mode == "service" || p.Scope == "system", prior); err != nil {
+		if err := p.verifyDocker(ctx, prior); err != nil {
 			return nil, err
 		}
 		report["engine_image"] = engine.ReleaseEngine
@@ -542,8 +552,7 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 	if p.Gateway != nil && installed && (old.SHA256 != p.Gateway.SHA256 || old.Deactivated) {
 		return bad("Use the original gateway package or the supported update path.")
 	}
-	// A compatibility package does not provision an engine. Check its
-	// existing runtime before reserving a new identity or changing files.
+	// Check the compatibility package's host runtime before reserving an identity.
 	if p.Gateway != nil && p.Distribution == nil {
 		cfg, err := config.Load(p.data)
 		if errors.Is(err, os.ErrNotExist) {

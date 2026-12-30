@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +28,63 @@ type simulatedOCI struct {
 	commands                                             [][]string
 	id, cid, template, rootless, arch, repo, owner, link string
 	authorized, created, running, missing, broken        bool
+}
+
+func TestDesktopEngineArchive(t *testing.T) {
+	const data = "synthetic archive"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+	bad := strings.Repeat("b", 64)
+	s := simulateOCI(t, "darwin")
+	path := filepath.Join(RuntimeDir(s.client.Root, s.bundle), "share/seenzus-gateway/engine.oci.tar")
+	if os.MkdirAll(filepath.Dir(path), 0700) != nil || os.WriteFile(path, []byte(data), 0600) != nil {
+		t.Fatal("archive fixture")
+	}
+	calls := 0
+	run := func(ctx context.Context, in io.Reader, bin string, args ...string) (string, error) {
+		calls++
+		body, err := io.ReadAll(in)
+		if err != nil || string(body) != data || bin != "/usr/bin/env" || !slices.Equal(args, []string{
+			"LIMA_HOME=" + s.limaHome, s.bin("limactl"), "shell", "--workdir=/", "--", s.guestName(),
+			"/usr/bin/podman", "--remote=false", "load"}) {
+			t.Fatal("unexpected VZ transport")
+		}
+		return "", nil
+	}
+	if s.importArchive(t.Context(), bad, run) == nil || s.importArchive(t.Context(), sum, run) != nil || calls != 1 {
+		t.Fatal("unexpected VZ import")
+	}
+	s = simulateOCI(t, "windows")
+	old := ReleaseEngineArchive
+	defer func() { ReleaseEngineArchive = old }()
+	ReleaseEngineArchive = sum
+	s.missing = true
+	loads := 0
+	const guestPath = "/usr/local/share/seenzus-gateway/engine.oci.tar"
+	s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
+		switch strings.Join(args[7:], " ") {
+		case "/usr/bin/sha256sum " + guestPath:
+			return sum + "  " + guestPath, nil
+		case "/usr/bin/podman --remote=false load --input " + guestPath:
+			loads++
+			s.missing = false
+			return "", nil
+		case "/usr/bin/podman --remote=false image inspect " + s.pin:
+			return s.command(ctx, bin, args...)
+		default:
+			t.Fatal(args)
+			return "", nil
+		}
+	}
+	if s.importArchive(t.Context(), bad, nil) == nil {
+		t.Fatal("unverified WSL input")
+	}
+	if id, err := s.image(t.Context()); err != nil || id != s.id || loads != 1 {
+		t.Fatal("missing WSL import", err)
+	}
+	s.missing, s.repo = true, "other"
+	if _, err := s.image(t.Context()); err == nil || loads != 2 {
+		t.Fatal("accepted wrong digest after load")
+	}
 }
 
 func simulateOCI(t *testing.T, platform string) *simulatedOCI {

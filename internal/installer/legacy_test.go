@@ -24,7 +24,19 @@ func init() {
 	}
 	args := os.Args[1:]
 	old := "sha256:" + strings.Repeat("b", 64)
+	marker := os.Getenv("GATEWAY_PULL_MARKER")
+	_, statErr := os.Stat(marker)
 	switch {
+	case args[0] == "pull" && marker != "":
+		if statErr == nil || os.WriteFile(marker, []byte(strings.Join(args, " ")), 0600) != nil {
+			os.Exit(9)
+		}
+		if os.Getenv("GATEWAY_PULL_RESULT") == "failure" {
+			fmt.Fprintln(os.Stderr, "PRIVATE")
+			os.Exit(1)
+		}
+	case args[0] == "info" && marker != "":
+		fmt.Println("11111111-2222-3333-4444-555555555555 linux/" + runtime.GOARCH)
 	case args[0] == "image" && args[1] == "ls":
 		if args[len(args)-1] == "seenzus-gateway-engine:2026.12.1" {
 			fmt.Println(old)
@@ -45,6 +57,15 @@ func init() {
 				info["RepoDigests"] = []string{pin}
 			}
 		case pin:
+			if marker != "" && statErr == nil {
+				switch os.Getenv("GATEWAY_PULL_RESULT") {
+				case "ok":
+					os.Setenv("GATEWAY_TARGET_ERROR", "")
+				case "mismatch":
+					info["RepoDigests"] = []string{pin + "b"}
+					os.Setenv("GATEWAY_TARGET_ERROR", "")
+				}
+			}
 			switch os.Getenv("GATEWAY_TARGET_ERROR") {
 			case "missing":
 				fmt.Fprintln(os.Stderr, "Error response from daemon: No such image: "+pin)
@@ -120,6 +141,63 @@ func init() {
 }
 
 var privilegedDockerLookup bool
+
+func TestConfirmedInstallPull(t *testing.T) {
+	if privilegedDockerLookup {
+		t.Skip("system Docker lookup cannot be replaced by a fixture")
+	}
+	original := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = original }()
+	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	for _, name := range []string{"desktop", "cli", "failure", "mismatch", "still-missing", "tag", "denied", "preview", "no-consent", "conflict", "sandbox", "cached"} {
+		t.Run(name, func(t *testing.T) {
+			p := sandbox(t)
+			fixtureDocker(t, p.Sandbox)
+			marker := filepath.Join(p.Sandbox, "pull")
+			t.Setenv("GATEWAY_PULL_MARKER", marker)
+			t.Setenv("GATEWAY_TARGET_ERROR", "missing")
+			t.Setenv("GATEWAY_PULL_RESULT", name)
+			t.Setenv("GATEWAY_FIXTURE_PIN", pin)
+			t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", pin)
+			engine.ReleaseEngine = pin
+			if name != "sandbox" {
+				p.Sandbox = "" // only call the image gate, never host installation
+			}
+			switch name {
+			case "desktop", "cli":
+				if name == "desktop" {
+					p.Gateway = &EmbeddedGateway{}
+				}
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", "")
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+			case "tag":
+				engine.ReleaseEngine = config.EngineRepository + ":1.2.3"
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", engine.ReleaseEngine)
+			case "conflict":
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", pin[:len(pin)-1]+"b")
+			case "denied", "cached":
+				t.Setenv("GATEWAY_TARGET_ERROR", name)
+			case "preview":
+				p.DryRun = true
+			case "no-consent":
+				p.Yes = false
+			}
+			err := p.verifyDocker(t.Context(), engine.Retention{})
+			ok := name == "desktop" || name == "cli" || name == "cached"
+			if (err == nil) != ok {
+				t.Fatalf("expected success=%t, got %v", ok, err)
+			}
+			if name == "desktop" || name == "cli" || name == "failure" || name == "mismatch" || name == "still-missing" {
+				command := "pull --platform linux/" + runtime.GOARCH + " " + pin
+				if readFixture(t, marker) != command || err != nil && (!strings.Contains(err.Error(), "docker "+command) || strings.Contains(err.Error(), "PRIVATE")) {
+					t.Fatal("unexpected command or diagnostic", err)
+				}
+			} else {
+				absent(t, marker)
+			}
+		})
+	}
+}
 
 func TestSignedPersonalRetainedRoot(t *testing.T) {
 	if privilegedDockerLookup {

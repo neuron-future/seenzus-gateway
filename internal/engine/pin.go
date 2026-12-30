@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/deploy"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
@@ -28,9 +29,9 @@ func verifyPinnedImage(run imageProbe, pin, selected, configured, arch string) e
 
 var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
 
-// MissingImage carries only the validated, embedded digest and target. Docker
+// MissingImage carries the validated pin, target and daemon identity. Docker
 // diagnostics may contain credentials or paths and must never reach the CLI.
-type MissingImage struct{ arch, pin string }
+type MissingImage struct{ arch, pin, daemon string }
 
 func (*MissingImage) Error() string {
 	return "The pinned engine image is missing from this Docker daemon."
@@ -51,31 +52,35 @@ func absent(raw string, err error, pin string) bool {
 
 var daemonID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
-// A missing-looking error alone is insufficient. Repeat the read-only probes
-// between two health checks on the same Linux daemon, without changing tags.
-func confirmMissing(run imageProbe, pin, arch string) bool {
-	health := func() string {
-		raw, err := run("info", "--format", "{{.ID}} {{.OSType}}/{{.Architecture}}")
-		id, platform, ok := strings.Cut(strings.TrimSpace(raw), " ")
-		if err != nil || !ok || !daemonID.MatchString(id) {
-			return ""
-		}
-		if arch == "amd64" && (platform == "linux/x86_64" || platform == "linux/amd64") ||
-			arch == "arm64" && (platform == "linux/aarch64" || platform == "linux/arm64") {
-			return id
-		}
+func healthyDaemon(run imageProbe, arch string) string {
+	raw, err := run("info", "--format", "{{.ID}} {{.OSType}}/{{.Architecture}}")
+	id, platform, ok := strings.Cut(strings.TrimSpace(raw), " ")
+	if err != nil || !ok || !daemonID.MatchString(id) {
 		return ""
 	}
-	id := health()
+	if arch == "amd64" && (platform == "linux/x86_64" || platform == "linux/amd64") ||
+		arch == "arm64" && (platform == "linux/aarch64" || platform == "linux/arm64") {
+		return id
+	}
+	return ""
+}
+
+// A missing-looking error alone is insufficient. Repeat the read-only probes
+// between two health checks on the same Linux daemon, without changing tags.
+func confirmMissing(run imageProbe, pin, arch string) string {
+	id := healthyDaemon(run, arch)
 	if id == "" {
-		return false
+		return ""
 	}
 	existing, err := run("image", "ls", "--quiet", "--no-trunc", config.BuiltinEngine)
 	if err != nil || strings.TrimSpace(existing) != "" {
-		return false
+		return ""
 	}
 	raw, err := run("image", "inspect", "--format", "{{json .}}", pin)
-	return absent(raw, err, pin) && health() == id
+	if absent(raw, err, pin) && healthyDaemon(run, arch) == id {
+		return id
+	}
+	return ""
 }
 
 // Only a separately confirmed personal rollback image can remain under
@@ -99,8 +104,10 @@ func verifyImages(run imageProbe, pin, selected, configured, arch, rollback, loc
 		}
 		raw, err := run("image", "inspect", "--format", "{{json .}}", ref)
 		if err != nil {
-			if ref == pin && strings.TrimSpace(existing) == "" && absent(raw, err, pin) && confirmMissing(run, pin, arch) {
-				return &MissingImage{arch: arch, pin: pin}
+			if ref == pin && strings.TrimSpace(existing) == "" && absent(raw, err, pin) {
+				if id := confirmMissing(run, pin, arch); id != "" {
+					return &MissingImage{arch: arch, pin: pin, daemon: id}
+				}
 			}
 			return errors.New("cannot verify local engine image")
 		}
@@ -166,6 +173,66 @@ type Retention struct {
 	Installed, AfterRemoval bool
 }
 
+// InstallPullError exposes only public release metadata, never Docker output.
+type InstallPullError struct {
+	Command      string
+	Verification bool
+}
+
+func (e *InstallPullError) Error() string {
+	message := "Pinned engine download failed. Check Docker and GHCR connectivity."
+	if e.Verification {
+		message = "Engine verification failed. Check the Docker context, digest, platform and Compose configuration. Keep existing images."
+	}
+	return message + " In the original Docker context run " + e.Command + " then repeat the dry-run."
+}
+
+// PullForInstall is only called under the user installation lock after consent.
+// The read-only gate remains the sole way to obtain a usable MissingImage.
+func (m *MissingImage) PullForInstall(ctx context.Context, root string) error {
+	if m.pin != ReleaseEngine || !config.ValidEngineImage(m.pin) || !strings.HasPrefix(m.pin, config.EngineRepository+"@sha256:") ||
+		m.arch != runtime.GOARCH || !daemonID.MatchString(m.daemon) {
+		return errors.New("invalid install engine pin")
+	}
+	failure := &InstallPullError{Command: "docker pull --platform linux/" + m.arch + " " + m.pin}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	bin, err := DockerPath()
+	if err != nil {
+		return failure
+	}
+	health := func() string { return healthyDaemon(installProbe(ctx, bin), m.arch) }
+	if health() != m.daemon {
+		failure.Verification = true
+		return failure
+	}
+	cmd, err := DockerCommand(ctx, bin, "pull", "--platform", "linux/"+m.arch, m.pin)
+	if err != nil {
+		return failure
+	}
+	config.HideWindow(cmd)
+	if cmd.Run() != nil {
+		return failure
+	}
+	if VerifyInstallEngine(ctx, root, m.pin, false, Retention{}) != nil || health() != m.daemon {
+		failure.Verification = true
+		return failure
+	}
+	return nil
+}
+
+func installProbe(ctx context.Context, docker string) imageProbe {
+	return func(args ...string) (string, error) {
+		cmd, err := DockerCommand(ctx, docker, args...)
+		if err != nil {
+			return "", err
+		}
+		config.HideWindow(cmd)
+		out, err := cmd.Output()
+		return string(out), err
+	}
+}
+
 func VerifyInstallEngine(ctx context.Context, root, selected string, machine bool, prior Retention) error {
 	rollback := prior.ID
 	if ReleaseEngine == "" {
@@ -186,15 +253,7 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	if err != nil {
 		return err
 	}
-	run := func(args ...string) (string, error) {
-		cmd, err := DockerCommand(ctx, docker, args...)
-		if err != nil {
-			return "", err
-		}
-		config.HideWindow(cmd)
-		out, err := cmd.Output()
-		return string(out), err
-	}
+	run := installProbe(ctx, docker)
 	// A pull cannot fix Compose errors. Defer only the confirmed absence
 	// until the remaining read-only checks have succeeded.
 	imageErr := verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, "", config.BuiltinEngine)
