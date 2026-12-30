@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -15,6 +17,9 @@ import (
 )
 
 var errNativeHTTP = config.NewError(4, "runtime_http_recovery", "Cannot verify the native engine loopback listener. Stop the engine, back up configuration.yaml and .storage/http, then restore the matching known-good loopback configuration before starting.")
+
+// Includes both slots, proxy networks, origins and any retained error text.
+const maxHTTPStore = 256 << 10
 
 func httpSeed(port int) string {
 	return fmt.Sprintf(`{"version":1,"minor_version":1,"key":"http","data":{"server_host":["127.0.0.1"],"server_port":%d}}`, port)
@@ -64,10 +69,41 @@ func (o httpObject) loopback(port int) bool {
 	return string(o["server_port"]) == strconv.Itoa(port) && json.Unmarshal(o["server_host"], &hosts) == nil && slices.Equal(hosts, []string{"127.0.0.1"})
 }
 
-// Core reads these fields directly on load and bind. A partial slot with
-// only host and port is not sufficient to start the listener.
+// Core restores the enum on BOTH slots, even for failed trials. Only
+// the selected slot is passed to make_server and the HTTP middleware.
+func (o httpObject) validProfile() bool {
+	switch string(o["ssl_profile"]) {
+	case `"intermediate_v6"`, `"modern_v6"`, `"intermediate_v4"`, `"modern_v4"`:
+		return true
+	}
+	return false
+}
+
+func validHTTPList(raw json.RawMessage, valid func(string) bool) bool {
+	// json.Unmarshal otherwise silently accepts null as an empty string.
+	var values []*string
+	if json.Unmarshal(raw, &values) != nil || values == nil {
+		return false
+	}
+	for _, v := range values {
+		if v == nil || valid != nil && !valid(*v) {
+			return false
+		}
+	}
+	return true
+}
+
+func validProxy(value string) bool {
+	if addr, err := netip.ParseAddr(value); err == nil {
+		return addr.Zone() == ""
+	}
+	// Python ip_network uses strict=True and rejects nonzero host bits.
+	p, err := netip.ParsePrefix(value)
+	return err == nil && p == p.Masked()
+}
+
 func (o httpObject) validStable(port int) bool {
-	if !o.loopback(port) || string(o["error"]) != "null" || string(o["error_message"]) != "null" {
+	if !o.loopback(port) || !o.validProfile() || string(o["error"]) != "null" || string(o["error_message"]) != "null" {
 		return false
 	}
 	for _, name := range []string{"ssl_peer_certificate_remote", "ip_ban_enabled", "use_x_frame_options"} {
@@ -75,15 +111,21 @@ func (o httpObject) validStable(port int) bool {
 			return false
 		}
 	}
-	switch string(o["ssl_profile"]) {
-	case `"intermediate_v6"`, `"modern_v6"`, `"intermediate_v4"`, `"modern_v4"`:
-	default:
+	if v := o["use_x_forwarded_for"]; v != nil && string(v) != "true" && string(v) != "false" {
 		return false
 	}
-	var origins []string
+	if v := o["trusted_proxies"]; v != nil && !validHTTPList(v, validProxy) {
+		return false
+	}
+	for _, key := range []string{"ssl_certificate", "ssl_peer_certificate", "ssl_key"} {
+		var path string
+		if raw := o[key]; raw != nil && (json.Unmarshal(raw, &path) != nil || strings.TrimSpace(path) == "" || strings.ContainsRune(path, 0)) {
+			return false
+		}
+	}
 	var stamp time.Time
 	threshold, err := strconv.Atoi(string(o["login_attempts_threshold"]))
-	return err == nil && threshold >= -1 && json.Unmarshal(o["cors_allowed_origins"], &origins) == nil && origins != nil &&
+	return err == nil && threshold >= -1 && validHTTPList(o["cors_allowed_origins"], nil) &&
 		json.Unmarshal(o["created_at"], &stamp) == nil && !stamp.IsZero()
 }
 
@@ -101,7 +143,7 @@ func legacyRollback(stable, pending httpObject, port int) bool {
 		if json.Unmarshal(slot["created_at"], &stamp) != nil || stamp.IsZero() || string(slot["error_message"]) != "null" ||
 			string(slot["ssl_peer_certificate_remote"]) != "false" || string(slot["ip_ban_enabled"]) != "true" ||
 			string(slot["login_attempts_threshold"]) != "-1" || string(slot["use_x_frame_options"]) != "true" ||
-			string(slot["ssl_profile"]) != `"intermediate_v6"` || json.Unmarshal(slot["cors_allowed_origins"], &origins) != nil || len(origins) != 1 {
+			string(slot["ssl_profile"]) != `"intermediate_v6"` || json.Unmarshal(slot["cors_allowed_origins"], &origins) != nil || len(origins) != 1 || origins[0] == "" {
 			return false
 		}
 	}
@@ -116,7 +158,7 @@ func checkNativeHTTP(dir *os.Root, port int, template func() (string, error)) er
 	var raw []byte
 	if err == nil {
 		defer store.Close()
-		previous, raw, err = readDiscoveryFile(store, "http")
+		previous, raw, err = readManagedFile(store, "http", maxHTTPStore)
 	}
 	missing := errors.Is(err, os.ErrNotExist)
 	var repaired []byte
@@ -134,10 +176,14 @@ func checkNativeHTTP(dir *os.Root, port int, template func() (string, error)) er
 			len(data) != 3 || string(data["yaml_migration_done"]) != "true" {
 			return errNativeHTTP
 		}
-		if stable.validStable(port) && string(data["pending"]) == "null" {
-			return nil
-		}
 		pending := parseHTTPObject(data["pending"])
+		if stable.validStable(port) {
+			if string(data["pending"]) == "null" || pending.validProfile() &&
+				(string(pending["error"]) == `"not_promoted"` || string(pending["error"]) == `"apply_failed"`) {
+				return nil
+			}
+			return errNativeHTTP
+		}
 		if !legacyRollback(stable, pending, port) {
 			return errNativeHTTP
 		}
@@ -180,7 +226,7 @@ func checkNativeHTTP(dir *os.Root, port int, template func() (string, error)) er
 		return err
 	}
 	defer store.Remove(name)
-	current, body, err := readDiscoveryFile(store, "http")
+	current, body, err := readManagedFile(store, "http", maxHTTPStore)
 	if err != nil || current == nil || !os.SameFile(previous, current) || !bytes.Equal(raw, body) {
 		return errNativeHTTP
 	}

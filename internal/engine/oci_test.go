@@ -223,6 +223,9 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 		if slices.Contains(a, "cat") {
 			return s.template, nil
 		}
+		if slices.Contains(a, "--entrypoint") && slices.Contains(a, probePython) {
+			return "available", nil
+		}
 		if s.created {
 			s.t.Fatal("duplicate run")
 		}
@@ -232,6 +235,11 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 			return "", errors.New("lost acknowledgement")
 		}
 		return s.cid, nil
+	case "exec":
+		if !s.running || !slices.Equal(a, []string{"exec", s.cid, probePython, "-IS", "-c", listenerProbe, "18123"}) {
+			s.t.Fatal("invalid listener check")
+		}
+		return "0100007F:46CB", nil
 	case "stop", "restart", "start":
 		if a[len(a)-1] != s.cid {
 			s.t.Fatal("mutable container name")

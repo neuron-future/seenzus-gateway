@@ -247,6 +247,7 @@ type restartPolicy struct {
 
 type containerState struct {
 	id, image, status      string
+	startedAt              string
 	running, stoppedByUser bool
 	policy                 restartPolicy
 	env                    []string
@@ -272,7 +273,20 @@ func (r *ociRuntime) container(ctx context.Context) (containerState, error) {
 	if !imageID.MatchString("sha256:" + raw) {
 		return containerState{}, errors.New("ambiguous OCI instance")
 	}
+	return r.inspectOwned(ctx, raw, true)
+}
+
+func (r *ociRuntime) inspectOwned(ctx context.Context, raw string, requireName bool) (containerState, error) {
+	name := r.client.Project()
 	body, err := r.podman(ctx, "container", "inspect", raw)
+	if err != nil && !requireName {
+		// After stop, only an exact ID lookup can confirm concurrent removal.
+		ids, listErr := r.podman(ctx, "ps", "-a", "--no-trunc", "--filter", "id="+raw, "--format", "{{.ID}}")
+		if listErr == nil && ids == "" {
+			return containerState{}, nil
+		}
+		return containerState{}, errors.Join(err, listErr)
+	}
 	var items []struct {
 		ID, Image, Name string
 		Config          struct {
@@ -281,16 +295,18 @@ func (r *ociRuntime) container(ctx context.Context) (containerState, error) {
 		}
 		State struct {
 			Running, StoppedByUser bool
-			Status                 string
+			Status, StartedAt      string
 		}
 		HostConfig struct{ RestartPolicy restartPolicy }
 	}
-	if err != nil || json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].ID != raw || strings.TrimPrefix(items[0].Name, "/") != name || items[0].Config.Labels[ownerLabel] != name || items[0].Config.Labels["ai.seenzus.runtime"] != r.bundle {
+	if err != nil || json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].ID != raw ||
+		requireName && strings.TrimPrefix(items[0].Name, "/") != name ||
+		items[0].Config.Labels[ownerLabel] != name || items[0].Config.Labels["ai.seenzus.runtime"] != r.bundle {
 		return containerState{}, errors.New("cannot confirm OCI instance ownership")
 	}
 	item := items[0]
 	return containerState{id: raw, image: strings.TrimPrefix(item.Image, "sha256:"), running: item.State.Running,
-		status: item.State.Status, stoppedByUser: item.State.StoppedByUser, policy: item.HostConfig.RestartPolicy, env: item.Config.Env}, nil
+		status: item.State.Status, startedAt: item.State.StartedAt, stoppedByUser: item.State.StoppedByUser, policy: item.HostConfig.RestartPolicy, env: item.Config.Env}, nil
 }
 
 func (r *ociRuntime) Running(ctx context.Context) (bool, error) {
@@ -326,7 +342,7 @@ func (r *ociRuntime) Stop(ctx context.Context) error {
 func (r *ociRuntime) stopOwned(ctx context.Context, state containerState) error {
 	for attempt := 0; ; attempt++ {
 		_, stopErr := r.podman(ctx, "stop", "--time", "30", state.id)
-		now, err := r.container(ctx)
+		now, err := r.inspectOwned(ctx, state.id, false)
 		if err != nil {
 			return errors.Join(stopErr, err)
 		}
@@ -432,6 +448,11 @@ func (r *ociRuntime) start(ctx context.Context, restart bool) error {
 	if st, err := os.Lstat(filepath.Join(r.Launch().EngineDir, "configuration.yaml")); err != nil || !st.Mode().IsRegular() {
 		return errors.New("expected a regular engine configuration")
 	}
+	if !state.running {
+		if err := r.checkBind(ctx, id); err != nil {
+			return err
+		}
+	}
 	if state.id != "" {
 		if !r.policyOK(state) {
 			if _, err = r.podman(ctx, "update", "--restart=on-failure:3", state.id); err != nil {
@@ -444,7 +465,7 @@ func (r *ociRuntime) start(ctx context.Context, restart bool) error {
 		}
 		if state.running {
 			if !restart {
-				return nil
+				return r.confirmStart(ctx, state.id, id, nil)
 			}
 			_, err = r.podman(ctx, "restart", "--time", "30", state.id)
 		} else {
@@ -503,10 +524,23 @@ func (r *ociRuntime) confirmStart(ctx context.Context, cid, image string, launch
 		return errors.Join(launchErr, err)
 	}
 	if launchErr == nil && ctx.Err() == nil && current.id == cid && current.image == image && current.running && r.policyOK(current) {
-		return nil
+		// Running does not prove that HTTP started. Recovery mode can
+		// select a wildcard listener even after a successful bind probe.
+		launchErr = r.checkListener(ctx, cid)
+		if launchErr == nil {
+			var after containerState
+			after, launchErr = r.inspectOwned(ctx, cid, true)
+			// An automatic retry keeps its ID but invalidates the socket sample.
+			if launchErr == nil && after.image == image && after.running && after.startedAt == current.startedAt && r.policyOK(after) && ctx.Err() == nil {
+				return nil
+			}
+		}
 	}
 	if current.id != "" && current.image == image && (cid == "" || cid == current.id) {
-		err = r.stopOwned(recoverCtx, current)
+		// Give cleanup a fresh budget even if listener verification timed out.
+		stopCtx, end := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer end()
+		err = r.stopOwned(stopCtx, current)
 	}
 	return errors.Join(fmt.Errorf("engine startup was not confirmed for %s", r.client.Project()), launchErr, ctx.Err(), err)
 }

@@ -65,7 +65,10 @@ func (c *Client) RefreshDiscovery() error {
 
 // Only consider small regular files. A nil body denotes an operator file.
 func readDiscoveryFile(dir *os.Root, name string) (os.FileInfo, []byte, error) {
-	const limit = 4096
+	return readManagedFile(dir, name, 4096)
+}
+
+func readManagedFile(dir *os.Root, name string, limit int64) (os.FileInfo, []byte, error) {
 	st, err := dir.Lstat(name)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
 		return nil, nil, err
@@ -76,9 +79,12 @@ func readDiscoveryFile(dir *os.Root, name string) (os.FileInfo, []byte, error) {
 	}
 	defer f.Close()
 	if held, err := f.Stat(); err != nil || !os.SameFile(st, held) {
-		return nil, nil, errors.New("integration discovery file changed")
+		return nil, nil, errors.New("managed file changed")
 	}
 	body, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(body)) > limit {
+		return nil, nil, err
+	}
 	return st, body, err
 }
 
