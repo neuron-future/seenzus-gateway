@@ -17,6 +17,8 @@ import (
 
 // Service parameters are device-local. Every call supplies explicit registry-owned
 // entity IDs; selector expansion and forwarding arbitrary endpoints are disallowed.
+// A scene is a registered upstream trigger. We verify the trigger's
+// identity, source and visibility, not the bridge's internal members.
 var services = map[string]map[string]string{
 	"switch":              {"turn_on": "", "turn_off": "", "toggle": ""},
 	"light":               {"turn_on": "brightness brightness_pct color_temp_kelvin color_temp rgb_color hs_color xy_color transition effect", "turn_off": "transition", "toggle": "transition"},
@@ -37,7 +39,6 @@ var services = map[string]map[string]string{
 	"vacuum":              {"start": "", "stop": "", "pause": "", "return_to_base": "", "clean_spot": "", "set_fan_speed": "fan_speed"},
 	"water_heater":        {"turn_on": "", "turn_off": "", "set_temperature": "temperature operation_mode", "set_operation_mode": "operation_mode", "set_away_mode": "away_mode"},
 	"valve":               {"open_valve": "", "close_valve": "", "stop_valve": "", "set_valve_position": "position", "toggle": ""},
-	"gas":                 {"turn_on": "", "turn_off": "", "toggle": ""},
 	"alarm_control_panel": {"alarm_disarm": "code", "alarm_arm_home": "code", "alarm_arm_away": "code", "alarm_arm_night": "code", "alarm_arm_vacation": "code", "alarm_arm_custom_bypass": "code", "alarm_trigger": "code"},
 	"media_player":        {"turn_on": "", "turn_off": "", "toggle": "", "volume_set": "volume_level", "volume_mute": "is_volume_muted", "volume_up": "", "volume_down": "", "media_play": "", "media_pause": "", "media_stop": "", "media_next_track": "", "media_previous_track": ""},
 }
@@ -461,8 +462,20 @@ func CheckService(domain, service string, body object, _ bool) error {
 		if _, ok := body[fields]; !ok {
 			return invalid()
 		}
+		if integerPercent(domain, service) {
+			n, _ := number(body[fields]) // Already validated as a percentage.
+			if n != math.Trunc(n) {
+				return invalid()
+			}
+		}
 	}
 	return nil
+}
+
+// Core coerces these percentages to integers before invoking the entity.
+func integerPercent(domain, service string) bool {
+	return domain == "valve" && service == "set_valve_position" ||
+		domain == "climate" && service == "set_humidity"
 }
 
 func finiteNumber(v any) bool {
@@ -533,6 +546,11 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity) (*
 	scopedBody := object{}
 	for k, v := range body {
 		scopedBody[k] = v
+	}
+	if integerPercent(domain, service) {
+		key := services[domain][service]
+		n, _ := number(scopedBody[key])
+		scopedBody[key] = int(n) // Use the same value for dispatch and readback.
 	}
 	if mired, ok := scopedBody["color_temp"]; ok {
 		n, valid := number(mired)

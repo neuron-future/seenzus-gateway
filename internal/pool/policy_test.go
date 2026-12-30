@@ -120,7 +120,6 @@ func TestDeviceActionsIgnoreRiskLabels(t *testing.T) {
 		{"valve.set_valve_position", "open", object{"position": 50}, object{"current_position": 50}},
 		{"alarm_control_panel.alarm_disarm", "disarmed", object{}, nil},
 		{"alarm_control_panel.alarm_arm_away", "armed_away", object{}, nil},
-		{"gas.turn_on", "on", object{}, nil},
 		{"script.turn_on", "on", object{}, nil},
 		{"input_boolean.turn_on", "on", object{}, nil},
 		{"input_number.set_value", "45", object{"value": 45}, nil},
@@ -175,6 +174,34 @@ func TestDeviceActionTransitions(t *testing.T) {
 		f.beforeState = tc.to
 		if confirmed(Entity{State: tc.to}, Entity{Domain: domain, State: tc.to, Available: true}, service, object{"entity_id": id}) {
 			t.Errorf("%s confirmed stale state", tc.action)
+		}
+	}
+}
+
+func TestBridgeSceneScope(t *testing.T) {
+	// Lutron Caséta exposes a Smart Bridge scene with a last-activated
+	// timestamp, but no list of the devices programmed into the scene.
+	const id = "scene.evening"
+	p, f := policyPool(policyTarget{id: id, platform: "lutron_caseta", device: object{"name": "Smart Bridge"}, attrs: object{"friendly_name": "Evening"}})
+	f.beforeState, f.returnState = "unknown", "2026-12-30T12:00:00Z"
+	body := object{"entity_id": id}
+	result, err := p.Call(t.Context(), "scene", "turn_on", body, false)
+	if err != nil || obj(result)["confirmed"] != true || f.posts != 1 || len(f.posted) != 1 || strings.Join(targetIDs(f.posted["entity_id"]), ",") != id {
+		t.Fatalf("unexpected scene dispatch: %v %v", f.posted, err)
+	}
+	for _, change := range []object{{"hidden_by": "user"}, {"id": "reassigned"}, {"config_entry_id": "other"}} {
+		run, err := p.PrepareControl("scene", "turn_on", body, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := obj(f.registry[0])
+		for k, v := range change {
+			old := row[k]
+			row[k] = v
+			if _, err = run(t.Context()); err == nil || f.posts != 1 {
+				t.Fatalf("scene change %s not caught", k)
+			}
+			row[k] = old
 		}
 	}
 }

@@ -281,6 +281,8 @@ func withState(e Entity, s object) Entity {
 	e.Available = e.State != "unavailable"
 	raw := obj(s["attributes"])
 	e.Attributes = cleanAttrs(raw)
+	// Only explicit membership is detectable here. A bridge-defined scene
+	// may expose no member fields even when it operates multiple devices.
 	e.indirect = false
 	for _, key := range []string{"entity_id", "entity_ids", "children", "group_members", "members"} {
 		if _, present := raw[key]; present {

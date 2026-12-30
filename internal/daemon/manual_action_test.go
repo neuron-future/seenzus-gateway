@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ type deviceEngine struct {
 	mu        sync.Mutex
 	states    map[string]string
 	posts     []string
+	settings  map[string]map[string]any
 	loseReply bool
 }
 
@@ -72,16 +74,39 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.posts = append(e.posts, action)
 		domain, service, _ := strings.Cut(action, "/")
 		next := map[string]string{"unlock": "unlocked", "open": "open", "lock": "locked", "turn_on": "on", "turn_off": "off"}[service]
-		for id := range e.states {
-			if strings.HasPrefix(id, domain+".") {
-				e.states[id] = next
+		if e.settings != nil {
+			var data wire
+			if json.NewDecoder(r.Body).Decode(&data) != nil {
+				http.Error(w, "invalid settings", 400)
+				return
+			}
+			ids, _ := data["entity_id"].([]any)
+			if len(ids) != 1 {
+				http.Error(w, "invalid target", 400)
+				return
+			}
+			id, _ := ids[0].(string)
+			delete(data, "entity_id")
+			e.settings[id] = data
+			if mode, ok := data["operation_mode"].(string); ok {
+				e.states[id] = mode
+			}
+		} else {
+			for id := range e.states {
+				if strings.HasPrefix(id, domain+".") {
+					e.states[id] = next
+				}
 			}
 		}
 		if e.loseReply {
 			panic(http.ErrAbortHandler)
 		}
 	} else if id, ok := strings.CutPrefix(r.URL.Path, "/api/states/"); ok {
-		out = wire{"entity_id": id, "state": e.states[id], "attributes": wire{"friendly_name": id}}
+		attrs := wire{"friendly_name": id}
+		for k, v := range e.settings[id] {
+			attrs[k] = v
+		}
+		out = wire{"entity_id": id, "state": e.states[id], "attributes": attrs}
 	} else if r.URL.Path == "/api/states" {
 		rows := []any{}
 		for id, state := range e.states {
@@ -319,5 +344,35 @@ func TestSinglePressLocalNoPartialControl(t *testing.T) {
 				t.Fatalf("partial control %s %s: %s calls=%s", path, args, w.Body, fake.sent())
 			}
 		}
+	}
+}
+
+func TestMCPDeviceSettingsEndToEnd(t *testing.T) {
+	type wire = map[string]any
+	fake := &deviceEngine{states: map[string]string{"vacuum.floor": "idle", "water_heater.tank": "eco"}, settings: map[string]wire{}}
+	s, _ := deviceFixture(t, fake)
+	_, agent, err := s.agents.Issue("automation", access.Admin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		id, service string
+		data        wire
+	}{
+		{"vacuum.floor", "vacuum.set_fan_speed", wire{"fan_speed": "turbo"}},
+		{"water_heater.tank", "water_heater.set_operation_mode", wire{"operation_mode": "electric"}},
+		{"water_heater.tank", "water_heater.set_away_mode", wire{"away_mode": true}},
+		{"water_heater.tank", "water_heater.set_away_mode", wire{"away_mode": "off"}},
+		{"water_heater.tank", "water_heater.set_temperature", wire{"temperature": 52.0, "operation_mode": "eco"}},
+	} {
+		args := wire{"id": tc.id, "service": tc.service, "data": tc.data}
+		r := entryReq(localOrigin, "/mcp", wire{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": wire{"name": "seenzus_gateway_control_device", "arguments": args}}, false)
+		r.Header.Set("Authorization", "Bearer "+agent)
+		w := entryResponse(s, r)
+		fake.mu.Lock()
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "confirmed") || len(fake.posts) != i+1 || fake.posts[i] != strings.Replace(tc.service, ".", "/", 1) || !reflect.DeepEqual(fake.settings[tc.id], tc.data) {
+			t.Errorf("%s: status %d posts %v settings %v", tc.service, w.Code, fake.posts, fake.settings)
+		}
+		fake.mu.Unlock()
 	}
 }

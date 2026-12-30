@@ -31,7 +31,7 @@ func TestDeviceChatCommand(t *testing.T) {
 	}
 	devices, registry, states := []object{}, []object{}, []object{}
 	byID := map[string]object{}
-	for _, id := range []string{ac, "lock.front", "switch.gas", "water_heater.tank", "valve.line", "gas.line", "alarm_control_panel.home", "number.heater", "select.mode", "vacuum.room", "button.heater"} {
+	for _, id := range []string{ac, "lock.front", "switch.gas", "water_heater.tank", "valve.line", "valve.gas_line", "alarm_control_panel.home", "number.heater", "select.mode", "vacuum.room", "button.heater"} {
 		d := object{"id": id, "name": id, "config_entries": []string{"account"}}
 		if id == ac {
 			d["name"] = "格力-云佳空调伴侣"
@@ -40,6 +40,9 @@ func TestDeviceChatCommand(t *testing.T) {
 		devices = append(devices, d)
 		registry = append(registry, object{"id": "r-" + id, "entity_id": id, "device_id": id, "config_entry_id": "account", "platform": "mqtt"})
 		attrs := object{}
+		if id == "valve.gas_line" {
+			attrs["device_class"] = "gas"
+		}
 		if id == "number.heater" {
 			attrs["unit_of_measurement"] = "°C"
 		}
@@ -113,7 +116,7 @@ func TestDeviceChatCommand(t *testing.T) {
 					obj(row["attributes"])[k] = v
 				}
 			}
-			next := map[string]string{"climate/turn_on": "cool", "switch/turn_on": "on", "lock/unlock": "unlocked", "gas/turn_on": "on", "valve/open_valve": "open", "alarm_control_panel/alarm_disarm": "disarmed", "water_heater/turn_on": "eco", "vacuum/start": "cleaning", "button/press": "2026-12-30T13:00:00Z", "select/select_next": "unlock", "select/select_previous": "heat"}
+			next := map[string]string{"climate/turn_on": "cool", "switch/turn_on": "on", "lock/unlock": "unlocked", "valve/open_valve": "open", "alarm_control_panel/alarm_disarm": "disarmed", "water_heater/turn_on": "eco", "vacuum/start": "cleaning", "button/press": "2026-12-30T13:00:00Z", "select/select_next": "unlock", "select/select_previous": "heat"}
 			if state := next[strings.TrimPrefix(r.URL.Path, "/api/services/")]; state != "" {
 				row["state"] = state
 			}
@@ -164,7 +167,7 @@ func TestDeviceChatCommand(t *testing.T) {
 		{"switch/turn_on", "switch.gas", object{}},
 		{"water_heater/turn_on", "water_heater.tank", object{}},
 		{"valve/open_valve", "valve.line", object{}},
-		{"gas/turn_on", "gas.line", object{}},
+		{"valve/open_valve", "valve.gas_line", object{}},
 		{"alarm_control_panel/alarm_disarm", "alarm_control_panel.home", object{}},
 	} {
 		t.Run(tc.action+strconv.Itoa(i), func(t *testing.T) {

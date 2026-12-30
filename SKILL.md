@@ -55,7 +55,7 @@ Start device discovery with `seenzus-gateway device list --fields id,name,online
 
 ## Device actions
 
-Use the authorized device and service requested by the user. AI and manual callers have the same device actions under the same write permissions, including locks, heating equipment, alarms and valves. Verify the target and inspect its reported capabilities. For cooling at 17 degrees, send `climate.set_temperature` with `{"temperature":17,"hvac_mode":"cool"}` in one call. Never put credentials or unlock codes in chat.
+Use the authorized device and service requested by the user. Device permissions apply equally to AI and manual callers, including for locks, heating equipment, alarms and valves. MCP does not accept the `code` field. If a device requires a PIN, use its trusted operator interface. For `scene.turn_on`, the gateway verifies the scene entity but cannot verify the bridge’s internal members. Verify the target and inspect its reported capabilities. For cooling at 17 degrees, send `climate.set_temperature` with `{"temperature":17,"hvac_mode":"cool"}` in one call. Never put credentials or unlock codes in chat.
 
 On `readback_timeout` or an unknown control outcome, check current device state and timestamps first. Never automatically repeat the command. If an older gateway returns `manual_action_required`, show its message and stop.
 

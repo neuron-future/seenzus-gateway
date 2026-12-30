@@ -115,9 +115,15 @@ For light control, `color_temp` is measured in mireds. seenzus-gateway sends `co
 
 ### Device service permissions
 
-AI, Chat, automation and manual callers with the same write access use the same device services. This includes lock and alarm operations, gas and heater switches, temperature settings, valves, vacuum cleaners, buttons, and select options. The gateway applies no additional rules based on names, device classes, sibling entities, keywords or initiator metadata. Use a read-only credential when control is unnecessary.
+AI, Chat, automation and manual callers share device ownership and write access checks. The gateway applies no extra rules based on names, device classes, sibling entities, keywords or initiator metadata. Use a read-only credential when control is unnecessary.
 
-Choose a direct registered entity belonging to an authorized device. The local API accepts one unambiguous target. MQTT service commands can address up to 64 explicit IDs in one domain. All targets must pass the same ownership checks. Only device-scoped services with validated parameters are supported. A scene, script or input helper without a registered device and source is outside the pool. Arbitrary service paths, nested selectors, dynamic scripts, command payloads and templates are unavailable.
+The device service table covers 21 domains. Gas valves use `valve` services such as `valve.open_valve` with `device_class=gas` on the entity. Gas sensors provide readings only. Both `valve.set_valve_position` (`position`) and `climate.set_humidity` (`humidity`) require whole percentages from 0 to 100. Preview and execution reject fractional values.
+
+The local API accepts one unambiguous target. MQTT service commands accept up to 64 explicit IDs in one domain. Each explicit target must belong to an authorized device and a loaded source. Recognized group membership fields disqualify a target. Arbitrary service paths, nested selectors, dynamic scripts, command payloads and templates are unavailable.
+
+`scene.turn_on` triggers a scene defined by the upstream engine or bridge. The gateway verifies the scene entity's registry identity, device, source and visibility. It does not expand or validate the bridge's internal scene members. A bridge such as Lutron Caséta can omit the member list entirely. The ID limit applies only to explicit scene IDs. A scene can affect devices outside the pool, and its activation timestamp cannot confirm each member's state.
+
+The MCP control tool accepts `fan_speed` for `vacuum.set_fan_speed`, `operation_mode` for `water_heater.set_operation_mode` or alongside `temperature` for `water_heater.set_temperature`, and `away_mode` (boolean or `"on"`/`"off"`) for `water_heater.set_away_mode`. Authenticated device HTTP and MQTT service requests can supply `code` for lock and alarm services. MCP rejects `code` over both HTTP and stdio. Never send a PIN through chat or MCP. If the device requires one, use its trusted operator interface.
 
 For example, `climate.set_temperature` accepts `{"temperature":17,"hvac_mode":"cool"}`. Device capabilities, operating limits and required codes are enforced by the engine or the device. A preview validates the service and parameters against the current pool without dispatching a request. See [device permissions](ARCHITECTURE.md#设备控制权限) and [connector commands](GATEWAY_INTEGRATIONS.md#本人操作标记).
 

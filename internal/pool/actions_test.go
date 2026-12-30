@@ -49,3 +49,47 @@ func TestDeviceActionValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreGasValveServices(t *testing.T) {
+	catalog := Services()
+	if _, exists := catalog["gas"]; exists || len(catalog) != 21 {
+		t.Errorf("unexpected Core service domains: %d, gas=%v", len(catalog), exists)
+	}
+	if _, exists := obj(catalog["valve"])["open_valve"]; !exists {
+		t.Error("missing valve.open_valve")
+	}
+	if CheckService("gas", "turn_on", object{"entity_id": "gas.line"}, false) == nil {
+		t.Error("accepted nonexistent gas service")
+	}
+}
+
+func TestIntegerDevicePercentages(t *testing.T) {
+	for _, tc := range []struct{ domain, service, key, attribute, state string }{
+		{"valve", "set_valve_position", "position", "current_position", "open"},
+		{"climate", "set_humidity", "humidity", "humidity", "cool"},
+	} {
+		t.Run(tc.service, func(t *testing.T) {
+			id := tc.domain + ".sample"
+			p, f := policyPool(policyTarget{id: id, attrs: object{tc.attribute: 55.0}})
+			f.returnState = tc.state
+			body := object{"entity_id": id, tc.key: 55.5}
+			if _, err := p.Call(t.Context(), tc.domain, tc.service, body, true); err == nil {
+				t.Error("fractional preview accepted")
+			}
+			if _, err := p.PrepareControl(tc.domain, tc.service, body, false); err == nil || f.posts != 0 {
+				t.Error("fractional request accepted for dispatch")
+			}
+			for _, value := range []any{55.0, 55} {
+				body[tc.key] = value
+				before := f.posts
+				if _, err := p.Call(t.Context(), tc.domain, tc.service, body, true); err != nil || f.posts != before {
+					t.Fatalf("preview: %v", err)
+				}
+				got, err := p.Call(t.Context(), tc.domain, tc.service, body, false)
+				if err != nil || obj(got)["confirmed"] != true || f.posts != before+1 || f.posted[tc.key] != 55 {
+					t.Fatalf("expected integer payload and confirmation: %v %v", f.posted, err)
+				}
+			}
+		})
+	}
+}
