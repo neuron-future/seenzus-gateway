@@ -2,7 +2,10 @@ package seenzus
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
 type localReceipt struct {
@@ -42,7 +45,8 @@ func (s *localServer) commandStateAbort(ctx context.Context, wake <-chan struct{
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, a := range s.commands {
-		if a.entity != entity || a.state != state || !time.Now().Before(a.until) {
+		domain, _, _ := strings.Cut(entity, ".")
+		if a.entity != entity || !pool.PowerStateMatches(domain, a.state, state) || !time.Now().Before(a.until) {
 			continue
 		}
 		s.mu.Unlock()
@@ -59,7 +63,7 @@ func (s *localServer) commandStateAbort(ctx context.Context, wake <-chan struct{
 			return false, false
 		}
 		s.mu.Lock()
-		if s.commands[id] == a && a.updated == updated {
+		if s.commands[id] == a && a.state == state && a.updated == updated {
 			delete(s.commands, id)
 			return true, false
 		}

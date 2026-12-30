@@ -18,15 +18,28 @@ import (
 // Service parameters are device-local. Every call supplies explicit registry-owned
 // entity IDs; selector expansion and forwarding arbitrary endpoints are disallowed.
 var services = map[string]map[string]string{
-	"switch":     {"turn_on": "", "turn_off": "", "toggle": ""},
-	"light":      {"turn_on": "brightness brightness_pct color_temp_kelvin color_temp rgb_color hs_color xy_color transition effect", "turn_off": "transition", "toggle": "transition"},
-	"fan":        {"turn_on": "percentage preset_mode", "turn_off": "", "toggle": "", "set_percentage": "percentage", "set_preset_mode": "preset_mode", "oscillate": "oscillating", "set_direction": "direction"},
-	"cover":      {"open_cover": "", "close_cover": "", "stop_cover": "", "set_cover_position": "position", "open_cover_tilt": "", "close_cover_tilt": "", "stop_cover_tilt": "", "set_cover_tilt_position": "tilt_position"},
-	"climate":    {"set_temperature": "temperature target_temp_high target_temp_low hvac_mode", "set_hvac_mode": "hvac_mode", "set_fan_mode": "fan_mode", "set_preset_mode": "preset_mode", "set_swing_mode": "swing_mode", "set_humidity": "humidity", "turn_on": "", "turn_off": "", "toggle": ""},
-	"lock":       {"lock": "code", "unlock": "code", "open": "code"},
-	"humidifier": {"turn_on": "", "turn_off": "", "toggle": "", "set_humidity": "humidity", "set_mode": "mode"},
-	"number":     {"set_value": "value"}, "select": {"select_option": "option", "select_next": "cycle", "select_previous": "cycle"},
-	"media_player": {"volume_set": "volume_level", "volume_mute": "is_volume_muted", "volume_up": "", "volume_down": "", "media_play": "", "media_pause": "", "media_stop": "", "media_next_track": "", "media_previous_track": ""},
+	"switch":              {"turn_on": "", "turn_off": "", "toggle": ""},
+	"light":               {"turn_on": "brightness brightness_pct color_temp_kelvin color_temp rgb_color hs_color xy_color transition effect", "turn_off": "transition", "toggle": "transition"},
+	"fan":                 {"turn_on": "percentage preset_mode", "turn_off": "", "toggle": "", "set_percentage": "percentage", "set_preset_mode": "preset_mode", "oscillate": "oscillating", "set_direction": "direction"},
+	"cover":               {"open_cover": "", "close_cover": "", "stop_cover": "", "set_cover_position": "position", "open_cover_tilt": "", "close_cover_tilt": "", "stop_cover_tilt": "", "set_cover_tilt_position": "tilt_position"},
+	"climate":             {"set_temperature": "temperature target_temp_high target_temp_low hvac_mode", "set_hvac_mode": "hvac_mode", "set_fan_mode": "fan_mode", "set_preset_mode": "preset_mode", "set_swing_mode": "swing_mode", "set_humidity": "humidity", "turn_on": "", "turn_off": "", "toggle": ""},
+	"lock":                {"lock": "code", "unlock": "code", "open": "code"},
+	"humidifier":          {"turn_on": "", "turn_off": "", "toggle": "", "set_humidity": "humidity", "set_mode": "mode"},
+	"number":              {"set_value": "value"},
+	"select":              {"select_option": "option", "select_next": "cycle", "select_previous": "cycle", "select_first": "", "select_last": ""},
+	"button":              {"press": ""},
+	"input_button":        {"press": ""},
+	"input_boolean":       {"turn_on": "", "turn_off": "", "toggle": ""},
+	"input_number":        {"set_value": "value", "increment": "", "decrement": ""},
+	"input_select":        {"select_option": "option", "select_next": "cycle", "select_previous": "cycle", "select_first": "", "select_last": ""},
+	"scene":               {"turn_on": "transition"},
+	"script":              {"turn_on": "", "turn_off": "", "toggle": ""},
+	"vacuum":              {"start": "", "stop": "", "pause": "", "return_to_base": "", "clean_spot": "", "set_fan_speed": "fan_speed"},
+	"water_heater":        {"turn_on": "", "turn_off": "", "set_temperature": "temperature operation_mode", "set_operation_mode": "operation_mode", "set_away_mode": "away_mode"},
+	"valve":               {"open_valve": "", "close_valve": "", "stop_valve": "", "set_valve_position": "position", "toggle": ""},
+	"gas":                 {"turn_on": "", "turn_off": "", "toggle": ""},
+	"alarm_control_panel": {"alarm_disarm": "code", "alarm_arm_home": "code", "alarm_arm_away": "code", "alarm_arm_night": "code", "alarm_arm_vacation": "code", "alarm_arm_custom_bypass": "code", "alarm_trigger": "code"},
+	"media_player":        {"turn_on": "", "turn_off": "", "toggle": "", "volume_set": "volume_level", "volume_mute": "is_volume_muted", "volume_up": "", "volume_down": "", "media_play": "", "media_pause": "", "media_stop": "", "media_next_track": "", "media_previous_track": ""},
 }
 
 func Services() object {
@@ -90,10 +103,12 @@ func (p *Pool) Do(ctx context.Context, action string, args object) (any, error) 
 				if _, ok := value.(bool); !ok {
 					return nil, invalid()
 				}
-			case "domain", "service", "data":
-			case "initiator", "source", "by_person":
-				// Agent-supplied identity claims never affect the verdict.
-				if byPerson(ctx) {
+			case "domain", "service":
+				if str(value) == "" {
+					return nil, invalid()
+				}
+			case "data":
+				if obj(value) == nil {
 					return nil, invalid()
 				}
 			default:
@@ -109,9 +124,6 @@ func (p *Pool) Do(ctx context.Context, action string, args object) (any, error) 
 			domain, service = l, r
 		}
 		body := object{}
-		if args["data"] != nil && obj(args["data"]) == nil {
-			return nil, invalid()
-		}
 		for k, v := range obj(args["data"]) {
 			body[k] = v
 		}
@@ -368,23 +380,16 @@ func (p *Pool) liveTargets(ctx context.Context, ids []string, expected map[strin
 	live := build(r, d, c, states, "").entities
 	for _, id := range ids {
 		cached, ok := p.entity(id)
-		if cached.indirect || live[id].indirect {
-			return nil, manualOnly()
-		}
 		if !ok || !sameTarget(expected[id], cached) || !sameTarget(expected[id], live[id]) {
 			return nil, safeMiss()
 		}
-		// Only a full pool refresh sees sibling states. Keep risks found
-		// since preparation even if the selected target looks ordinary.
-		e := live[id]
-		e.risk |= cached.risk
-		live[id] = e
+
 	}
 	return live, nil
 }
 
 func (p *Pool) call(ctx context.Context, domain, service string, body object, dry bool, selected *Entity) (any, error) {
-	plan, err := p.prepare(domain, service, body, selected, byPerson(ctx))
+	plan, err := p.prepare(domain, service, body, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -396,9 +401,9 @@ func (p *Pool) call(ctx context.Context, domain, service string, body object, dr
 
 // PrepareControl pins the selected registry records before the connector records
 // its operation claim. A reassignment while claiming cannot select a new device.
-// byPerson reports that the connector verified a person's own action.
-func (p *Pool) PrepareControl(domain, service string, body object, byPerson bool) (func(context.Context) (any, error), error) {
-	plan, err := p.prepare(domain, service, body, nil, byPerson)
+// The legacy initiator bit has no effect on authorization or validation.
+func (p *Pool) PrepareControl(domain, service string, body object, _ bool) (func(context.Context) (any, error), error) {
+	plan, err := p.prepare(domain, service, body, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -421,35 +426,92 @@ type controlPlan struct {
 	ids             []string
 	expected        map[string]Entity
 	body            object
-	singlePress     bool
 }
 
-// CheckService lets a remote connector apply the same service allowlist
-// before checking the availability of its device pool.
-func CheckService(domain, service string, body object, byPerson bool) error {
-	if _, ok := services[domain][service]; !ok {
-		// Some restricted equipment has no supported action at all. An agent
-		// still gets the answer that tells the user what to do.
-		if (domain == "water_heater" || domain == "valve") && !byPerson && !switchesOff(service, body) {
-			return manualOnly()
+// CheckService only exposes fixed, entity-scoped endpoints. The initiator
+// is legacy metadata and never changes the service or parameter contract.
+func CheckService(domain, service string, body object, _ bool) error {
+	fields, ok := services[domain][service]
+	if !ok {
+		return config.NewError(1, "forbidden", "unsupported device service")
+	}
+	allowed := words(fields)
+	for k, v := range body {
+		if k != "entity_id" && (!allowed[k] || !validParameter(k, v)) {
+			return invalid()
 		}
-		return config.NewError(1, "forbidden", "service is outside the device control policy")
+	}
+	switch service {
+	case "set_temperature":
+		_, single := body["temperature"]
+		lo, hasLo := body["target_temp_low"]
+		hi, hasHi := body["target_temp_high"]
+		if hasLo != hasHi || single == hasLo {
+			return invalid()
+		}
+		if hasLo {
+			a, _ := number(lo)
+			b, _ := number(hi)
+			if a > b {
+				return invalid()
+			}
+		}
+	case "set_cover_position", "set_valve_position", "set_cover_tilt_position", "set_percentage", "set_direction", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "set_swing_mode", "set_humidity", "set_mode", "set_value", "select_option", "set_fan_speed", "set_operation_mode", "set_away_mode", "volume_set", "volume_mute", "oscillate":
+		// Each of these services takes exactly one required setting.
+		if _, ok := body[fields]; !ok {
+			return invalid()
+		}
 	}
 	return nil
 }
 
-func (p *Pool) prepare(domain, service string, body object, selected *Entity, byPerson bool) (*controlPlan, error) {
-	// A repeated ID is still a batch on the wire. Never restore a manual
-	// exception after the engine target list has been deduplicated.
-	singlePress := byPerson && SingleControlTarget(domain, body["entity_id"])
-	if err := CheckService(domain, service, body, singlePress); err != nil {
-		return nil, err
+func finiteNumber(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return true
+	case float64:
+		return !math.IsNaN(n) && !math.IsInf(n, 0)
 	}
-	allowed := words(services[domain][service])
-	for key, v := range body {
-		if key != "entity_id" && (!allowed[key] || !publicValue(v)) {
-			return nil, invalid()
+	return false
+}
+
+func validParameter(k string, v any) bool {
+	switch k {
+	case "is_volume_muted", "oscillating", "cycle":
+		_, ok := v.(bool)
+		return ok
+	case "away_mode":
+		_, ok := v.(bool)
+		return ok || v == "on" || v == "off"
+	case "rgb_color", "hs_color", "xy_color":
+		values, ok := v.([]any)
+		size := 2
+		if k == "rgb_color" {
+			size = 3
 		}
+		if !ok || len(values) != size {
+			return false
+		}
+		for _, item := range values {
+			if !finiteNumber(item) {
+				return false
+			}
+		}
+		return true
+	case "humidity", "percentage", "brightness_pct", "position", "tilt_position":
+		n, ok := number(v)
+		return finiteNumber(v) && ok && n >= 0 && n <= 100
+	case "temperature", "target_temp_low", "target_temp_high", "value", "brightness", "color_temp", "color_temp_kelvin", "transition", "volume_level":
+		return finiteNumber(v)
+	case "code", "option", "preset_mode", "mode", "hvac_mode", "fan_mode", "swing_mode", "direction", "effect", "fan_speed", "operation_mode":
+		return strings.TrimSpace(str(v)) != "" && !strings.ContainsRune(str(v), 0)
+	}
+	return false
+}
+
+func (p *Pool) prepare(domain, service string, body object, selected *Entity) (*controlPlan, error) {
+	if err := CheckService(domain, service, body, false); err != nil {
+		return nil, err
 	}
 	ids := targetIDs(body["entity_id"])
 	if len(ids) == 0 || len(ids) > 64 {
@@ -459,10 +521,7 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 	targets := make([]string, 0, len(ids))
 	for _, id := range ids {
 		e, ok := p.entity(id)
-		if e.indirect {
-			return nil, manualOnly()
-		}
-		if !ok || e.Domain != domain || e.registryID == "" || (selected != nil && !sameTarget(*selected, e)) {
+		if !validID.MatchString(id) || !ok || e.indirect || e.Domain != domain || e.registryID == "" || (selected != nil && !sameTarget(*selected, e)) {
 			return nil, safeMiss()
 		}
 		if _, already := before[id]; !already {
@@ -471,13 +530,6 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 		}
 	}
 	ids = targets
-	if !singlePress {
-		for _, e := range before {
-			if !agentMay(domain, service, body, e) {
-				return nil, manualOnly()
-			}
-		}
-	}
 	scopedBody := object{}
 	for k, v := range body {
 		scopedBody[k] = v
@@ -492,7 +544,7 @@ func (p *Pool) prepare(domain, service string, body object, selected *Entity, by
 		scopedBody["color_temp_kelvin"] = int(kelvin)
 	}
 	scopedBody["entity_id"] = ids
-	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody, singlePress: singlePress}, nil
+	return &controlPlan{pool: p, domain: domain, service: service, ids: ids, expected: before, body: scopedBody}, nil
 }
 
 func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, error) {
@@ -508,17 +560,6 @@ func (plan *controlPlan) execute(ctx context.Context, receipt *object) (any, err
 	before, err := p.liveTargets(ctx, ids, plan.expected)
 	if err != nil {
 		return nil, err
-	}
-	if !plan.singlePress || len(ids) != 1 {
-		// A rename or a new sibling entity since prepare can add a risk. The
-		// live read has no sibling states, so keep what the pool already knew.
-		for _, id := range ids {
-			e := before[id]
-			e.risk |= plan.expected[id].risk
-			if !agentMay(domain, service, scopedBody, e) {
-				return nil, manualOnly()
-			}
-		}
 	}
 	if err := engine.CheckServiceGuard(ctx); err != nil {
 		return nil, err
@@ -604,6 +645,17 @@ func confirmed(old, now Entity, service string, body object) bool {
 		switch k {
 		case "entity_id", "transition", "code", "cycle":
 			continue
+		case "operation_mode":
+			if !sameSetting(now.State, v) && !sameSetting(now.Attributes[k], v) {
+				return false
+			}
+			continue
+		case "away_mode":
+			got := now.Attributes[k]
+			if !sameSetting(got, v) && !(got == true && v == "on" || got == false && v == "off" || got == "on" && v == true || got == "off" && v == false) {
+				return false
+			}
+			continue
 		case "option", "hvac_mode", "value":
 			if !sameSetting(now.State, v) {
 				return false
@@ -634,10 +686,16 @@ func confirmed(old, now Entity, service string, body object) bool {
 	}
 	switch service {
 	case "turn_on":
-		return now.State == "on" || (now.Domain == "climate" && now.State != "off")
+		if now.Domain == "scene" {
+			return now.State != old.State
+		}
+		return PowerStateMatches(now.Domain, "on", now.State)
 	case "turn_off":
 		return now.State == "off"
 	case "toggle":
+		if now.Domain == "valve" {
+			return old.State == "closed" && now.State == "open" || old.State == "open" && now.State == "closed"
+		}
 		return old.State == "off" && now.State != "off" || old.State != "off" && now.State == "off"
 	case "lock":
 		return now.State == "locked"
@@ -645,11 +703,11 @@ func confirmed(old, now Entity, service string, body object) bool {
 		return now.State == "unlocked"
 	case "open":
 		return now.State == "open" || now.State == "opening"
-	case "open_cover":
+	case "open_cover", "open_valve":
 		return now.State == "open" || now.State == "opening"
-	case "close_cover":
+	case "close_cover", "close_valve":
 		return now.State == "closed" || now.State == "closing"
-	case "stop_cover", "stop_cover_tilt":
+	case "stop_cover", "stop_cover_tilt", "stop_valve":
 		return now.State != "opening" && now.State != "closing"
 	case "open_cover_tilt":
 		return sameSetting(now.Attributes["current_tilt_position"], 100)
@@ -665,11 +723,47 @@ func confirmed(old, now Entity, service string, body object) bool {
 		return now.State == "paused"
 	case "media_stop":
 		return now.State == "idle" || now.State == "off"
-	case "select_next", "select_previous":
+	case "alarm_disarm":
+		return now.State == "disarmed"
+	case "alarm_trigger":
+		return now.State == "triggered"
+	case "alarm_arm_home", "alarm_arm_away", "alarm_arm_night", "alarm_arm_vacation", "alarm_arm_custom_bypass":
+		return now.State == "armed_"+strings.TrimPrefix(service, "alarm_arm_")
+	case "start", "clean_spot":
+		return now.State == "cleaning"
+	case "stop":
+		return now.State == "idle" || now.State == "docked"
+	case "pause":
+		return now.State == "paused"
+	case "return_to_base":
+		return now.State == "returning" || now.State == "docked"
+	case "increment", "decrement":
+		a, ok := number(old.State)
+		b, ok2 := number(now.State)
+		return ok && ok2 && (service == "increment" && b > a || service == "decrement" && b < a)
+	case "select_first", "select_last":
+		options, _ := now.Attributes["options"].([]any)
+		if len(options) == 0 {
+			return false
+		}
+		if service == "select_first" {
+			return now.State == options[0]
+		}
+		return now.State == options[len(options)-1]
+	case "press", "select_next", "select_previous":
 		return now.State != old.State
 	case "media_previous_track", "media_next_track":
 		// Track identifiers may contain signed URLs and never enter public attributes.
 		return now.track != "" && now.track != old.track
 	}
 	return len(body) > 1 // All settings were observed above.
+}
+
+// PowerStateMatches is shared with LAN event attribution. Some powered
+// devices report their operating mode instead of "on".
+func PowerStateMatches(domain, want, got string) bool {
+	if want == "on" && (domain == "climate" || domain == "water_heater" || domain == "media_player") {
+		return got != "" && got != "off" && got != "unavailable" && got != "unknown"
+	}
+	return got == want
 }

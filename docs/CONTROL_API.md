@@ -113,17 +113,13 @@ seenzus-gateway uses the unmodified HA Core REST service API. Its entity selecto
 
 For light control, `color_temp` is measured in mireds. seenzus-gateway sends `color_temp_kelvin = round(1000000 / color_temp)` and confirms the Kelvin state attribute within 1 K. Specify one temperature unit per request.
 
-### Actions an agent cannot run
+### Device service permissions
 
-The gateway refuses an agent's request to unlock or open a lock, to open gas equipment, or to control air conditioners, thermostats and other heating equipment. Locking, switching off and reading states remain available. The check runs on the server for every target, also with `dry_run`. Type, name, model and the other entities on the same device decide whether a switch, fan, cover, number or select belongs to such equipment. **A gas or heating appliance behind an ordinary socket or switch is not recognized.**
+AI, Chat, automation and manual callers with the same write access use the same device services. This includes lock and alarm operations, gas and heater switches, temperature settings, valves, vacuum cleaners, buttons, and select options. The gateway applies no additional rules based on names, device classes, sibling entities, keywords or initiator metadata. Use a read-only credential when control is unnecessary.
 
-`/v1/device/call`, `seenzus-gateway device call` and MCP all count as an agent, because an agent can run the same commands. Local dashboard sessions, including loopback bootstrap and administrator sessions, cannot authorize a restricted action. Only the verified official channel can attest a direct single-target press. A batch containing a restricted action is refused in full, including repeated targets. A personal press cannot authorize scenes or groups. No request argument changes this. A refusal returns HTTP 409, CLI exit code 3 and this envelope:
+Choose a direct registered entity belonging to an authorized device. The local API accepts one unambiguous target. MQTT service commands can address up to 64 explicit IDs in one domain. All targets must pass the same ownership checks. Only device-scoped services with validated parameters are supported. A scene, script or input helper without a registered device and source is outside the pool. Arbitrary service paths, nested selectors, dynamic scripts, command payloads and templates are unavailable.
 
-```json
-{"ok": false, "error": {"code": "manual_action_required", "message": "这个操作请在设备上或原来的 App 里完成。", "suggestion": "Tell the user to do this on the device or in its original app. Do not retry or use another command."}}
-```
-
-The message is meant for the user and says “Please do this on the device or in its original app.” The full rules are in the [architecture notes](ARCHITECTURE.md#高风险操作), and the mark that seenzus sends for a person's own press is in [gateway integrations](GATEWAY_INTEGRATIONS.md#本人操作标记).
+For example, `climate.set_temperature` accepts `{"temperature":17,"hvac_mode":"cool"}`. Device capabilities, operating limits and required codes are enforced by the engine or the device. A preview validates the service and parameters against the current pool without dispatching a request. See [device permissions](ARCHITECTURE.md#设备控制权限) and [connector commands](GATEWAY_INTEGRATIONS.md#本人操作标记).
 
 ### MCP and browser authorization
 
@@ -145,7 +141,7 @@ Start or resume setup with `seenzus_gateway_get_status` and `{"section":"all"}`.
 
 The `setup_state` field can be `not_ready`, `unknown`, `choose`, `resume`, `independent` or `bound`. Ask once about independent use or connecting seenzus only for `choose` with no prior intent. Record independent use with `seenzus_gateway_configure_connector` action `dismiss` and recheck `connector.setup_choice`. Read-only users can make this choice on the authenticated loopback dashboard and return to the chat. Explicit binding remains available. Action `unbind` hands off to that dashboard or the operator’s trusted terminal (`seenzus-gateway unbind --target local`, an alias for `connector unbind`). MCP does not perform removal.
 
-If control times out or the result is unknown, inspect current state and timestamp before reporting. Never automatically resend. On `manual_action_required` relay the refusal and stop.
+If control times out or the result is unknown, inspect current state and timestamp before reporting. Never automatically resend. If an older gateway reports `manual_action_required`, relay its message and stop.
 
 The first nine tools are available by default, subject to credential permissions. Removal requires the gateway operator's credential, `--allow-destructive` and explicit user confirmation for the selected account.
 

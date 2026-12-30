@@ -17,10 +17,9 @@ import (
 
 type localAction struct{ device, control, service string }
 type localTarget struct {
-	manualRequired bool
-	ticket         string
-	entity         string
-	execute        func(context.Context) (any, error)
+	ticket  string
+	entity  string
+	execute func(context.Context) (any, error)
 }
 
 type localLease struct {
@@ -100,18 +99,20 @@ func localID(raw string) bool {
 	return len(raw) > 0 && len(raw) <= 256 && strings.TrimSpace(raw) == raw
 }
 
+// SZL2 tickets identify one side of a binary power control. Parameterized
+// actions and one-shot triggers have no representation in that protocol.
 func (a localAction) allowed(entity string) bool {
 	domain, service, _ := strings.Cut(a.service, ".")
 	return localID(a.device) && localID(a.control) && localID(entity) &&
-		(domain == "light" || domain == "switch" || domain == "fan") &&
+		pool.CheckService(domain, "turn_on", nil, false) == nil && pool.CheckService(domain, "turn_off", nil, false) == nil &&
 		(service == "turn_on" || service == "turn_off") &&
 		pool.SingleControlTarget(domain, entity)
 }
 
 // The ticket is a receipt for seenzus. Check its scope before accepting a
 // mapping. Only the issuer can check its signature, so trust here comes from the
-// authenticated grant that carries it. The second result reports the mark for a
-// person's own press. It lifts the limits for agents and grants nothing else.
+// authenticated grant that carries it. The optional legacy initiator mark
+// is metadata only and cannot alter the scope of the grant.
 func (g *localLease) ticketUser(b Binding, ticket, entity, service string) (string, bool) {
 	payload, sig, ok := strings.Cut(ticket, ".")
 	if !ok || len(ticket) > 4096 || len(sig) != 43 {
@@ -191,13 +192,11 @@ func (s *localServer) parseGrant(ctx context.Context, body object) *localLease {
 		// Freeze the entity registry identity at grant issuance. PrepareControl
 		// rechecks it against live engine registries at execution time.
 		domain, service, _ := strings.Cut(a.service, ".")
-		// A multi-control lease can still grant ordinary switches, but a
-		// personal press requires a dedicated, single-target ticket and lease.
 		execute, err := s.connector.pool.PrepareControl(domain, service, object{"entity_id": entity}, person && len(targets) == 1)
 		if err != nil {
 			execute = nil
 		}
-		grant.targets[a] = localTarget{ticket: ticket, entity: entity, execute: execute, manualRequired: manualRefusal(err)}
+		grant.targets[a] = localTarget{ticket: ticket, entity: entity, execute: execute}
 	}
 	return grant
 }
