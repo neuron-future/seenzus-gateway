@@ -110,15 +110,17 @@ function OwnerForm({ state, done, onOwner }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const setup = state.phase !== "login";
+  const [username, setUsername] = useState("owner");
   if (state.phase === "locked")
     return <p>{tr("只读模式无法设置本地密码，请联系网关管理员。", "Ask the gateway administrator to enable setup outside read-only mode.")}</p>;
   return <>
     {setup && <p>
-      {state.phase === "migration"
-        ? tr("已有网关需要原管理员确认。补设密码会保留设备、集成和绑定。", "The original operator must approve this upgrade. Devices, integrations and pairing are preserved.")
-        : tr("使用安装方提供的本机专属确认码，首次初始化后 24 小时内有效。也可由管理员现场签发。", "Use the device-specific installer code within 24 hours of first initialization, or ask the operator for a new code.")}
-      {" "}{tr("在对应数据目录的管理终端运行", "In a trusted terminal for this gateway, run")}{" "}
-      <code>seenzus-gateway owner-code</code>{tr("，现场签发的确认码 5 分钟内有效。", ". Host-issued codes expire in five minutes.")}
+      {state.phase === "migration" && tr("补设密码会保留设备、集成和绑定。", "Setup keeps your devices, integrations and pairing. ")}
+      {state.pending
+        ? tr("请输入完整的 26 位确认码，勿填 6 位短码。预置码从首次初始化起 24 小时内有效。", "Enter the complete 26-character code, not a six-digit code. Preinstalled codes expire 24 hours after initialization.")
+        : tr("本机尚未签发确认码或确认码已过期。", "No active setup code. The code may have expired.")}
+      {" "}{tr("如需新码，请在网关主机对应数据目录的管理终端运行", "For a new code, run this in a trusted terminal for this gateway")}{" "}
+      <code>seenzus-gateway owner-code</code>{tr("。新码 5 分钟内有效，旧码立即失效。", ". The new code replaces the previous one and expires in five minutes.")}
     </p>}
     <form class="owner-form" onSubmit={async (e) => {
       e.preventDefault();
@@ -126,6 +128,20 @@ function OwnerForm({ state, done, onOwner }: {
       const form = e.currentTarget;
       const fields = new FormData(form);
       const password = String(fields.get("password"));
+      const code = String(fields.get("code") ?? "").trim();
+      if (!/^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(String(fields.get("username")))) {
+        setError(faultMessage("owner_username"));
+        return;
+      }
+      if (setup && !/^[a-zA-Z2-7]{26}$/.test(code)) {
+        setError(faultMessage("owner_code_format"));
+        return;
+      }
+      if ((setup && [...password.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")].length < 12) ||
+          new TextEncoder().encode(password).length > 512) {
+        setError(faultMessage("owner_password"));
+        return;
+      }
       if (setup && password !== fields.get("confirm")) {
         setError(faultMessage("password_mismatch"));
         return;
@@ -135,26 +151,32 @@ function OwnerForm({ state, done, onOwner }: {
       try {
         const result = await api<{scope: Scope}>(setup ? "owner-setup" : "owner-login", {
           username: fields.get("username"), password, remember: fields.has("remember"),
-          ...(setup ? {code: fields.get("code")} : {}),
+          ...(setup ? {code} : {}),
         });
         form.reset();
         done(result.scope, true);
       } catch (err) {
-          // A different gateway origin may already have completed enrollment.
-          if (setup && err instanceof ApiError && err.status === 401) {
-            const fresh = await api<OwnerState>("owner-state", {}).catch(() => null);
-            if (fresh && form.isConnected) onOwner(fresh);
+        // Another origin may already have completed enrollment.
+        if (setup && err instanceof ApiError && err.status === 401) {
+          const fresh = await api<OwnerState>("owner-state", {}).catch(() => null);
+          if (fresh && form.isConnected) {
+            onOwner(fresh);
+            if (fresh.phase === "login") return;
           }
+        }
         setError(message(err));
       } finally {
         setBusy(false);
       }
     }}>
       <label>{tr("本地管理员账号", "Local administrator")}
-        <input name="username" autoComplete="username" value="owner" readOnly />
+        <input name="username" autoComplete="username" autoCapitalize="none" spellcheck={false}
+          value={username} onInput={e => setUsername(e.currentTarget.value)} required />
+        {setup && <small>{faultMessage("owner_username")}</small>}
       </label>
       {setup && <label>{tr("一次性确认码", "One-time setup code")}
-        <input name="code" autoComplete="one-time-code" required spellcheck={false} />
+        <input name="code" autoComplete="one-time-code" required spellcheck={false}
+          placeholder={tr("26 位 Base32，字母和数字 2–7", "26 Base32 characters (A–Z, 2–7)")} />
       </label>}
       <label>{setup ? tr("新密码（至少 12 个字符）", "New password (at least 12 characters)") : tr("本地密码", "Local password")}
         <input name="password" type="password" autoComplete={setup ? "new-password" : "current-password"} required minLength={setup ? 12 : undefined} />

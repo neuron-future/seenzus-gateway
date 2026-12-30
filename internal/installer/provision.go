@@ -175,7 +175,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	platform := bundle.Platform
 	requirement, err := platform.Preflight(ctx)
 	if err != nil {
-		return err
+		return p.failure("preflight", err)
 	}
 	repair := false
 	if cfg, e := config.Load(p.data); e == nil {
@@ -195,12 +195,12 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 			}); ok {
 				file, e := bundle.Artifact.stage(ctx, dir, bundle.transport)
 				if e != nil {
-					return e
+					return p.failure("artifact", e)
 				}
 				e = verify.Verify(p.data, file, target)
 				file.Close()
 				if e != nil {
-					return e
+					return p.failure("artifact", e)
 				}
 				if !file.complete() {
 					return ErrIntegrity
@@ -217,7 +217,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 	// Until staging succeeds no side effects require package affinity.
 	file, err := bundle.Artifact.stage(ctx, dir, bundle.transport)
 	if err != nil {
-		return err
+		return p.failure("artifact", err)
 	}
 	defer file.Close()
 	if requirement == NeedsEnable || requirement == WaitingForRestart {
@@ -227,7 +227,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 			return err
 		}
 		if err = platform.ArmResume(ctx); err != nil {
-			return err
+			return p.failure("resume", err)
 		}
 		if requirement == NeedsEnable {
 			if err = platform.Enable(ctx); err != nil {
@@ -241,11 +241,11 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 						return e
 					}
 				}
-				return err
+				return p.failure("enable", err)
 			}
 			requirement, err = platform.Preflight(ctx)
 			if err != nil {
-				return err
+				return p.failure("preflight", err)
 			}
 		}
 		if requirement == WaitingForRestart {
@@ -253,7 +253,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 		}
 	}
 	if requirement != Available {
-		return bad("Runtime prerequisites are not ready.")
+		return p.failure("preflight", bad("Runtime prerequisites are not ready."))
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -268,7 +268,7 @@ func (p plan) provision(ctx context.Context, apply func(*transaction) error) err
 			}
 		}
 		if e := platform.Trial(ctx, p.data, file, target); e != nil {
-			return e
+			return p.failure("trial", e)
 		}
 		if !file.complete() {
 			return ErrIntegrity

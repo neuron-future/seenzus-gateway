@@ -105,16 +105,19 @@ func (s *Server) gateway(ctx context.Context, section string) (any, error) {
 		result["audit"] = s.audit.list()
 	}
 	if section == "services" || all {
-		v, e := service.Run(ctx, s.client, "list", nil)
-		if e != nil {
-			return nil, e
+		result["services"] = []map[string]any{}
+		if engine.IsDocker(s.bootBackend) {
+			v, e := service.Run(ctx, s.client, "list", nil)
+			if e != nil {
+				return nil, e
+			}
+			result["services"] = v
 		}
-		result["services"] = v
 	}
 	if section == "integrations" || all {
 		rows := []map[string]any{}
 		var states engine.ServiceStates
-		if !config.ExternalEngine(s.root) {
+		if engine.IsDocker(s.bootBackend) && !config.ExternalEngine(s.root) {
 			var err error
 			states, err = s.client.Services()
 			if err != nil {
@@ -128,7 +131,9 @@ func (s *Server) gateway(ctx context.Context, section string) (any, error) {
 				result["integrations_available"] = false
 			} else {
 				result["integrations_available"] = true
-				markManaged(entries, states)
+				if states != nil {
+					markManaged(entries, states)
+				}
 				counts := map[string]int{}
 				for _, d := range snap.Devices {
 					for _, src := range d.Sources {

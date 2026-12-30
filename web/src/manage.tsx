@@ -29,6 +29,23 @@ import {
 import { PairPanel } from "./pair";
 import { CopyButton, Dot, Empty, Modal, Notice, Switch } from "./ui";
 
+export function removalReason(reason?: string) {
+  switch (reason) {
+    case "unbound": return tr("网关尚未配对。", "The gateway is not paired.");
+    case "pairing_missing_catalog_removal_proof": return tr("当前配对缺少同步删除授权。", "This pairing lacks permission to delete cloud devices.");
+    case "pairing_not_authorized": return tr("当前配对未获授权。", "This pairing is not authorized.");
+    case "cloud_disabled": return tr("云端未开启同步删除。", "Cloud deletion is disabled.");
+    case "disabled_or_unverified": return tr("云端未开启同步删除或尚未验证。", "Cloud deletion is disabled or unverified.");
+    case "baseline_pending": return tr("设备目录基线尚未就绪。", "The initial device catalog is not ready.");
+    case "ledger_paused": return tr("同步账本已暂停。", "The sync ledger is paused.");
+    case "non_exclusive": return tr("没有此集成独占的设备。", "No devices belong exclusively to this integration.");
+    case "ownership_unproven": return tr("暂时无法确认设备归属。", "Device ownership could not be verified.");
+    case "already_absent": return tr("该集成此前已不存在。", "This integration was already absent.");
+    case "intent_invalidated": return tr("配对或设备归属已变化。", "Pairing or device ownership changed.");
+    default: return tr("请核对云端设备清单。", "Check the cloud device list.");
+  }
+}
+
 export type Confirmation = {
   title: () => string;
   description: () => string;
@@ -135,7 +152,7 @@ export function AgentGuide({
           {tr("Agent / MCP 接入", "Connect an agent via MCP")} <ArrowRight size={15} />
         </button>
         <CopyButton
-          value="seenzus-gateway mcp config --client codex"
+          value="seenzus-gateway mcp config --client codex --target local"
           label={tr("复制配置命令", "Copy setup command")}
         />
       </div>
@@ -365,8 +382,8 @@ export function AccessPanel({
               </small>
             )}
             {connector.bound && connector.catalog_removal_enabled === false &&
-              connector.catalog_removal_reason === "pairing_missing_catalog_removal_proof" && (
-                <small>{tr("当前配对缺少同步删除授权。移除集成时，云端设备不会自动删除。", "This pairing lacks permission to delete cloud devices automatically when you remove an integration.")}</small>
+              !["catalog_frame_too_large", "catalog_http_413"].includes(connector.catalog_removal_reason || "") && (
+                <small>{removalReason(connector.catalog_removal_reason)}{tr("移除集成时，云端设备不会自动删除。", "Cloud devices will not be deleted automatically on removal.")}</small>
               )}
             {connector.bound && connector.catalog_removal_reason === "catalog_frame_too_large" && (
               <small>{tr("设备目录请求超过 4 MiB，已暂停同步删除。请核对设备清单。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. Review the device list.")}</small>

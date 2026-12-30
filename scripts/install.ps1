@@ -43,6 +43,11 @@ if ($elevated) {
     Assert-SeenzusGatewayPrivilegedFile $PSCommandPath
     if ($ReleaseUrl) { throw '请先用普通用户身份下载并验证发布包，再将其复制到受保护目录。' }
 }
+if ($DryRun -and $Client) {
+    Write-Host '可选本机配置并接入设备（含设备控制），或仅查看（-ReadOnly）。'
+    if ($ReadOnly) { Write-Host '本次选择仅查看。' }
+    else { Write-Host '本次选择本机配置并接入设备（含设备控制）。' }
+}
 if ($ReadOnly -and !$Client) { throw '-ReadOnly 需要同时指定 -Client。' }
 if ($Client -and $Mode -eq 'service') { throw '系统服务和个人 Agent 请分开安装。' }
 $download = $null
@@ -62,7 +67,7 @@ try {
         }
         if ($DryRun) {
             Write-Host '预演。安装时将下载 Windows 发布文件，核对 SHA-256，再执行安装。'
-            Write-Host "启动方式 $Mode，跳过 hosts $NoHosts，Agent $Client，只读 $ReadOnly。"
+            Write-Host "启动方式 $Mode，跳过 hosts $NoHosts，Agent $Client。"
             return
         }
         $download = Join-Path ([IO.Path]::GetTempPath()) ('seenzus-gateway-' + [guid]::NewGuid().ToString('N') + '.exe')

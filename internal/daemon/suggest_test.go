@@ -72,7 +72,7 @@ func TestSeenzusSuggestionOnceAndDeclined(t *testing.T) {
 	if body := status(agent); !strings.Contains(body, `"access_mode":"configurable"`) || !strings.Contains(body, `"target_mode":"local"`) || strings.Contains(body, "binding_id") {
 		t.Error("wrong admin mode")
 	}
-	if body := status(reader); !strings.Contains(body, `"access_mode":"read_only"`) || !strings.Contains(body, `"suggest":true`) {
+	if body := status(reader); !strings.Contains(body, `"access_mode":"read_only"`) || !strings.Contains(body, `"read_only_reason":"credential"`) || !strings.Contains(body, `"suggest":true`) {
 		t.Error("status: ", body)
 	}
 	if body := connector(reader, "dismiss"); !strings.Contains(body, "read_only") || saved() != seenzus.TipShown {
@@ -130,7 +130,7 @@ func TestMCPRemoteRequestsOnlyRead(t *testing.T) {
 				return entryResponse(s, r).Body.String()
 			}
 			body := call("seenzus_gateway_get_status", map[string]any{"section": "connectors"})
-			if !strings.Contains(body, `"target_mode":"remote"`) || !strings.Contains(body, `"access_mode":"read_only"`) {
+			if !strings.Contains(body, `"target_mode":"remote"`) || !strings.Contains(body, `"read_only_reason":"nonlocal"`) || !strings.Contains(body, `"access_mode":"read_only"`) {
 				t.Fatal("incorrect remote scope")
 			}
 			for _, item := range []struct {
@@ -253,6 +253,26 @@ func TestRestoreKeepsDeclinedSuggestion(t *testing.T) {
 		keepOperatorChoices(&restored, config.Settings{SeenzusTip: c[1]})
 		if restored.SeenzusTip != c[2] {
 			t.Error(c, restored.SeenzusTip)
+		}
+	}
+}
+
+func TestMCPReadOnlyReason(t *testing.T) {
+	for _, reason := range []string{"client", "daemon"} {
+		s, a := entryFixture(t)
+		s.readOnly = reason == "daemon"
+		if err := s.reset(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.sessions.Close()
+		r := entryReq(localOrigin, "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "seenzus_gateway_get_status", "arguments": map[string]any{"section": "connectors"}}}, false)
+		r.Header.Set("Authorization", "Bearer "+a.Admin)
+		if reason == "client" {
+			r.Header.Set("X-Seenzus-Gateway-Read-Only", "1")
+		}
+		body := entryResponse(s, r).Body.String()
+		if !strings.Contains(body, `"read_only_reason":"`+reason+`"`) {
+			t.Fatal("incorrect reason", reason)
 		}
 	}
 }

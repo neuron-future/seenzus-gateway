@@ -312,6 +312,11 @@ func run(ctx context.Context, opts Options, publish func(*os.Root, []change) err
 		server.Args = append(server.Args, "--read-only")
 	}
 	if !opts.Uninstall {
+		result["access_mode"] = "configurable"
+		if opts.ReadOnly {
+			result["access_mode"] = "read_only"
+		}
+		result["device_control"] = !opts.ReadOnly
 		found := false
 		for _, bin := range bins {
 			if validBinary(bin, opts.Sandbox != "") {

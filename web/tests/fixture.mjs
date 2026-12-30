@@ -34,6 +34,7 @@ const entity = (id, domain, name, state, unit) => ({
   last_updated: now,
   main_feature: true,
 });
+let removalResult;
 const accounts = [
   { entry_id: "acc1", domain: "mqtt", title: "工作室", state: "loaded" },
   { entry_id: "acc2", domain: "zigbee", title: "楼上", state: "loaded" },
@@ -528,6 +529,12 @@ const handleRequest = async (req, res) => {
         restores++;
         return ok(res, {});
       }
+      if (group === "integration" && action === "remove") {
+        assert.equal(scope, "admin");
+        assert.equal(args.yes, true);
+        assert.equal(args.id, "acc1");
+        return ok(res, removalResult);
+      }
       if (group === "integration" && action === "search")
         return ok(
           res,
@@ -982,6 +989,18 @@ try {
       await page.reload();
       await page.locator(".device-row").first().waitFor();
       checks.push("progressive inventory before gateway response, managed MQTT detail/sidebar/banner, Matter entry fallback, unmanaged Xiaomi and MQTT actions");
+      for (const [result, expected] of [
+        [{ removal_sync: "queued" }, "已排队同步至云端"],
+        [{ removal_sync: "local_only", removal_reason: "cloud_disabled" }, "仅本地移除。云端未开启同步删除"],
+      ]) {
+        removalResult = result;
+        await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
+        await detail.getByRole("button", { name: /移除/ }).click();
+        await page.getByRole("button", { name: "确认移除", exact: true }).click();
+        await page.getByText(expected, { exact: false }).waitFor();
+        await page.getByRole("button", { name: "知道了", exact: true }).click();
+      }
+      checks.push("integration removal distinguishes queued and local only");
       await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
       assert.equal(await page.locator(".device-row").count(), 3);
       await page.getByRole("searchbox", { name: "搜索设备" }).fill("台灯");
@@ -2514,7 +2533,7 @@ try {
       await click("复制配置命令");
       assert.equal(
         await page.evaluate(() => navigator.clipboard.readText()),
-        "seenzus-gateway mcp config --client codex",
+        "seenzus-gateway mcp config --client codex --target local",
       );
       await shot("agent-guide");
       await click("Agent / MCP 接入");

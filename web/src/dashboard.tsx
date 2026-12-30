@@ -36,6 +36,7 @@ import {
   AgentGuide,
   Confirm,
   LogsPanel,
+  removalReason,
   ServicePanel,
   type Confirmation,
 } from "./manage";
@@ -66,6 +67,7 @@ export function Dashboard({
     [inventoryReady, setReady] = useState(false),
     [error, setError] = useState(""),
     [commandError, setCommandError] = useState(""),
+    [removal, setRemoval] = useState<{ removal_sync?: string; removal_reason?: string }>(),
     [busy, setBusy] = useState(false),
     [add, setAdd] = useState(false),
     [confirm, setConfirm] = useState<Confirmation | null>(null),
@@ -199,10 +201,12 @@ export function Dashboard({
   const remove = (a: Account) =>
     setConfirm({
       title: () => tr("移除集成账号", "Remove integration account"),
-      description: () => tr("「", "“") + a.title + tr("」和其提供的设备将从网关移除。", "” and its devices will be removed from the gateway."),
+      description: () => tr("「", "“") + a.title + tr("」和其提供的设备将从网关移除。", "” and its devices will be removed from the gateway.") +
+        (conn?.bound && conn.catalog_removal_enabled === false ? removalReason(conn.catalog_removal_reason) : ""),
       label: () => tr("确认移除", "Confirm removal"),
       run: async () => {
-        await command("integration", "remove", { id: a.entry_id, yes: true });
+        const result = await command<NonNullable<typeof removal>>("integration", "remove", { id: a.entry_id, yes: true });
+        setRemoval(result);
         select("all");
         refresh();
       },
@@ -472,6 +476,12 @@ export function Dashboard({
             <Back go={() => setNav(true)} />
           </div>
           <Notice text={commandError || error} />
+          {removal && <div role="status" class="pad">
+            {removal.removal_sync === "queued"
+              ? tr("本地已移除，独占设备已排队同步至云端，尚未确认删除。", "Removed locally. Exclusive devices are queued for cloud deletion, awaiting confirmation.")
+              : tr("仅本地移除。", "Removed locally only. ") + removalReason(removal.removal_reason || removal.removal_sync)}
+            <button class="btn small" onClick={() => setRemoval(undefined)}>{tr("知道了", "Dismiss")}</button>
+          </div>}
           {alerts.length > 0 && (
             <div class="alert-banner">
               <CircleAlert size={16} />

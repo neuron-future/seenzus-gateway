@@ -122,7 +122,9 @@ func (c *Connector) catalogRoundLocked(ctx context.Context, cancelOnly bool) (ag
 		return false, true
 	}
 	l := rec.Catalog
+	c.catalogDisabledBinding = ""
 	if epoch == "" {
+		c.catalogDisabledBinding = b.BindingID
 		c.catalogEpoch = ""
 		if l != nil || len(rec.Removals) != 0 {
 			rec.Catalog, rec.Removals = nil, nil

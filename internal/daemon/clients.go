@@ -188,6 +188,18 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, base string) {
 		if err == nil && group == "gateway" && action == "status" {
 			status := value.(map[string]any)
 			status["target_mode"] = "remote"
+			if ro {
+				switch {
+				case !local:
+					status["read_only_reason"] = "nonlocal"
+				case s.readOnly:
+					status["read_only_reason"] = "daemon"
+				case r.Header.Get("X-seenzus-gateway-Read-Only") == "1":
+					status["read_only_reason"] = "client"
+				default:
+					status["read_only_reason"] = "credential"
+				}
+			}
 			if local {
 				status["target_mode"] = "local"
 			}

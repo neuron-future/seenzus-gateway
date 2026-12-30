@@ -122,7 +122,9 @@ fault("unavailable not_running runtime_not_ready engine_not_ready activation_una
 fault("invalid_request invalid_argument invalid_json request missing_argument invalid_action invalid_agent invalid_catalog_request invalid_flow_arguments", "请求无效，请检查输入后重试。", "Invalid request. Check your input and try again.");
 fault("invalid_login", "登录失败，请检查网关访问令牌。", "Sign-in failed. Check the gateway access token.");
 fault("owner_denied", "请检查本地账号、密码或一次性确认码。若已完成设置，请刷新后登录。", "Check the local account, password or setup code. If setup is complete, reload to sign in.");
-fault("owner_password", "密码至少 12 个字符，最多 512 字节。", "Use at least 12 characters and at most 512 bytes.");
+fault("owner_username", "账号区分大小写，限 1–32 位。以英文字母开头，可用英文字母、数字和 . _ -", "Use 1–32 case-sensitive characters. Start with a letter and use A–Z, a–z, digits or . _ -");
+fault("owner_code_format", "请输入完整 26 位确认码，仅限英文字母和数字 2–7，勿填 6 位短码。", "Enter all 26 letters and digits 2–7, not a six-digit code.");
+fault("owner_password", "密码去掉首尾空白后至少 12 个字符，原文最多 512 字节。", "Use at least 12 characters excluding outer whitespace and at most 512 UTF-8 bytes in total.");
 fault("owner_limited", "尝试过多，请一分钟后再试。", "Too many attempts. Try again in one minute.");
 fault("owner_unavailable", "无法读取本地账号，请在网关主机上检查数据目录。", "Check the owner record in the gateway data directory.");
 fault("owner_install_mismatch", "请选择此网关安装实例的备份。", "Choose a backup of this gateway installation.");

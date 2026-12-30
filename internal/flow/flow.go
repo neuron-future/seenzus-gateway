@@ -189,9 +189,15 @@ func ManagedConnect(ctx context.Context, c *engine.Client, service, domain, step
 	return run(ctx, c, "connect", map[string]any{"domain": domain, "step": step, "data": data, "request_id": "service-" + service}, true, nil)
 }
 
+// RemovalPlan separates local-only decisions from durable confirmation.
+type RemovalPlan struct {
+	Reason  string
+	Confirm func() (bool, error)
+}
+
 // Remove serializes local intent, engine call and confirmation with other
 // configuration flows. Only the daemon's explicit remove path supplies prepare.
-func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare func(string) (confirm func() error, ownershipKnown bool, err error)) (any, error) {
+func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare func(string) (RemovalPlan, error)) (any, error) {
 	c.FlowMu.Lock()
 	defer c.FlowMu.Unlock()
 	id := str(args, "id")
@@ -207,32 +213,39 @@ func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare 
 	if args["yes"] != true {
 		return nil, config.NewError(3, "confirmation_required", "Confirm integration removal with --yes")
 	}
-	out := map[string]any{"removed": id}
-	var confirm func() error
+	plan := RemovalPlan{Reason: "unbound"}
 	if prepare != nil {
-		var known bool
 		var err error
-		confirm, known, err = prepare(id)
+		plan, err = prepare(id)
 		if err != nil {
 			return nil, err
 		}
-		if !known {
-			out["removal_sync"] = "ownership_unproven"
-		}
 	}
+	out := map[string]any{"removed": id, "removal_sync": "local_only"}
 	if err := c.DeleteEntry(ctx, id); err != nil {
 		// Keep local idempotence. A bare 404 cannot prove this operation
 		// removed the devices in our pre-call snapshot.
 		if engine.StatusIs(err, 404) {
+			out["removal_reason"] = "already_absent"
 			return out, nil
 		}
 		return nil, err
 	}
-	if confirm != nil {
-		if err := confirm(); err != nil {
+	if plan.Confirm != nil {
+		queued, err := plan.Confirm()
+		if err != nil {
 			return nil, err
 		}
+		if queued {
+			out["removal_sync"] = "queued"
+			return out, nil
+		}
+		plan.Reason = "intent_invalidated"
 	}
+	if plan.Reason == "ownership_unproven" {
+		out["removal_sync"] = plan.Reason
+	} // legacy clients
+	out["removal_reason"] = plan.Reason
 	return out, nil
 }
 

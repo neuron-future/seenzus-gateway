@@ -53,6 +53,11 @@ case "$client" in
     '') [ -z "$mode" ] || fail "--read-only requires --client." ;;
     *) fail "Unknown MCP client." ;;
 esac
+if [ -n "$dry" ] && [ -n "$client" ]; then
+    printf '%s\n' 'Choose local configuration and device setup (includes device control) or view only (--read-only).'
+    if [ -n "$mode" ]; then printf '%s\n' 'Selected: view only.'
+    else printf '%s\n' 'Selected: local configuration and device setup (includes device control).'; fi
+fi
 if [ -e "$package/engine-image.txt" ] || [ -L "$package/engine-image.txt" ] || [ -e "$package/engine-debian-packages.tsv" ]; then
     [ -z "$url$binary" ] || fail "Use only the binary in the verified package."
     inner=$(awk 'NR == 1 && NF == 2 && $2 == "seenzus-gateway" { print $1 } END { if (NR != 1) exit 1 }' "$package/SHA256SUMS.txt")

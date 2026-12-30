@@ -63,6 +63,22 @@ func fileText(t *testing.T, path string) string {
 	return string(b)
 }
 
+func TestAgentAccessPreview(t *testing.T) {
+	opts, _ := sandbox(t)
+	opts.DryRun = true
+	for _, ro := range []bool{false, true} {
+		opts.ReadOnly = ro
+		v, err := Run(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := v.(map[string]any)
+		if (report["access_mode"] == "read_only") != ro || report["device_control"] != !ro || strings.Contains(strings.Join(report["args"].([]string), " "), "--read-only") != ro {
+			t.Fatal("wrong preview")
+		}
+	}
+}
+
 func TestPreserveAndRestore(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("SEENZUS_GATEWAY_HOME", root)

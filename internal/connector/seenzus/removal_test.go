@@ -66,11 +66,11 @@ func removalRecord(t *testing.T, c *Connector) bindingRecord {
 
 func prepareTestRemoval(t *testing.T, c *Connector) func() error {
 	t.Helper()
-	done, known, err := c.PrepareRemoval("entry")
-	if err != nil || !known || done == nil {
+	plan, err := c.PrepareRemoval("entry")
+	if err != nil || plan.Confirm == nil {
 		t.Fatal("intent not staged", err)
 	}
-	return done
+	return func() error { _, err := plan.Confirm(); return err }
 }
 
 func TestActiveRemovalEngineEvidence(t *testing.T) {
@@ -132,6 +132,12 @@ func TestActiveRemovalEngineEvidence(t *testing.T) {
 			}
 			if tc.name == "unready" && obj(out)["removal_sync"] != "ownership_unproven" {
 				t.Fatal("missing ownership warning")
+			}
+			if tc.name == "confirmed" && obj(out)["removal_sync"] != "queued" {
+				t.Fatal("missing queued result")
+			}
+			if tc.name == "already absent" && obj(out)["removal_reason"] != "already_absent" {
+				t.Fatal("missing local-only result")
 			}
 			rec := removalRecord(t, c)
 			if rec.Binding != b {
@@ -285,7 +291,7 @@ func TestActiveRemovalRegistryRace(t *testing.T) {
 		p.replace(removalSnapshot("a"))
 		return nil
 	}
-	if done, known, err := c.PrepareRemoval("entry"); done != nil || known || err == nil {
+	if plan, err := c.PrepareRemoval("entry"); plan.Confirm != nil || err == nil {
 		t.Fatal("allowed DELETE after candidate set changed during intent fsync")
 	}
 	c.cloud.barrier = nil
@@ -417,4 +423,36 @@ func (c *Connector) ackRemoval(key removalKey) error {
 	}
 	// A previous ACK may have replaced the file but failed its last sync.
 	return c.syncBindingRecord()
+}
+
+func TestRemovalReasons(t *testing.T) {
+	for _, reason := range []string{"non_exclusive", "cloud_disabled", "baseline_pending", "ledger_paused", "pairing_missing_catalog_removal_proof"} {
+		c, p, b := removalFixture(t)
+		rec := removalRecord(t, c)
+		switch reason {
+		case "non_exclusive":
+			p.replace(removalSnapshot())
+		case "cloud_disabled":
+			c.catalogDisabledBinding = b.BindingID
+			c.catalogEpoch = ""
+			rec.Catalog = nil
+		case "baseline_pending":
+			rec.Catalog.Next = 1
+		case "ledger_paused":
+			rec.Catalog.Stopped = true
+		case "pairing_missing_catalog_removal_proof":
+			rec.CatalogRemoval = removalCredential{}
+			rec.Catalog = nil
+		}
+		if err := c.publishBinding(rec); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := c.PrepareRemoval("entry")
+		if err != nil || plan.Reason != reason || plan.Confirm != nil || len(removalRecord(t, c).Removals) != 0 {
+			t.Fatal(reason, plan.Reason, err)
+		}
+		if reason != "non_exclusive" && c.status(rec.Binding)["catalog_removal_reason"] != reason {
+			t.Fatal("missing status", reason)
+		}
+	}
 }

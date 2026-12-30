@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -24,7 +25,10 @@ const ownerFile = "local-owner.json"
 const ownerKDF = "pbkdf2-sha256-600000-v1"
 const ownerWindow = 5 * time.Minute
 
+var ownerName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,31}$`)
+
 type ownerRecord struct {
+	Username       string `json:",omitempty"`
 	Install        string
 	Scheme         string
 	Salt, Verifier []byte
@@ -88,7 +92,7 @@ func provisionOwner(root, installID string) (string, error) {
 	data, err := ReadManagedFile(path)
 	if err != nil || json.Unmarshal(data, &o) != nil ||
 		(o.Install == "" && !validOfflineSeed(data)) ||
-		!o.Preinstalled || o.Until.IsZero() != (o.Install == "") || o.Scheme != "" ||
+		!o.Preinstalled || o.Until.IsZero() != (o.Install == "") || o.Scheme != "" || o.Username != "" ||
 		len(o.Challenge) != sha256.Size || len(o.Salt) != 0 || len(o.Verifier) != 0 {
 		return "", ownerUnavailable()
 	}
@@ -116,11 +120,16 @@ func readOwner(root string) (ownerRecord, error) {
 		return ownerRecord{}, ownerUnavailable()
 	}
 	if o.Install == settings.InstallID && o.Scheme == ownerKDF && len(o.Salt) == 16 && len(o.Verifier) == 32 && len(o.Challenge) == 0 && o.Until.IsZero() {
+		if o.Username == "" {
+			o.Username = "owner" // Records written before configurable usernames.
+		} else if !ownerName.MatchString(o.Username) {
+			return ownerRecord{}, ownerUnavailable()
+		}
 		return o, nil
 	}
 	// A previous version could strand an expired challenge across a restore.
 	// Never treat a mismatched verifier or live challenge as an empty record.
-	if o.Scheme == "" && len(o.Challenge) == 32 && len(o.Salt) == 0 && len(o.Verifier) == 0 && !o.Until.IsZero() &&
+	if o.Scheme == "" && o.Username == "" && len(o.Challenge) == 32 && len(o.Salt) == 0 && len(o.Verifier) == 0 && !o.Until.IsZero() &&
 		(o.Install == settings.InstallID || !time.Now().Before(o.Until)) {
 		return o, nil
 	}
@@ -225,7 +234,7 @@ func deriveOwner(password string, salt []byte) ([]byte, error) {
 // AuthenticateOwner consumes the host approval and publishes the verifier in
 // one atomic replacement. A concurrent CLI must never reissue after a claim.
 func AuthenticateOwner(root, username, password, code string, setup bool) error {
-	if username != "owner" || len(password) > 512 || !utf8.ValidString(password) {
+	if !ownerName.MatchString(username) || len(password) > 512 || !utf8.ValidString(password) {
 		return ownerDenied()
 	}
 	if !setup {
@@ -237,7 +246,7 @@ func AuthenticateOwner(root, username, password, code string, setup bool) error 
 			return ownerDenied()
 		}
 		v, e := deriveOwner(password, o.Salt)
-		if e != nil || subtle.ConstantTimeCompare(v, o.Verifier) != 1 {
+		if e != nil || subtle.ConstantTimeCompare(v, o.Verifier) != 1 || username != o.Username {
 			return ownerDenied()
 		}
 		return nil
@@ -257,7 +266,7 @@ func AuthenticateOwner(root, username, password, code string, setup bool) error 
 		if o.Scheme != "" || !time.Now().Before(o.Until) || subtle.ConstantTimeCompare(h[:], o.Challenge) != 1 {
 			return ownerDenied()
 		}
-		record := ownerRecord{Install: o.Install, Scheme: ownerKDF, Salt: make([]byte, 16)}
+		record := ownerRecord{Username: username, Install: o.Install, Scheme: ownerKDF, Salt: make([]byte, 16)}
 		if _, e = rand.Read(record.Salt); e != nil {
 			return ownerUnavailable()
 		}

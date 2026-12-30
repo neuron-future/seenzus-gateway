@@ -253,7 +253,7 @@ func TestCatalogRemovalExistingBindingReauthorization(t *testing.T) {
 			if !errors.As(err, &fault) || fault.Code != "invalid_binding" {
 				t.Fatal("browser relay replaced live pairing")
 			}
-			if done, _, err := c.PrepareRemoval("entry"); err != nil || done != nil {
+			if plan, err := c.PrepareRemoval("entry"); err != nil || plan.Confirm != nil {
 				t.Fatal("legacy collected deletion")
 			}
 			if again, retry := c.catalogRound(t.Context()); again || retry {

@@ -73,6 +73,10 @@ type dialog func(message string, confirm bool) bool
 type apply func(context.Context, installer.Options, bool) (any, error)
 
 func install(ctx context.Context, opts installer.Options, prompt string, show dialog, run apply) int {
+	return installLogged(ctx, opts, prompt, show, run, "")
+}
+
+func installLogged(ctx context.Context, opts installer.Options, prompt string, show dialog, run apply, dir string) int {
 	if !opts.ResumeOnly {
 		if engine.ReleaseRuntime == "" {
 			prompt += "\n此兼容包使用已有运行环境。首次安装需先启动 Docker 和 Compose。"
@@ -84,17 +88,29 @@ func install(ctx context.Context, opts installer.Options, prompt string, show di
 			return 0
 		}
 	}
+	if opts.Gateway != nil {
+		g := *opts.Gateway
+		g.ConfirmDocker = func() bool {
+			return show("检测到已有 Docker 数据。继续原 Docker 环境可能启动 Docker 并联网拉取镜像。不会迁移或清空数据。选择“否”取消安装。\n继续原 Docker 环境吗？", true)
+		}
+		opts.Gateway = &g
+	}
 	report, err := run(ctx, opts, true)
 	var pull *engine.InstallPullError
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, installer.ErrDockerDeclined):
 		return 0
 	case errors.As(err, &pull):
 		message := "固定引擎下载失败，请检查 Docker 和 GHCR 网络连接。"
 		if pull.Verification {
 			message = "引擎校验失败，请核对 Docker 上下文、镜像摘要、平台和 Compose 配置。请保留已有镜像。"
 		}
-		show(message+"\n请在原 Docker 上下文手动执行以下命令，再打开同一安装包。\n"+pull.Command, false)
+		for _, arch := range []string{"amd64", "arm64"} {
+			if pull.Command == "docker pull --platform linux/"+arch+" "+engine.ReleaseEngine && engine.ReleaseEngine != "" {
+				message += "\n请在原 Docker 上下文手动执行以下命令，再打开同一安装包。\n" + pull.Command
+			}
+		}
+		show(message+"\n"+failureAdvice(err, dir), false)
 	case errors.Is(err, errConflict):
 		if !opts.ResumeOnly {
 			show("另一个安装或登录续装项正在使用此目录。请先完成原安装。", false)
@@ -104,7 +120,7 @@ func install(ctx context.Context, opts installer.Options, prompt string, show di
 		show("请保存工作并手动重启 Windows。下次登录同一用户后将自动续装，自检通过后打开本机网页。", false)
 		return 0
 	case errors.Is(err, installer.ErrIntegrity):
-		show("安装文件未通过校验。请重新获取完整安装包，并核对 SHA-256。", false)
+		show("请重新获取完整安装包，并核对 SHA-256。\n"+failureAdvice(err, dir), false)
 	case errors.Is(err, installer.ErrEnableDeclined):
 		show("已取消系统功能授权。可重新打开同一安装包继续。", false)
 	case report != nil:
@@ -116,7 +132,7 @@ func install(ctx context.Context, opts installer.Options, prompt string, show di
 		}
 		show(message, false)
 	default:
-		show(retry, false)
+		show(failureAdvice(err, dir), false)
 	}
 	return 1
 }

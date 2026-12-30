@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofrs/flock"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
@@ -389,4 +390,54 @@ func TestDesktopNativePackage(t *testing.T) {
 			t.Fatal("modified cache", err)
 		}
 	})
+}
+
+func TestDesktopDockerConsent(t *testing.T) {
+	old := engine.ReleaseRuntime
+	defer func() { engine.ReleaseRuntime = old }()
+	engine.ReleaseRuntime = digest([]byte("runtime"))
+	for _, backend := range []string{"", "docker"} {
+		p := sandbox(t)
+		if err := os.MkdirAll(p.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(p.data, "config.json")
+		raw := `{"listen":"127.0.0.1:9792","engine_port":18123,"broker_port":1883,"runtime_backend":"` + backend + `"}`
+		writeFixture(t, path, raw)
+		calls := 0
+		p.Doctor = doctorReady
+		p.OpenWeb = func(string) error { t.Fatal("unexpected launch"); return nil }
+		p.Gateway = &EmbeddedGateway{Bytes: []byte("fixture"), SHA256: digest([]byte("fixture")), ConfirmDocker: func() bool {
+			calls++
+			lock := flock.New(p.state + ".lock")
+			if ok, err := lock.TryLock(); err != nil || ok {
+				if ok {
+					_ = lock.Unlock()
+				}
+				t.Fatal("consent outside installation lock", err)
+			}
+			return false
+		}}
+		_, err := Run(t.Context(), p.Options)
+		if !errors.Is(err, ErrDockerDeclined) || calls != 1 || readFixture(t, path) != raw {
+			t.Fatal("Docker cancellation failed", err)
+		}
+		p.Gateway.ConfirmDocker = func() bool { calls++; return true }
+		if p.selectPackage() != nil || calls != 2 || p.Distribution != nil || readFixture(t, path) != raw {
+			t.Fatal("Docker choice failed")
+		}
+	}
+}
+
+func TestInstallerSteps(t *testing.T) {
+	cause := os.ErrPermission
+	err := StepFailure("install", errors.Join(StepFailure("binary", cause), errors.New("private diagnostic")))
+	var f *StepError
+	if !errors.Is(err, cause) || !errors.As(err, &f) || f.Step != "binary" || f.Reason != "permission" {
+		t.Fatal("lost step or cause")
+	}
+	_, err = Run(t.Context(), Options{Gateway: &EmbeddedGateway{}})
+	if !errors.As(err, &f) || f.Step != "prepare" {
+		t.Fatal("missing validation step")
+	}
 }

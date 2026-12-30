@@ -91,6 +91,7 @@ func (s *Server) serveOwner(w http.ResponseWriter, r *http.Request, base, path s
 		} else if cfg.OwnerSetup {
 			phase = "setup"
 		}
+		// This endpoint is anonymous. Only the gateway display name is public.
 		webResult(w, map[string]any{"phase": phase, "name": cfg.DisplayName(), "legacy": !onLAN(r) && !claimed, "pending": pending}, nil)
 		return
 	}

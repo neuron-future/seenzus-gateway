@@ -49,7 +49,7 @@ func TestOwnerLocalRecoveryAndUnbind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := ownerInput{Username: "owner", Password: "isolated local password", Code: code}
+	body := ownerInput{Username: "Case.Name_3-1", Password: "isolated local password", Code: code}
 	setup := func() *http.Request { return entryReq(localOrigin, "/api/web/owner-setup", body, true) }
 	viaProxy := setup()
 	viaProxy.Header.Set("Via", "fixture")
@@ -63,6 +63,9 @@ func TestOwnerLocalRecoveryAndUnbind(t *testing.T) {
 	s.readOnly = false
 	if entryResponse(s, setup()).Code != 200 {
 		t.Fatal("loopback setup")
+	}
+	if state := entryResponse(s, entryReq(localOrigin, "/api/web/owner-state", map[string]any{}, true)); state.Code != 200 || strings.Contains(state.Body.String(), body.Username) {
+		t.Fatal("unexpected owner state or username disclosure")
 	}
 	if _, err = conn.Do(t.Context(), "unbind", map[string]any{"yes": true, "force": true}); err != nil {
 		t.Fatal(err)

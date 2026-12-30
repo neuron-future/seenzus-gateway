@@ -5,6 +5,7 @@ import (
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/control"
+	"github.com/neuron-future/seenzus-gateway/internal/flow"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -44,58 +45,72 @@ func (k removalKey) current(b Binding) bool {
 // PrepareRemoval is called under FlowMu after confirmation. Never hold life
 // across engine I/O. Only the caller receiving the engine receipt can promote
 // this intent. A later empty catalog is not evidence of an earlier DELETE.
-func (c *Connector) PrepareRemoval(entry string) (confirm func() error, ownershipKnown bool, err error) {
+func (c *Connector) PrepareRemoval(entry string) (flow.RemovalPlan, error) {
 	c.life.Lock()
 	defer c.life.Unlock()
 	snap, _ := c.pool.View()
 	ids, known := snap.ExclusiveDevices(entry)
 	if len(ids) == 0 {
-		return nil, known, nil
+		if !known {
+			return flow.RemovalPlan{Reason: "ownership_unproven"}, nil
+		}
+		return flow.RemovalPlan{Reason: "non_exclusive"}, nil
 	}
 	rec, err := readRecordFile(c.root)
 	if err != nil {
-		return nil, known, err
+		return flow.RemovalPlan{}, err
 	}
 	if _, err = validatedBinding(rec.Binding); err != nil || rec.RemovalSeq == ^uint64(0) {
-		return nil, known, unavailable()
+		return flow.RemovalPlan{}, unavailable()
 	}
 	l := rec.Catalog
-	if !c.removalAuthorized(rec.Binding) || !l.current(rec.Binding) || l.Stopped || l.Next <= 1 || c.catalogEpoch != l.Epoch {
-		return nil, known, nil
+	switch {
+	case rec.Broker == "":
+		return flow.RemovalPlan{Reason: "unbound"}, nil
+	case rec.CatalogRemoval.Proof == "":
+		return flow.RemovalPlan{Reason: "pairing_missing_catalog_removal_proof"}, nil
+	case !c.removalAuthorized(rec.Binding):
+		return flow.RemovalPlan{Reason: "pairing_not_authorized"}, nil
+	case c.catalogDisabledBinding == rec.BindingID:
+		return flow.RemovalPlan{Reason: "cloud_disabled"}, nil
+	case l.current(rec.Binding) && l.Stopped:
+		return flow.RemovalPlan{Reason: "ledger_paused"}, nil
+	case !l.current(rec.Binding) || l.Next <= 1 || c.catalogEpoch != l.Epoch:
+		return flow.RemovalPlan{Reason: "baseline_pending"}, nil
 	}
 	instances := map[string]string{}
 	for _, id := range ids {
 		if !generationID.MatchString(l.Instances[id]) {
-			return nil, false, nil
+			return flow.RemovalPlan{Reason: "baseline_pending"}, nil
 		}
 		instances[id] = l.Instances[id]
 	}
 	rec.RemovalSeq++
 	key := removalKey{rec.BridgeID, rec.BindingID, uuid(), rec.RemovalSeq}
 	if !key.current(rec.Binding) {
-		return nil, known, unavailable()
+		return flow.RemovalPlan{}, unavailable()
 	}
 	rec.Removals = append(rec.Removals, removalEvent{key, entry, ids, pendingRemove, l.Epoch, instances})
 	if c.publishBinding(rec) != nil {
-		return nil, known, unavailable()
+		return flow.RemovalPlan{}, unavailable()
 	}
 	// An invalidation or registry replacement during fsync loses the proof.
 	latest, _ := c.pool.View()
 	currentIDs, ok := latest.ExclusiveDevices(entry)
 	if !ok || snap.Generation != latest.Generation || !slices.Equal(ids, currentIDs) {
-		return nil, false, config.NewError(4, "removal_ownership_changed", "Device ownership changed. Retry after synchronization.")
+		return flow.RemovalPlan{}, config.NewError(4, "removal_ownership_changed", "Device ownership changed. Retry after synchronization.")
 	}
-	return func() error { return c.confirmRemoval(key) }, true, nil
+	return flow.RemovalPlan{Confirm: func() (bool, error) { return c.confirmRemoval(key) }}, nil
 }
 
-func (c *Connector) confirmRemoval(key removalKey) error {
+func (c *Connector) confirmRemoval(key removalKey) (bool, error) {
 	c.life.Lock()
 	defer c.life.Unlock()
 	c.afterRemoval()
 	defer c.wakeCatalog()
 	rec, err := readRecordFile(c.root)
 	if err != nil || !key.current(rec.Binding) {
-		return err
+		return false, err
 	}
 	for i, e := range rec.Removals {
 		if e.removalKey == key && e.State == pendingRemove {
@@ -105,12 +120,12 @@ func (c *Connector) confirmRemoval(key removalKey) error {
 			}
 			rec.Removals[i].State = readyToSend
 			if c.publishBinding(rec) != nil {
-				return unavailable()
+				return false, unavailable()
 			}
-			break
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // Called synchronously for each new registry, even while MQTT is offline.

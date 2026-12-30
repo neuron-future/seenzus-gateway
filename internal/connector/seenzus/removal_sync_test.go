@@ -176,10 +176,13 @@ func (h *catalogHarness) restart() {
 func TestCatalogRemovalTransport(t *testing.T) {
 	h := newCatalogHarness(t)
 	h.round(0, "", 0, nil)
-	if done, _, err := h.c.PrepareRemoval("entry"); err != nil || done != nil {
+	if plan, err := h.c.PrepareRemoval("entry"); err != nil || plan.Confirm != nil || plan.Reason != "cloud_disabled" {
 		t.Fatal("collected while disabled")
 	}
 	original := h.round(1, "baseline", 503, nil)
+	if plan, err := h.c.PrepareRemoval("entry"); err != nil || plan.Confirm != nil || plan.Reason != "baseline_pending" {
+		t.Fatal("failed baseline marked ready")
+	}
 	h.restart()
 	for _, code := range []int{429, 302, 500, 200} {
 		got := h.round(2, "baseline", code, nil)

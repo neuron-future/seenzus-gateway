@@ -64,6 +64,9 @@ func (p *plan) selectPackage() error {
 	} else if e == nil {
 		// An empty backend on an existing root is a durable Docker selection.
 		if engine.IsDocker(cfg.Backend) {
+			if g := p.Gateway; g != nil && !p.DryRun && (p.ResumeOnly || g.ConfirmDocker == nil || !g.ConfirmDocker()) {
+				return ErrDockerDeclined
+			}
 			return nil
 		}
 		if cfg.Backend != backend || state.Active != engine.ReleaseRuntime {

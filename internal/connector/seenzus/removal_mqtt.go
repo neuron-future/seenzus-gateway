@@ -20,6 +20,14 @@ func (c *Connector) projectCatalog(rec bindingRecord) {
 	var next *catalogProjection
 	if l := rec.Catalog; l.current(rec.Binding) {
 		next = &catalogProjection{binding: rec.BindingID, ids: map[string]string{}, blocked: map[string]bool{}, reason: l.Reason}
+		if next.reason == "" {
+			switch {
+			case l.Stopped:
+				next.reason = "ledger_paused"
+			case l.Next <= 1:
+				next.reason = "baseline_pending"
+			}
+		}
 		maps.Copy(next.blocked, l.Protected)
 		for _, m := range l.Members {
 			if l.Instances[m.DeviceID] == m.InstanceID {
