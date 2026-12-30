@@ -135,7 +135,7 @@ func TestPreviousReleaseFullTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := bytes.Replace(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")), []byte("seenzus-gateway:0.3.4"), []byte("seenzus-gateway:0.3.2"), 1)
+	previous := bytes.Replace(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")), []byte("seenzus-gateway:0.4.0"), []byte("seenzus-gateway:0.3.2"), 1)
 	previous = bytes.ReplaceAll(previous, []byte("2026.12.2"), []byte("2026.12.1"))
 	if err := os.WriteFile(path, previous, 0600); err != nil {
 		t.Fatal(err)
