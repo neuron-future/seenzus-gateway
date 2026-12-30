@@ -38,7 +38,7 @@ export function removalReason(reason?: string) {
     case "disabled_or_unverified": return tr("云端未开启同步删除或尚未验证。", "Cloud deletion is disabled or unverified.");
     case "baseline_pending": return tr("设备目录基线尚未就绪。", "The initial device catalog is not ready.");
     case "ledger_paused": return tr("同步账本已暂停。", "The sync ledger is paused.");
-    case "catalog_frame_too_large": return tr("设备目录请求超过 4 MiB，已暂停同步删除。请核对设备清单。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. Review the device list.");
+    case "catalog_frame_too_large": return tr("设备目录请求超过 4 MiB，已暂停同步删除。目录缩小后，云端设备的自动删除可能恢复。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. It may resume when the catalog shrinks.");
     case "catalog_http_413": return tr("云端拒绝了设备目录请求（413）。同步删除已停止，请核对请求大小限制。", "The server rejected the catalog request (413). Automatic deletion has stopped. Check the request size limit.");
     case "non_exclusive": return tr("没有此集成独占的设备。", "No devices belong exclusively to this integration.");
     case "ownership_unproven": return tr("暂时无法确认设备归属。", "Device ownership could not be verified.");
@@ -404,7 +404,11 @@ export function AccessPanel({
               </small>
             )}
             {connector.bound && connector.catalog_removal_enabled === false && (
-              <small>{removalReason(connector.catalog_removal_reason)}{tr("移除集成时，云端设备不会自动删除。", "Cloud devices will not be deleted automatically on removal.")}</small>
+              <small>
+                {removalReason(connector.catalog_removal_reason)}
+                {["pairing_missing_catalog_removal_proof", "pairing_not_authorized", "cloud_disabled", "ledger_paused", "catalog_http_413"].includes(connector.catalog_removal_reason || "") &&
+                  tr("移除集成时，云端设备不会自动删除。", " Cloud devices will not be deleted automatically on removal.")}
+              </small>
             )}
           </div>
           {admin && !connector.pending_commit &&
