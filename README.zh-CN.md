@@ -35,4 +35,4 @@ seenzus-gateway mcp config --client codex --target local
 
 在管理页搜索品牌。登录并选择家庭。让助手读取一盏灯的状态，手动切换后再读一次，确认状态与更新时间都已变化。
 
-网关源码和安装包均未捆绑米家集成（`xiaomi_home`）。米家集成及相关米家云 API 仅授权个人为非商业目的使用 Home Assistant。其他软件、应用和 Web 服务用途不在授权范围内。商业化、提供云服务，或使用“小米”“米家”等相关名称推广使用该组件的软件或硬件，须另行取得权利人书面许可。请先阅读[固定上游许可](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)，确认用途获准后再批准下载。
+网关源码和安装包均未捆绑米家集成（`xiaomi_home`）。米家集成及相关米家云 API 仅授权个人为非商业目的使用 Home Assistant。如需将该集成或 API 用于其他软件、应用、Web 服务、商业化或云服务，或有任何超出许可范围的用途，须另行取得权利人书面许可。使用“小米”“米家”等相关名称推广使用该组件的软件或硬件，也须另行取得权利人书面许可。请先阅读[固定上游许可](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)，确认用途获准后再批准下载。
