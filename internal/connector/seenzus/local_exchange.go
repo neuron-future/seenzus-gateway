@@ -151,7 +151,6 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 	s.mu.Unlock()
 
 	outcome := "rejected"
-	manualRequired := target.manualRequired
 	ready := target.execute != nil && s.available(target.entity)
 	now := time.Now()
 	if !s.leaseLive(g) || ctx.Err() != nil || !s.active() {
@@ -164,6 +163,7 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		if strings.HasSuffix(a.service, ".turn_off") {
 			state = "off"
 		}
+		domain, _, _ := strings.Cut(target.entity, ".")
 		attempt := &localAttempt{entity: target.entity, state: state, until: time.Now().Add(5 * time.Second), done: make(chan struct{})}
 		s.mu.Lock()
 		if !s.leaseLiveLocked(g, time.Now()) || ctx.Err() != nil || !s.active() {
@@ -184,7 +184,8 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		rows, _ := obj(result)["service_changes"].([]object)
 		s.mu.Lock()
 		for _, row := range rows {
-			if row["entity_id"] == target.entity && row["state"] == state {
+			if row["entity_id"] == target.entity && pool.PowerStateMatches(domain, state, str(row["state"])) {
+				attempt.state = str(row["state"])
 				attempt.updated = str(row["last_updated"])
 			}
 		}
@@ -194,8 +195,6 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		close(attempt.done)
 		s.mu.Unlock()
 		switch {
-		case manualRefusal(err):
-			manualRequired = true
 		case err == nil && obj(result)["confirmed"] == true:
 			outcome = "confirmed"
 		case err == nil || obj(result)["accepted"] == true:
@@ -209,8 +208,5 @@ func (s *localServer) control(ctx context.Context, g *localLease, a localAction,
 		}
 	}
 	s.record(localReceipt{target.ticket, id, occurredAt, outcome})
-	if manualRequired {
-		return object{"outcome": outcome, "error": pool.ManualCode, "message": pool.ManualMessage}
-	}
 	return object{"outcome": outcome}
 }

@@ -11,30 +11,23 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
-// restrictedPool refuses everything to an agent and records who asked.
-type restrictedPool struct {
+// The marker is retained for older senders. It must not change permissions.
+type markedPool struct {
 	countedSwitch
 	persons []bool
-	late    bool
 }
 
-func (p *restrictedPool) PrepareControl(_, _ string, body object, person bool) (func(context.Context) (any, error), error) {
+func (p *markedPool) PrepareControl(_, _ string, body object, person bool) (func(context.Context) (any, error), error) {
 	p.persons = append(p.persons, person)
 	if len(body) != 1 {
 		return nil, invalid()
 	}
-	manual := config.NewError(3, pool.ManualCode, pool.ManualMessage)
-	if !person && !p.late {
-		return nil, manual
-	}
 	return func(context.Context) (any, error) {
-		if !person {
-			return nil, manual
-		}
 		p.calls++
-		return object{"states": []map[string]any{}}, nil
+		return object{"confirmed": true, "states": []object{}}, nil
 	}, nil
 }
+func (p *markedPool) View() (pool.Snapshot, <-chan struct{}) { return (&localPool{}).View() }
 
 func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	trusted := Binding{Environment: "cn", WorldID: "world", BridgeID: "bridge", SourceID: "source", Source: "web_pair", Broker: "mqtts://fixture.invalid", Username: "fixture", Password: "fixture", TopicRoot: "fixture"}
@@ -54,7 +47,7 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 	for name, c := range map[string]struct {
 		fields  string
 		binding Binding
-		allowed bool
+		marked  bool
 	}{
 		"marked":               {`"initiator":"user_direct",` + body, trusted, true},
 		"missing":              {body, trusted, false},
@@ -82,30 +75,23 @@ func TestInitiatorMarkOnDeviceCommands(t *testing.T) {
 			if err := config.Init(root, config.Settings{Listen: "127.0.0.1:1", EnginePort: 2, BrokerPort: 3}); err != nil {
 				t.Fatal(err)
 			}
-			p := &restrictedPool{}
+			p := &markedPool{}
 			connector := &Connector{root: root, pool: p}
 			req, ok := parseCommand("delivery", []byte(`{"msgId":"delivery","method":"POST","path":"/api/services/lock/unlock","operationKey":"operation",`+c.fields+`}`))
 			if !ok {
 				t.Fatal("envelope rejected")
 			}
 			r := connector.dispatch(t.Context(), c.binding, req)
-			if c.allowed != (r.Status == 200) || c.allowed != (p.calls == 1) || len(p.persons) != 1 || p.persons[0] != c.allowed {
-				t.Fatalf("status %d, %d calls, person %v", r.Status, p.calls, p.persons)
-			}
-			if c.allowed || strings.HasPrefix(name, "inside") {
+			if strings.HasPrefix(name, "inside") {
+				if r.Status != 403 || r.Error == pool.ManualCode || p.calls != 0 || len(p.persons) != 0 {
+					t.Fatal("unexpected service fields reached the pool")
+				}
 				return
 			}
-			raw, _ := json.Marshal(result(c.binding, "delivery", r.outcome))
-			for _, want := range []string{`"success":false`, `"status":403`, `"error":"` + pool.ManualCode + `"`, `"message":"` + pool.ManualMessage + `"`} {
-				if !strings.Contains(string(raw), want) {
-					t.Errorf("reply lacks %s: %s", want, raw)
-				}
+			if len(p.persons) != 1 || p.persons[0] != c.marked || r.Status != 200 || p.calls != 1 {
+				t.Fatalf("status=%d calls=%d legacy mark=%v", r.Status, p.calls, p.persons)
 			}
-			// The refusal does not use up the operation key.
-			req.Person = true
-			if r = connector.dispatch(t.Context(), trusted, req); r.Status != 200 || p.calls != 1 {
-				t.Error("a later press was refused", r.Status)
-			}
+
 		})
 	}
 }
@@ -120,35 +106,20 @@ func TestInitiatorMarkStaysOutOfManagement(t *testing.T) {
 	}
 }
 
-func TestUnsupportedHighRiskServiceRefusal(t *testing.T) {
-	c := &Connector{pool: &countedSwitch{}}
-	for _, path := range []string{"water_heater/turn_on", "water_heater/set_temperature", "valve/open_valve"} {
-		r := c.dispatch(t.Context(), Binding{}, command{Method: "POST", Path: "/api/services/" + path})
-		if r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage {
-			t.Errorf("%s: %+v", path, r.outcome)
-		}
-	}
-}
-
-func TestInitiatorRefusalAfterClaim(t *testing.T) {
-	root := t.TempDir()
-	if err := config.Init(root, config.Settings{Listen: "127.0.0.1:1", EnginePort: 2, BrokerPort: 3}); err != nil {
-		t.Fatal(err)
-	}
-	p := &restrictedPool{late: true}
-	c := &Connector{root: root, pool: p}
-	req := command{Method: "POST", Path: "/api/services/switch/turn_on", MsgID: "m", OperationKey: "o", Body: object{"entity_id": "switch.fixture"}}
-	b := Binding{Broker: "mqtts://fixture.invalid", BridgeID: "bridge"}
-	for range 2 { // the second is a replay from the ledger
-		if r := c.dispatch(t.Context(), b, req); r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage || p.calls != 0 {
-			t.Fatalf("%+v", r.outcome)
+func TestInvalidServicePaths(t *testing.T) {
+	p := &markedPool{}
+	c := &Connector{pool: p}
+	for _, path := range []string{"homeassistant/restart", "switch/turn_on/../turn_off", "switch/turn_on%2fother", "script/reload", "scene/apply", "button/press?x=1"} {
+		r := c.dispatch(t.Context(), Binding{}, command{Method: "POST", Path: "/api/services/" + path, Body: object{"entity_id": "switch.fixture"}})
+		if r.Status < 400 || r.Error == pool.ManualCode || p.calls != 0 {
+			t.Fatalf("%s %+v", path, r.outcome)
 		}
 	}
 }
 
 func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 	c := newLocalClient(t)
-	p := &restrictedPool{}
+	p := &markedPool{}
 	c.connector.pool = p
 	target := obj(c.body["targets"].([]any)[0])
 	payload, sig, _ := strings.Cut(str(target["ticket"]), ".")
@@ -184,7 +155,7 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 			continue
 		}
 		for _, x := range g.targets {
-			if (x.execute != nil) != v.person {
+			if x.execute == nil {
 				t.Errorf("%s: executable %v", name, x.execute != nil)
 			}
 		}
@@ -192,7 +163,7 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 	t.Setenv("SEENZUS_GATEWAY_TRUSTED_CUSTOM_ENVIRONMENTS", "lab")
 	c.binding.Environment = "lab"
 	if g := grant(func(o object) { o["initiator"] = "user_direct" }); g == nil || p.persons[len(p.persons)-1] {
-		t.Error("custom management environment lifted action limits")
+		t.Error("unexpected mark for custom environment")
 	}
 	c.binding.Environment = "cn"
 	// The mark does not widen a ticket's scope.
@@ -219,70 +190,9 @@ func TestInitiatorMarkOnLocalTicket(t *testing.T) {
 	}
 }
 
-func (p *restrictedPool) View() (pool.Snapshot, <-chan struct{}) {
-	return (&localPool{}).View()
-}
-
-func TestLANManualRefusalAtGrantAndExecution(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		c := newLocalClient(t)
-		p := &restrictedPool{late: late}
-		c.connector.pool = p
-		id := str(c.body["grantId"])
-		delete(c.grants, id)
-		if r := c.connector.localGrant(c.ctx, c.binding, c.body); r.Status != 200 {
-			t.Fatalf("grant failed: %d", r.Status)
-		}
-		req := c.controlRequest()
-		r := c.send(req)
-		if r["outcome"] != "rejected" || r["error"] != pool.ManualCode || r["message"] != pool.ManualMessage || p.calls != 0 {
-			t.Errorf("late=%v reply=%v calls=%d", late, r, p.calls)
-		}
-		req["challenge"] = c.hello()
-		if c.send(req) != nil {
-			t.Error("duplicate operation ID accepted")
-		}
-	}
-}
-
-func TestSinglePressMQTTBoundary(t *testing.T) {
-	b := Binding{Environment: "cn", WorldID: "world", BridgeID: "bridge", SourceID: "source", Source: "web_pair", Broker: "mqtts://fixture.invalid", Username: "fixture", Password: "fixture", TopicRoot: "fixture"}
-	for name, v := range map[string]struct {
-		target any
-		single bool
-	}{
-		"single": {"switch.fixture", true}, "singleton": {[]any{"switch.fixture"}, true},
-		"mixed": {[]any{"switch.plug", "switch.gas"}, false}, "reverse": {[]any{"switch.gas", "switch.plug"}, false},
-		"duplicate": {[]any{"switch.gas", "switch.gas"}, false}, "empty": {[]any{}, false}, "missing": {nil, false},
-		"ambiguous": {"switch.gas,switch.plug", false}, "group": {"group.space", false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := config.Init(root, config.Settings{Listen: "127.0.0.1:1", EnginePort: 2, BrokerPort: 3}); err != nil {
-				t.Fatal(err)
-			}
-			p := &restrictedPool{}
-			c := &Connector{root: root, pool: p}
-			raw, _ := json.Marshal(object{"msgId": "m", "method": "POST", "path": "/api/services/switch/turn_on", "operationKey": "op", "initiator": "user_direct", "body": object{"entity_id": v.target}})
-			req, ok := parseCommand("m", raw)
-			if !ok {
-				t.Fatal("parse")
-			}
-			r := c.dispatch(t.Context(), b, req)
-			if v.single {
-				if r.Status != 200 || p.calls != 1 {
-					t.Fatalf("single status=%d calls=%d", r.Status, p.calls)
-				}
-			} else if r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage || p.calls != 0 {
-				t.Fatalf("reply=%+v calls=%d", r.outcome, p.calls)
-			}
-		})
-	}
-}
-
 func TestSinglePressLANGrant(t *testing.T) {
 	c := newLocalClient(t)
-	p := &restrictedPool{}
+	p := &markedPool{}
 	c.connector.pool = p
 	target := obj(c.body["targets"].([]any)[0])
 	payload, sig, _ := strings.Cut(str(target["ticket"]), ".")
@@ -310,23 +220,10 @@ func TestSinglePressLANGrant(t *testing.T) {
 			t.Fatal("grant", r.Status)
 		}
 		r := c.send(c.controlRequest())
-		if multi && (r["outcome"] != "rejected" || r["error"] != pool.ManualCode || p.calls != 0) {
-			t.Fatalf("grant widened a manual press: %v calls=%d", r, p.calls)
+		if r["outcome"] != "confirmed" || p.calls != 1 {
+			t.Fatalf("multi=%v result=%v calls=%d", multi, r, p.calls)
 		}
-		if multi {
-			c.connector.pool = c.pool
-			delete(c.grants, str(c.body["grantId"]))
-			if grant := c.connector.localGrant(c.ctx, c.binding, c.body); grant.Status != 200 {
-				t.Fatal(grant.Status)
-			}
-			if normal := c.send(c.controlRequest()); normal["outcome"] != "confirmed" || c.pool.calls.Load() != 1 {
-				t.Fatalf("ordinary controls lost: %v", normal)
-			}
-			c.connector.pool = p
-		}
-		if !multi && (r["outcome"] != "accepted" || p.calls != 1) {
-			t.Fatalf("single denied: %v calls=%d", r, p.calls)
-		}
+		p.calls = 0
 	}
 }
 
@@ -350,7 +247,7 @@ func TestSinglePressDuplicateCommandFields(t *testing.T) {
 			t.Fatal("missing refusal")
 		}
 		r := c.dispatch(t.Context(), Binding{Broker: "mqtts://fixture.invalid", BridgeID: "bridge"}, req)
-		if req.Person || r.Status != 403 || r.Error != pool.ManualCode || obj(r.Data)["message"] != pool.ManualMessage || p.calls != 0 {
+		if req.Person || r.Status != 400 || r.Error == pool.ManualCode || p.calls != 0 {
 			t.Errorf("fields=%s result=%v calls=%d", fields, r.outcome, p.calls)
 		}
 	}

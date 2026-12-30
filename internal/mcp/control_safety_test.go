@@ -56,3 +56,47 @@ func TestUnbindOnlyHandsOff(t *testing.T) {
 		t.Fatal(problem)
 	}
 }
+
+func TestBridgeSceneScopeDisclosure(t *testing.T) {
+	_, out := post(t, Handler(Access{}, stub), frame("tools/list", Object{}), nil)
+	for _, item := range out["result"].(Object)["tools"].([]any) {
+		tool := item.(Object)
+		if tool["name"] == "seenzus_gateway_control_device" {
+			desc := tool["description"].(string)
+			if !strings.Contains(desc, "scene.turn_on") || !strings.Contains(desc, "members") {
+				t.Fatal("tool does not disclose bridge scene scope")
+			}
+			return
+		}
+	}
+	t.Fatal("control tool missing")
+}
+
+func TestMCPDeviceSettingsSchema(t *testing.T) {
+	h := Handler(Access{}, stub)
+	_, out := post(t, h, frame("tools/list", Object{}), nil)
+	for _, item := range out["result"].(Object)["tools"].([]any) {
+		tool := item.(Object)
+		if tool["name"] != "seenzus_gateway_control_device" {
+			continue
+		}
+		data := tool["inputSchema"].(Object)["properties"].(Object)["data"].(Object)
+		fields := data["properties"].(Object)
+		for _, key := range []string{"fan_speed", "operation_mode", "away_mode"} {
+			if fields[key] == nil {
+				t.Errorf("missing %s", key)
+			}
+		}
+		if data["additionalProperties"] != false || fields["code"] != nil || !strings.Contains(tool["description"].(string), "PIN") {
+			t.Error("missing device PIN boundary")
+		}
+		for _, bad := range []Object{{"fan_speed": true}, {"operation_mode": 42}, {"away_mode": "maybe"}, {"away_mode": 1}, {"code": "omitted"}} {
+			r := invoke(t, h, "seenzus_gateway_control_device", Object{"id": "fixture", "service": "water_heater.set_away_mode", "data": bad})
+			if r["isError"] != true {
+				t.Error("invalid tool arguments accepted")
+			}
+		}
+		return
+	}
+	t.Fatal("control tool missing")
+}

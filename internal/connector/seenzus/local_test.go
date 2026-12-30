@@ -441,10 +441,10 @@ func TestLocalTicketScope(t *testing.T) {
 	if g.operationTime(g.deadline.Add(-1234*time.Millisecond)) != g.expiresAt-1234 {
 		t.Fatal("monotonic attribution")
 	}
-	for _, domain := range []string{"switch", "fan", "light", "lock", "cover", "climate"} {
+	for _, domain := range []string{"switch", "fan", "light", "lock", "cover", "climate", "input_boolean", "water_heater", "humidifier", "homeassistant"} {
 		for _, service := range []string{"turn_on", "turn_off", "toggle", "open"} {
 			a := localAction{"device", "key", domain + "." + service}
-			allowed := (domain == "switch" || domain == "fan" || domain == "light") && (service == "turn_on" || service == "turn_off")
+			allowed := (domain == "switch" || domain == "fan" || domain == "light" || domain == "climate" || domain == "water_heater" || domain == "input_boolean" || domain == "humidifier") && (service == "turn_on" || service == "turn_off")
 			if a.allowed(domain+".entity") != allowed {
 				t.Fatal("allow-list", domain, service)
 			}
@@ -473,5 +473,25 @@ func TestLocalReceiptAttribution(t *testing.T) {
 func TestLocalContainerNetwork(t *testing.T) {
 	if lanNamespace(true, false, false) || lanNamespace(true, true, true) || !lanNamespace(true, true, false) || !lanNamespace(false, false, false) {
 		t.Fatal("host network selection")
+	}
+}
+
+func TestLocalPowerModeReceipt(t *testing.T) {
+	c := newLocalClient(t)
+	for _, mode := range []string{"cool", "heat"} {
+		attempt := &localAttempt{entity: "climate.ac", state: "on", until: time.Now().Add(time.Minute), done: make(chan struct{})}
+		c.mu.Lock()
+		c.commands["op"] = attempt
+		c.mu.Unlock()
+		result := make(chan bool, 1)
+		go func() { result <- c.commandState("climate.ac", mode, "stamp") }()
+		c.mu.Lock()
+		attempt.state = "cool"
+		attempt.updated = "stamp"
+		close(attempt.done)
+		c.mu.Unlock()
+		if matched := <-result; matched != (mode == "cool") {
+			t.Error("wrong event attribution", mode)
+		}
 	}
 }

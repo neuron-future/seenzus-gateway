@@ -44,7 +44,6 @@ type Entity struct {
 	LastUpdated string `json:"last_updated,omitempty"`
 	registryID  string
 	indirect    bool
-	risk        risk
 	track       string
 }
 type Device struct {
@@ -124,9 +123,9 @@ func words(s string) map[string]bool {
 	return out
 }
 
-var system = words("homeassistant backup conversation person zone sun hassio system_health homeassistant_alerts persistent_notification cloud default_config frontend onboarding config webhook recorder shopping_list google_translate radio_browser go2rtc bluetooth ssdp zeroconf dhcp usb network analytics automation script scene group template universal helpers input_boolean input_datetime input_number input_select input_text timer counter schedule update core integrations repairs supervisor met weather")
+var system = words("homeassistant backup conversation person zone sun hassio system_health homeassistant_alerts persistent_notification cloud default_config frontend onboarding config webhook recorder shopping_list google_translate radio_browser go2rtc bluetooth ssdp zeroconf dhcp usb network analytics automation group template universal helpers input_datetime input_text timer counter schedule update core integrations repairs supervisor met weather")
 var validID = regexp.MustCompile(`^[a-z0-9_]+\.[a-z0-9_]+$`)
-var attributes = words("friendly_name device_class unit_of_measurement icon supported_features brightness effect color_mode supported_color_modes rgb_color hs_color xy_color color_temp_kelvin min_color_temp_kelvin max_color_temp_kelvin temperature current_temperature target_temp_high target_temp_low min_temp max_temp target_temp_step hvac_mode hvac_modes hvac_action fan_mode fan_modes preset_mode preset_modes swing_mode swing_modes humidity current_humidity min_humidity max_humidity current_position current_tilt_position percentage percentage_step oscillating direction volume_level is_volume_muted battery_level min max step mode options editable assumed_state state_class")
+var attributes = words("friendly_name device_class unit_of_measurement icon supported_features brightness effect color_mode supported_color_modes rgb_color hs_color xy_color color_temp_kelvin min_color_temp_kelvin max_color_temp_kelvin temperature current_temperature target_temp_high target_temp_low min_temp max_temp target_temp_step hvac_mode hvac_modes hvac_action fan_mode fan_modes preset_mode preset_modes swing_mode swing_modes fan_speed fan_speed_list operation_mode operation_list away_mode humidity current_humidity min_humidity max_humidity current_position current_tilt_position percentage percentage_step oscillating direction volume_level is_volume_muted battery_level min max step mode options editable assumed_state state_class")
 
 func cleanAttrs(m object) object {
 	out := object{}
@@ -215,7 +214,6 @@ func build(registry, devices, configs, states any, version string) dataset {
 	dr := index(entries(devices), "id")
 	cr := index(entries(configs), "entry_id")
 	sr := index(entries(states), "entity_id")
-	risks := deviceRisks(registry, sr)
 	sources := map[string]Source{}
 	for id, c := range cr {
 		domain := str(c["domain"])
@@ -245,7 +243,6 @@ func build(registry, devices, configs, states any, version string) dataset {
 		e := Entity{ID: id, registryID: str(r["id"]), StableID: first(str(r["id"]), str(r["unique_id"])), DeviceID: did, Domain: strings.SplitN(id, ".", 2)[0], Source: src, AreaID: first(str(r["area_id"]), str(d["area_id"]))}
 		e.MainFeature = r["has_entity_name"] == true && r["name"] == nil
 		e = withState(e, s)
-		e.risk = entityRisk(risks[did], r, d, s)
 		e.Name = first(str(r["name"]), str(r["original_name"]), str(e.Attributes["friendly_name"]), id)
 		data.entities[id] = e
 		dev, ok := data.devices[did]
@@ -284,6 +281,8 @@ func withState(e Entity, s object) Entity {
 	e.Available = e.State != "unavailable"
 	raw := obj(s["attributes"])
 	e.Attributes = cleanAttrs(raw)
+	// Only explicit membership is detectable here. A bridge-defined scene
+	// may expose no member fields even when it operates multiple devices.
 	e.indirect = false
 	for _, key := range []string{"entity_id", "entity_ids", "children", "group_members", "members"} {
 		if _, present := raw[key]; present {

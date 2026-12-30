@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
-	"errors"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/pool"
 )
 
@@ -141,14 +139,6 @@ func officialIssuer(b Binding) bool {
 	return environments[b.Environment] != "" && secureWebPair(b)
 }
 
-func manualRefusal(err error) bool {
-	var f *config.Fault
-	return errors.As(err, &f) && f.Code == pool.ManualCode
-}
-func manualOnly() response {
-	return response{outcome: outcome{Status: 403, Error: pool.ManualCode, Data: object{"message": pool.ManualMessage}}}
-}
-
 func denied(status int, reason string) response {
 	return response{outcome: outcome{Status: status, Data: object{"message": reason}}}
 }
@@ -190,28 +180,21 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		// A repeated body or selector might otherwise leave only the
 		// ordinary target after JSON decoding.
 		if req.Ambiguous {
-			return manualOnly()
+			return denied(400, "Ambiguous device command")
 		}
 		parts := strings.Split(strings.TrimPrefix(path, "/api/services/"), "/")
 		if len(parts) != 2 {
 			return denied(404, "Endpoint unavailable")
 		}
-		// A user gesture can only attest to one explicit control. Pass
-		// ordinary batches through the same policy as an unmarked request.
+		// Preserve legacy gesture metadata without changing service permissions.
 		person := req.Person && officialIssuer(b) && pool.SingleControlTarget(parts[0], req.Body["entity_id"])
 		if err := pool.CheckService(parts[0], parts[1], req.Body, person); err != nil {
-			if manualRefusal(err) {
-				return manualOnly()
-			}
-			return denied(403, "Service blocked by bridge security policy")
+			return denied(403, "Unsupported service or invalid parameters")
 		}
 		if !s.Ready {
 			return denied(503, "Device pool unavailable")
 		}
 		execute, e := c.pool.PrepareControl(parts[0], parts[1], req.Body, person)
-		if manualRefusal(e) {
-			return manualOnly()
-		}
 		if e != nil {
 			return denied(403, "Service or target outside the device pool")
 		}
@@ -221,9 +204,7 @@ func (c *Connector) dispatch(ctx context.Context, b Binding, req command) respon
 		}
 		value, e := execute(ctx)
 		var r response
-		if manualRefusal(e) {
-			r = manualOnly()
-		} else if e != nil {
+		if e != nil {
 			r = denied(503, "Service execution could not be confirmed")
 		} else {
 			r = response{outcome: outcome{Status: 200, Data: []any{}}}

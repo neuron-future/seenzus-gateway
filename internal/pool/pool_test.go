@@ -13,7 +13,7 @@ import (
 
 type fakeEngine struct {
 	posts                      int
-	returnState                string
+	beforeState, returnState   string
 	history                    []any
 	registry, devices, configs []any
 	attrs                      object
@@ -48,7 +48,11 @@ func (f *fakeEngine) REST(_ context.Context, method, path string, body any) (any
 	if attrs == nil {
 		attrs = object{"friendly_name": "Switch", "secret": true}
 	}
-	return object{"entity_id": strings.TrimPrefix(path, "/api/states/"), "state": f.returnState, "attributes": attrs}, nil
+	state := f.returnState
+	if f.posts == 0 && f.beforeState != "" {
+		state = f.beforeState
+	}
+	return object{"entity_id": strings.TrimPrefix(path, "/api/states/"), "state": state, "attributes": attrs}, nil
 }
 func fixturePool() (*Pool, *fakeEngine) {
 	registry, states, devices, configs := []any{}, []any{}, []any{}, []any{}
@@ -67,7 +71,7 @@ func fixturePool() (*Pool, *fakeEngine) {
 	}
 	add("switch.first", "first", "first", nil)
 	add("switch.second", "second", "second", nil)
-	for _, id := range []string{"sensor.backup_last", "backup.last", "person.foo", "conversation.chat", "sun.sun", "zone.home", "sensor.seenzus_mqtt_bridge_connection", "binary_sensor.savanai_bridge_online", "update.core", "input_boolean.helper"} {
+	for _, id := range []string{"sensor.backup_last", "backup.last", "person.foo", "conversation.chat", "sun.sun", "zone.home", "sensor.seenzus_mqtt_bridge_connection", "binary_sensor.savanai_bridge_online", "update.core", "input_text.helper"} {
 		add(id, "first", "first", nil)
 	}
 	add("sensor.technical", "first", "first", object{"entity_category": "diagnostic"})

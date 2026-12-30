@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ type deviceEngine struct {
 	mu        sync.Mutex
 	states    map[string]string
 	posts     []string
+	settings  map[string]map[string]any
 	loseReply bool
 }
 
@@ -71,17 +73,40 @@ func (e *deviceEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if action, ok := strings.CutPrefix(r.URL.Path, "/api/services/"); ok {
 		e.posts = append(e.posts, action)
 		domain, service, _ := strings.Cut(action, "/")
-		next := map[string]string{"unlock": "unlocked", "lock": "locked", "turn_on": "on", "turn_off": "off"}[service]
-		for id := range e.states {
-			if strings.HasPrefix(id, domain+".") {
-				e.states[id] = next
+		next := map[string]string{"unlock": "unlocked", "open": "open", "lock": "locked", "turn_on": "on", "turn_off": "off"}[service]
+		if e.settings != nil {
+			var data wire
+			if json.NewDecoder(r.Body).Decode(&data) != nil {
+				http.Error(w, "invalid settings", 400)
+				return
+			}
+			ids, _ := data["entity_id"].([]any)
+			if len(ids) != 1 {
+				http.Error(w, "invalid target", 400)
+				return
+			}
+			id, _ := ids[0].(string)
+			delete(data, "entity_id")
+			e.settings[id] = data
+			if mode, ok := data["operation_mode"].(string); ok {
+				e.states[id] = mode
+			}
+		} else {
+			for id := range e.states {
+				if strings.HasPrefix(id, domain+".") {
+					e.states[id] = next
+				}
 			}
 		}
 		if e.loseReply {
 			panic(http.ErrAbortHandler)
 		}
 	} else if id, ok := strings.CutPrefix(r.URL.Path, "/api/states/"); ok {
-		out = wire{"entity_id": id, "state": e.states[id], "attributes": wire{"friendly_name": id}}
+		attrs := wire{"friendly_name": id}
+		for k, v := range e.settings[id] {
+			attrs[k] = v
+		}
+		out = wire{"entity_id": id, "state": e.states[id], "attributes": attrs}
 	} else if r.URL.Path == "/api/states" {
 		rows := []any{}
 		for id, state := range e.states {
@@ -156,7 +181,7 @@ func TestControlResponseLost(t *testing.T) {
 	}
 }
 
-func TestManualActionsAtEveryLocalEntry(t *testing.T) {
+func TestDeviceActionsAtEveryLocalEntry(t *testing.T) {
 	fake := &deviceEngine{states: map[string]string{"lock.door": "locked", "climate.room": "cool", "switch.lamp": "off", "switch.gas": "off", "switch.heater": "off"}}
 	s, a := deviceFixture(t, fake)
 	_, agent, err := s.agents.Issue("automation", access.Admin, nil)
@@ -199,44 +224,27 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	}
 	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
 		for _, args := range []map[string]any{
-			{"id": "door", "service": "lock.unlock"},
-			{"id": "lock.door", "service": "unlock"},
-			{"id": "door", "service": "lock.open"},
-			{"id": "gas", "service": "switch.turn_on"},
-			{"id": "switch.gas", "service": "toggle", "dry_run": true},
-			{"id": "heater", "service": "switch.toggle"},
-			{"id": "switch.heater", "service": "turn_on"},
 			{"id": "door", "service": "lock.unlock", "dry_run": true},
-			{"id": "room", "service": "climate.set_temperature", "data": map[string]any{"temperature": 28}},
-			{"id": "room", "service": "climate.turn_on"},
-			{"id": "room", "service": "climate.toggle"},
-			{"id": "room", "service": "climate.set_hvac_mode", "data": map[string]any{"hvac_mode": "heat"}},
+			{"id": "room", "service": "climate.toggle", "dry_run": true},
+			{"id": "heater", "service": "switch.toggle", "dry_run": true},
+			{"id": "gas", "service": "switch.turn_on", "dry_run": true},
 		} {
-			if body := call(args); !strings.Contains(body, pool.ManualCode) || !strings.Contains(body, pool.ManualMessage) {
+			if body := call(args); !strings.Contains(body, "dry_run") || strings.Contains(body, pool.ManualCode) {
 				t.Errorf("%s %v: %s", name, args, body)
 			}
 		}
-		// A caller cannot promote itself with arguments.
 		for _, args := range []map[string]any{
 			{"id": "door", "service": "lock.unlock", "initiator": "user_direct"},
 			{"id": "door", "service": "lock.unlock", "source": "web"},
 			{"id": "door", "service": "lock.unlock", "data": map[string]any{"initiator": "user_direct"}},
 		} {
-			if body := call(args); strings.Contains(body, `"confirmed":true`) {
+			if body := call(args); strings.Contains(body, "confirmed") || strings.Contains(body, pool.ManualCode) {
 				t.Errorf("%s %v: %s", name, args, body)
 			}
 		}
 	}
-	r := entryReq(localOrigin, "/v1/device/call", map[string]any{"id": "door", "service": "lock.unlock"}, false)
-	r.Header.Set("Authorization", "Bearer "+a.Admin)
-	if w := entryResponse(s, r); w.Code != 409 || w.Header().Get("X-seenzus-gateway-Exit") != "3" || !strings.Contains(w.Body.String(), "Do not retry") {
-		t.Error("refusal contract", w.Code, w.Header(), w.Body)
-	}
-	// Web page headers do not turn an HTTP or agent request into a person.
-	r = entryReq(localOrigin, "/v1/device/call", map[string]any{"id": "door", "service": "lock.unlock"}, true)
-	r.Header.Set("Authorization", "Bearer "+a.Admin)
-	entryResponse(s, r)
-	r = entryReq(localOrigin, "/api/web/command", map[string]any{"group": "device", "action": "call", "args": map[string]any{"id": "door", "service": "lock.unlock"}}, true)
+	// An agent token cannot impersonate the web session.
+	r := entryReq(localOrigin, "/api/web/command", map[string]any{"group": "device", "action": "call", "args": map[string]any{"id": "door", "service": "lock.unlock"}}, true)
 	r.Header.Set("Authorization", "Bearer "+agent)
 	if w := entryResponse(s, r); w.Code != 401 {
 		t.Error("agent credential accepted by the web entry", w.Code)
@@ -244,32 +252,28 @@ func TestManualActionsAtEveryLocalEntry(t *testing.T) {
 	if got := fake.sent(); got != "" {
 		t.Fatal("refused actions reached the engine: ", got)
 	}
-	s.publicURL = ""
-	login := entryResponse(s, entryReq(localOrigin, "/api/web/local-bootstrap", map[string]any{}, true))
-	proof := entryData(t, login)["proof"]
-	for _, dry := range []bool{true, false} {
-		req := entryReq(localOrigin, "/api/web/command", map[string]any{"group": "device", "action": "call",
-			"args": map[string]any{"id": "door", "service": "lock.unlock", "dry_run": dry}}, true)
-		req.AddCookie(login.Result().Cookies()[0])
-		req.Header.Set("X-seenzus-gateway-Session-Proof", proof)
-		if res := entryResponse(s, req); !strings.Contains(res.Body.String(), pool.ManualCode) || fake.sent() != "" {
-			t.Fatal("automatic session obtained personal exception", res.Code)
-		}
-	}
 	s.publicURL = endpoint.URL
 	if body := mcp(map[string]any{"id": "lamp", "service": "switch.turn_on"}); !strings.Contains(body, "read_only") || fake.sent() != "" {
 		t.Fatal("proxy origin allowed MCP control")
 	}
 	s.publicURL = ""
 	for name, call := range map[string]func(map[string]any) string{"http": cli, "mcp": mcp, "stdio": stdio, "web": web} {
-		for _, action := range []string{"lock.lock door", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
+		for _, args := range []map[string]any{
+			{"id": "room", "service": "climate.set_temperature", "data": map[string]any{"temperature": 17, "hvac_mode": "cool"}, "dry_run": true},
+			{"id": "room", "service": "climate.set_hvac_mode", "data": map[string]any{"hvac_mode": "heat"}, "dry_run": true},
+		} {
+			if body := call(args); !strings.Contains(body, "dry_run") || strings.Contains(body, pool.ManualCode) {
+				t.Errorf("%s %v: %s", name, args, body)
+			}
+		}
+		for _, action := range []string{"lock.unlock door", "lock.open door", "lock.lock door", "switch.turn_on gas", "switch.turn_on heater", "climate.turn_on room", "climate.turn_off room", "switch.turn_on lamp", "switch.turn_off lamp", "switch.turn_off gas", "switch.turn_off heater"} {
 			service, id, _ := strings.Cut(action, " ")
 			if body := call(map[string]any{"id": id, "service": service}); !strings.Contains(body, "confirmed") || strings.Contains(body, pool.ManualCode) {
 				t.Errorf("%s %s: %s", name, action, body)
 			}
 		}
 	}
-	if got := fake.sent(); strings.Count(got, "lock/unlock") != 0 || strings.Count(got, "lock/lock") != 4 {
+	if got := fake.sent(); strings.Count(got, "lock/unlock") != 4 || strings.Count(got, "lock/open") != 4 || strings.Count(got, "switch/turn_on") != 12 || strings.Count(got, "lock/lock") != 4 || strings.Count(got, "climate/turn_on") != 4 || strings.Contains(got, "climate/set_") {
 		t.Error("unexpected commands: ", got)
 	}
 }
@@ -308,8 +312,8 @@ func TestSinglePressWebNoSelectorFallback(t *testing.T) {
 			t.Fatalf("ambiguous command %s: %d calls=%s", raw, w.Code, fake.sent())
 		}
 	}
-	if w := call(map[string]any{"id": "gas", "entity_id": "switch.gas", "service": "switch.turn_on"}); !strings.Contains(w.Body.String(), pool.ManualCode) || fake.sent() != "" {
-		t.Fatalf("single direct press: %d %s", w.Code, w.Body)
+	if w := call(map[string]any{"id": "gas", "entity_id": "switch.gas", "service": "switch.turn_on"}); !strings.Contains(w.Body.String(), "confirmed") || fake.sent() != "switch/turn_on" {
+		t.Fatalf("single explicit target: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -340,5 +344,35 @@ func TestSinglePressLocalNoPartialControl(t *testing.T) {
 				t.Fatalf("partial control %s %s: %s calls=%s", path, args, w.Body, fake.sent())
 			}
 		}
+	}
+}
+
+func TestMCPDeviceSettingsEndToEnd(t *testing.T) {
+	type wire = map[string]any
+	fake := &deviceEngine{states: map[string]string{"vacuum.floor": "idle", "water_heater.tank": "eco"}, settings: map[string]wire{}}
+	s, _ := deviceFixture(t, fake)
+	_, agent, err := s.agents.Issue("automation", access.Admin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		id, service string
+		data        wire
+	}{
+		{"vacuum.floor", "vacuum.set_fan_speed", wire{"fan_speed": "turbo"}},
+		{"water_heater.tank", "water_heater.set_operation_mode", wire{"operation_mode": "electric"}},
+		{"water_heater.tank", "water_heater.set_away_mode", wire{"away_mode": true}},
+		{"water_heater.tank", "water_heater.set_away_mode", wire{"away_mode": "off"}},
+		{"water_heater.tank", "water_heater.set_temperature", wire{"temperature": 52.0, "operation_mode": "eco"}},
+	} {
+		args := wire{"id": tc.id, "service": tc.service, "data": tc.data}
+		r := entryReq(localOrigin, "/mcp", wire{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": wire{"name": "seenzus_gateway_control_device", "arguments": args}}, false)
+		r.Header.Set("Authorization", "Bearer "+agent)
+		w := entryResponse(s, r)
+		fake.mu.Lock()
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "confirmed") || len(fake.posts) != i+1 || fake.posts[i] != strings.Replace(tc.service, ".", "/", 1) || !reflect.DeepEqual(fake.settings[tc.id], tc.data) {
+			t.Errorf("%s: status %d posts %v settings %v", tc.service, w.Code, fake.posts, fake.settings)
+		}
+		fake.mu.Unlock()
 	}
 }

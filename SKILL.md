@@ -53,13 +53,11 @@ Use `seenzus-gateway integration search` and `seenzus-gateway integration list` 
 
 Start device discovery with `seenzus-gateway device list --fields id,name,online --limit 20 --json`. Inspect a selected ID with `seenzus-gateway device get ID --json`. For an authorized control request, preview with `seenzus-gateway device call ID switch.turn_on --dry-run --json`, then execute and check the returned state. For non-interactive CLI output inspect `ok`, `data` and `error.suggestion`. Exit codes are 0 for success, 1 for a runtime failure, 2 for invalid input, 3 for required authorization or confirmation and 4 for temporary unavailability or timeout.
 
-## Actions you must not run
+## Device actions
 
-The gateway refuses these for every agent: unlocking or opening a lock, opening gas equipment, and any control of air conditioners, thermostats, water heaters and other heating equipment except switching them off. You may lock, switch off and read states.
+Use the authorized device and service requested by the user. Device permissions apply equally to AI and manual callers, including for locks, heating equipment, alarms and valves. MCP does not accept the `code` field. If a device requires a PIN, use its trusted operator interface. For `scene.turn_on`, the gateway verifies the scene entity but cannot verify the bridge’s internal members. Verify the target and inspect its reported capabilities. For cooling at 17 degrees, send `climate.set_temperature` with `{"temperature":17,"hvac_mode":"cool"}` in one call. Never put credentials or unlock codes in chat.
 
-- On `readback_timeout` or an unknown control outcome, check current device state and timestamps first. Never automatically repeat the command.
-- On `manual_action_required`, show the user the returned message and stop. Do not retry, use another entity or command, sign in to the dashboard for the user or contact the engine directly.
-- The gateway cannot recognize gas or heating equipment behind an ordinary socket or switch. Before switching on a socket or switch whose load you do not know, ask the user what it feeds. If it feeds gas or heating equipment, ask the user to do it themselves.
+On `readback_timeout` or an unknown control outcome, check current device state and timestamps first. Never automatically repeat the command. If an older gateway returns `manual_action_required`, show its message and stop.
 
 ## Choose an MCP tool
 
