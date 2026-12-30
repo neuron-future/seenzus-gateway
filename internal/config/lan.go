@@ -11,6 +11,9 @@ import (
 
 const lanIdentityDir = "lan-tls"
 
+// ErrLANIdentityBusy signals a possible reader conflict at replacement only.
+var ErrLANIdentityBusy = errors.New("LAN identity busy")
+
 // Exporting the public certificate must not run the startup data migration.
 func LANRootSafe(root string) bool {
 	info, err := os.Lstat(root)
@@ -113,7 +116,7 @@ func WriteLANIdentity(root string, first bool, identity any) error {
 			return err
 		}
 	}
-	if err := atomicJSON(filepath.Join(dir, "identity.json"), identity); err != nil {
+	if err := publishJSON(filepath.Join(dir, "identity.json"), identity, (*os.File).Sync, syncDirectory, replaceLANJSON); err != nil {
 		return err
 	}
 	if first {

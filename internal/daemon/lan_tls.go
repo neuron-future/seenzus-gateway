@@ -150,8 +150,14 @@ func (id *localIdentity) load(now time.Time) error {
 	if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, DNSName: ip.String()}); err != nil {
 		return errLANIdentity
 	}
-	if write && config.WriteLANIdentity(id.root, !exists, rec) != nil {
-		return errLANIdentity
+	if write {
+		err = config.WriteLANIdentity(id.root, !exists, rec)
+		if errors.Is(err, config.ErrLANIdentityBusy) {
+			return config.ErrLANIdentityBusy
+		}
+		if err != nil {
+			return errLANIdentity
+		}
 	}
 	id.ca = ca
 	id.pair = &tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key, Leaf: leaf}
@@ -163,10 +169,13 @@ func (id *localIdentity) certificate(now time.Time) (*tls.Certificate, error) {
 	defer id.mu.Unlock()
 	if !id.readOnly && needsRenewal(id.pair.Leaf, id.ca, now) && !now.Before(id.retry) {
 		// Don't turn repeated handshakes into repeated disk writes on failure.
-		if id.load(now) != nil {
-			id.retry = now.Add(time.Hour)
-		} else {
+		switch id.load(now) {
+		case nil:
 			id.retry = time.Time{}
+		case config.ErrLANIdentityBusy:
+			id.retry = now.Add(time.Second)
+		default:
+			id.retry = now.Add(time.Hour)
 		}
 	}
 	if !id.validAt(now) {
