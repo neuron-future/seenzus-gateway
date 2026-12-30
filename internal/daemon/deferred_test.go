@@ -47,7 +47,11 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 			t.Errorf("%s: %s", name, body)
 		}
 	}
+	open := availability.Check(s.root, availability.XiaomiHome) == nil
 	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+		if open && domain == availability.XiaomiHome {
+			continue
+		}
 		args := map[string]any{"domain": domain}
 		refused("cli connect", cli("/v1/integration/connect", args))
 		refused("cli preview", cli("/v1/integration/connect", map[string]any{"domain": domain, "dry_run": true}))
@@ -60,12 +64,24 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 		}
 		refused("web", entryResponse(s, web("session", map[string]string{"action": "start", "kind": "integration", "domain": domain})).Body.String())
 	}
-	refused("agent search by name", mcp("seenzus_gateway_search_integrations", map[string]any{"query": "米家"}))
+	byName := mcp("seenzus_gateway_search_integrations", map[string]any{"query": "米家"})
+	if open {
+		if !strings.Contains(byName, "xiaomi_home") || strings.Contains(byName, refusal) {
+			t.Fatal("missing Xiaomi Home", byName)
+		}
+	} else {
+		refused("agent search by name", byName)
+	}
 
 	if err := config.WritePrivate(s.root, "flows.json", map[string]any{"connect/xiaomi_home/": map[string]string{"flow_id": "old", "domain": "xiaomi_home"}}); err != nil {
 		t.Fatal(err)
 	}
-	refused("saved preview", cli("/v1/integration/connect", map[string]any{"flow_id": "old", "dry_run": true}))
+	preview := cli("/v1/integration/connect", map[string]any{"flow_id": "old", "dry_run": true})
+	if !open {
+		refused("saved preview", preview)
+	} else if !strings.Contains(preview, "pending_integrity_failed") {
+		t.Fatal("missing package verification", preview)
+	}
 	for _, action := range []string{"install", "connect"} {
 		for _, dry := range []bool{true, false} {
 			body := cli("/v1/integration/"+action, map[string]any{"domain": "mqtt", "id": "xiaomi_home", "dry_run": dry})
@@ -79,7 +95,7 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 		"cli":   cli("/v1/integration/search", map[string]any{"query": "xiaomi"}),
 		"agent": mcp("seenzus_gateway_search_integrations", map[string]any{"query": "xiaomi"}),
 	} {
-		if !strings.Contains(body, "xiaomi_ble") || !strings.Contains(body, refusal) || strings.Contains(body, "xiaomi_miio") || strings.Contains(body, "xiaomi_home") {
+		if !strings.Contains(body, "xiaomi_ble") || strings.Contains(body, refusal) == open || strings.Contains(body, "xiaomi_miio") || strings.Contains(body, "xiaomi_home") != open {
 			t.Errorf("%s search: %s", name, body)
 		}
 	}
@@ -116,7 +132,7 @@ func TestDeferredIntegrationSurfaces(t *testing.T) {
 	if status("xiaomi_home") != 404 {
 		t.Error("legacy switch restored logo")
 	}
-	if body := cli("/v1/integration/search", map[string]any{"query": "xiaomi"}); strings.Contains(body, "xiaomi_home") || !strings.Contains(body, refusal) {
+	if body := cli("/v1/integration/search", map[string]any{"query": "xiaomi"}); strings.Contains(body, "xiaomi_home") != open || strings.Contains(body, refusal) == open {
 		t.Error("legacy switch restored the catalog", body)
 	}
 }
@@ -133,6 +149,7 @@ func TestDeferredGateMatrix(t *testing.T) {
 	}
 	const key = "SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL"
 	valid := "noncommercial:" + settings.InstallID
+	standard := availability.Check(s.root, availability.XiaomiHome) == nil
 	g := remoteGateway{s, s.sessions}
 	binding, stop := access.WithBindingLifetime(t.Context())
 	defer stop()
@@ -148,7 +165,7 @@ func TestDeferredGateMatrix(t *testing.T) {
 				}
 			}
 			for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
-				allowed := availability.TrialRequested() && !legacy && v == valid && domain == "xiaomi_home"
+				allowed := (standard || availability.TrialRequested() && !legacy && v == valid) && domain == "xiaomi_home"
 				result, err := g.Search(t.Context(), domain)
 				if err != nil || (len(result["integrations"].([]map[string]string)) == 1) != allowed {
 					t.Fatalf("remote search legacy=%v scope=%q %s: %v %v", legacy, v, domain, result, err)
@@ -192,18 +209,25 @@ func TestDeferredIntegrationRemote(t *testing.T) {
 	defer s.sessions.Close()
 	g := remoteGateway{s, s.sessions}
 	const refusal = "当前版本暂不提供此集成。"
+	open := availability.Check(s.root, availability.XiaomiHome) == nil
 	for query, want := range map[string]int{"小米": 0, "xiaomi_home": 0, "xiaomi": 5} {
+		if open {
+			want++
+		}
 		result, err := g.Search(t.Context(), query)
 		if err != nil {
 			t.Fatal(query, err)
 		}
-		if rows := result["integrations"].([]map[string]string); len(rows) != want || result["note"] != refusal {
+		if rows := result["integrations"].([]map[string]string); len(rows) != want || open && result["note"] != nil || !open && result["note"] != refusal {
 			t.Errorf("%s: %v", query, result)
 		}
 	}
 	binding, stop := access.WithBindingLifetime(t.Context())
 	defer stop()
 	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+		if open && domain == availability.XiaomiHome {
+			continue
+		}
 		started, err := g.Auth(t.Context(), binding, "start", "owner", map[string]any{"owner": "owner", "domain": domain})
 		if err != nil {
 			t.Fatal(err)

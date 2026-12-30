@@ -332,7 +332,10 @@ class Run:
         catalog = self.cli("integration", "search")
         builtins = sum(row["source"] == "builtin" for row in catalog)
         check(builtins >= 1599, "incomplete built-in catalog")
-        check(not any(row["domain"] in ("xiaomi_home", "xiaomi_miio") for row in catalog),
+        check(any(row["domain"] == "xiaomi_home" and row.get("noncommercial")
+                  and row.get("version") == "75b3acb6325a3a8d295688b13904737d6738a6a5"
+                  for row in catalog), "missing pinned Xiaomi Home entry")
+        check(not any(row["domain"] == "xiaomi_miio" for row in catalog),
               "a deferred integration is listed")
         self.record(commands=len(commands), builtins=builtins, deferred_hidden=True)
 

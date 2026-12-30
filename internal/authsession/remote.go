@@ -413,7 +413,7 @@ func (s *session) remoteStep() object {
 			notice := s.local(catalog.LicenseNotice, "安装前请先阅读下方原始上游许可条款。")
 			if v.License.Noncommercial {
 				notice = s.local(catalog.NoncommercialNotice, "此集成包含非商业或仅限个人使用限制，请先阅读下方原始许可条款。")
-				if availability.TrialRequested() && s.req.Domain == availability.TrialDomain {
+				if availability.TrialRequested() && s.req.Domain == availability.XiaomiHome {
 					notice = catalog.TrialNotice
 				}
 			}

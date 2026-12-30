@@ -84,14 +84,19 @@ func TestDeferredEntryStaysManageable(t *testing.T) {
 			if _, err = Run(t.Context(), c, "reauth", map[string]any{"id": "existing"}); code(err) != "flow_input_required" || !reauthorized {
 				t.Fatal("reauthorization refused", err)
 			}
-			if _, err = Run(t.Context(), c, "connect", map[string]any{"domain": domain}); code(err) != "integration_unavailable" {
+			want := availability.Code
+			standard := availability.Check(root, domain) == nil
+			if standard {
+				want = "invalid_flow_arguments" // Run has no package verifier.
+			}
+			if _, err = Run(t.Context(), c, "connect", map[string]any{"domain": domain}); code(err) != want || created {
 				t.Fatal("new connection accepted", err)
 			}
 			// A flow left over from the previous version names no domain.
 			if err = config.WritePrivate(root, "flows.json", sessions{"connect/" + domain + "/": {FlowID: "old", Domain: domain}}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = Run(t.Context(), c, "connect", map[string]any{"flow_id": "old"}); code(err) != "integration_unavailable" || created {
+			if _, err = Run(t.Context(), c, "connect", map[string]any{"flow_id": "old"}); code(err) != want || created {
 				t.Fatal("pending connection resumed", err)
 			}
 			settings, err := config.Load(root)
@@ -101,7 +106,22 @@ func TestDeferredEntryStaysManageable(t *testing.T) {
 			t.Setenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL", "noncommercial:"+settings.InstallID)
 			verified := false
 			verify := func(context.Context, string) error { verified = true; return nil }
-			if _, err = RunWithTrialCheck(t.Context(), c, "connect", map[string]any{"flow_id": "old"}, verify); code(err) != availability.Code || created || verified != (availability.TrialRequested() && domain == availability.TrialDomain) {
+			if standard {
+				bad := errors.New("changed package")
+				for _, args := range []map[string]any{{"domain": domain}, {"flow_id": "old"}, {"flow_id": "old", "dry_run": true}} {
+					_, err = RunWithPackageCheck(t.Context(), c, "connect", args, func(context.Context, string) error { return bad })
+					if !errors.Is(err, bad) || created {
+						t.Fatal("unverified package reached engine", err)
+					}
+				}
+				if _, err = RunWithPackageCheck(t.Context(), c, "connect", map[string]any{"flow_id": "old", "dry_run": true}, verify); err != nil || !verified || created {
+					t.Fatal("verified saved preview", err)
+				}
+				verified = false
+				if _, err = RunWithPackageCheck(t.Context(), c, "connect", map[string]any{"domain": domain, "request_id": "second"}, verify); code(err) != "flow_input_required" || !verified || !created {
+					t.Fatal("verified new connection", err)
+				}
+			} else if _, err = RunWithPackageCheck(t.Context(), c, "connect", map[string]any{"flow_id": "old"}, verify); code(err) != availability.Code || created || verified != (availability.TrialRequested() && domain == availability.XiaomiHome) {
 				t.Fatal("trial must check package and reject existing accounts", err, verified)
 			}
 			if _, err = Run(t.Context(), c, "remove", map[string]any{"id": "existing", "yes": true}); err != nil || !removed {

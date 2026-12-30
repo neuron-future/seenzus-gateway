@@ -18,9 +18,17 @@ func TestHomeTrialPublicBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SEENZUS_GATEWAY_XIAOMI_HOME_TRIAL", "noncommercial:"+s.InstallID)
-	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
-		if Check(root, domain) == nil || Search(root, domain) == nil {
-			t.Fatal("public build opened", domain)
+	for _, name := range []string{"米家", "小米", "Mi Home", "mijia", "Xiaomi Home", XiaomiHome} {
+		if Search(root, name) != nil {
+			t.Fatal("missing public Xiaomi Home search", name)
+		}
+	}
+	if TrialRequested() || Check(root, XiaomiHome) != nil || Check(root, "xiaomi_miio") == nil || Search(root, "Mi IO") == nil {
+		t.Fatal("wrong public scope")
+	}
+	for _, domain := range []string{XiaomiHome, "xiaomi_miio", "xiaomi_ble", "xiaomi"} {
+		if !LogoHidden(root, domain) {
+			t.Fatal("restricted vendor icon", domain)
 		}
 	}
 }

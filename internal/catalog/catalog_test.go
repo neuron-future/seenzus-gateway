@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/availability/availabilitytest"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
@@ -148,7 +149,11 @@ func TestOfflineSearchAndConsent(t *testing.T) {
 		return nil, nil
 	})
 	res, err := c.Do(t.Context(), "search", nil)
-	if err != nil || len(res.([]Integration)) != len(builtins()) { // midea_auto_cloud added, xiaomi_miio held back
+	want := len(builtins()) // midea_auto_cloud added, xiaomi_miio held back
+	if availability.Check(root, availability.XiaomiHome) == nil {
+		want++
+	}
+	if err != nil || len(res.([]Integration)) != want {
 		t.Fatal("incomplete index", err)
 	}
 	if err = os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"fixture_lamp","name":"Fixture Lamp","repository":"https://github.com/example/fixture","version":"v1","license":"fixture","noncommercial":true}]}`), 0600); err != nil {
@@ -315,11 +320,6 @@ func TestDeferredIntegrations(t *testing.T) {
 		t.Error("a withheld integration reached the network")
 		return nil, errors.New("offline")
 	})
-	// A pinned, mirror-only operator catalog must refuse even a confirmed request before I/O.
-	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "https://mirror.example.invalid/community")
-	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(`{"integrations":[{"domain":"xiaomi_home","repository":"https://github.com/example/fixture","version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","archive_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
 	search := func(query string) ([]string, error) {
 		rows, err := c.Do(t.Context(), "search", map[string]any{"query": query})
 		if err != nil {
@@ -335,12 +335,17 @@ func TestDeferredIntegrations(t *testing.T) {
 		var fault *config.Fault
 		return errors.As(err, &fault) && fault.Code == "integration_unavailable"
 	}
-	for _, query := range []string{"xiaomi_home", "xiaomi_miio", "Xiaomi Home", "小米", "米家", "接入米家台灯", "Mi Home", "mijia"} {
-		if rows, err := search(query); !unavailable(err) {
+	open := availability.Check(root, availability.XiaomiHome) == nil
+	for _, query := range []string{"xiaomi_home", "Xiaomi Home", "小米", "米家", "Mi Home", "mijia", "mihome"} {
+		rows, err := search(query)
+		if open && (err != nil || !slices.Equal(rows, []string{"xiaomi_home"})) || !open && !unavailable(err) {
 			t.Errorf("%q returned %v, %v", query, rows, err)
 		}
 	}
 	local := []string{"xiaomi", "xiaomi_aqara", "xiaomi_ble", "xiaomi_tv", "xiaomi_weather"}
+	if open {
+		local = slices.Insert(local, 3, "xiaomi_home")
+	}
 	if rows, err := search("xiaomi"); err != nil || !slices.Equal(rows, local) {
 		t.Errorf("local integrations: %v, %v", rows, err)
 	}
@@ -355,6 +360,9 @@ func TestDeferredIntegrations(t *testing.T) {
 		{"id": "xiaomi_home", "repository": fixtureRepo, "ref": fixtureSHA, "dry_run": true},
 		{"domain": "xiaomi_miio"},
 	} {
+		if open && args["domain"] != "xiaomi_miio" {
+			continue
+		}
 		if _, err := c.Do(t.Context(), "install", args); !unavailable(err) {
 			t.Errorf("install %v: %v", args, err)
 		}
@@ -363,6 +371,12 @@ func TestDeferredIntegrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+		if open && domain == availability.XiaomiHome {
+			if rows, err := search(domain); err != nil || !slices.Equal(rows, []string{domain}) {
+				t.Fatal("legacy setting changed public availability", rows, err)
+			}
+			continue
+		}
 		if rows, err := search(domain); !unavailable(err) || len(rows) != 0 {
 			t.Errorf("legacy override %s: %v, %v", domain, rows, err)
 		}

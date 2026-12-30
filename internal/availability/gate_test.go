@@ -29,8 +29,8 @@ func TestTrialGate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, d := range []string{TrialDomain, "xiaomi_miio"} {
-				want := trialBuild && !legacy && v == valid && d == TrialDomain
+			for _, d := range []string{XiaomiHome, "xiaomi_miio"} {
+				want := d == XiaomiHome && (!trialBuild || !legacy && v == valid)
 				if (Check(root, d) == nil) != want || (Search(root, d) == nil) != want || HiddenDomains(root)[d] == want {
 					t.Errorf("legacy=%v value=%q domain=%s want=%v", legacy, v, d, want)
 				}
@@ -42,7 +42,7 @@ func TestTrialGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv(key, "noncommercial:"+bad)
-		if Check(root, TrialDomain) == nil {
+		if (Check(root, XiaomiHome) == nil) == trialBuild {
 			t.Errorf("invalid disk ID %q", bad)
 		}
 	}

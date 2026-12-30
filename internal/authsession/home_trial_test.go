@@ -13,8 +13,8 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
-// Public paths must stop before any provider callback. Never enable OfferDeferred.
-func TestHomeTrialClosed(t *testing.T) {
+// Withheld domains must stop before any provider callback.
+func TestWithheldDomains(t *testing.T) {
 	root := t.TempDir()
 	m := New(root, 0, func(context.Context, string, string, object) (any, error) {
 		t.Fatal("provider called")
@@ -29,6 +29,9 @@ func TestHomeTrialClosed(t *testing.T) {
 		}
 	}
 	for _, domain := range []string{"xiaomi_home", "xiaomi_miio"} {
+		if availability.Check(root, domain) == nil {
+			continue
+		}
 		_, err := catalog.New(root).Do(t.Context(), "search", object{"query": domain})
 		closed(err)
 		for _, agent := range []bool{false, true} {
