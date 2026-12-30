@@ -120,6 +120,10 @@ func atomicJSONWithSync(path string, v any, syncDir func(string) error) error {
 }
 
 func atomicJSONWithBarriers(path string, v any, syncFile func(*os.File) error, syncDir func(string) error) error {
+	return publishJSON(path, v, syncFile, syncDir, replaceJSON)
+}
+
+func publishJSON(path string, v any, syncFile func(*os.File) error, syncDir func(string) error, replace func(string, string) error) error {
 	data, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
 		return e
@@ -140,7 +144,7 @@ func atomicJSONWithBarriers(path string, v any, syncFile func(*os.File) error, s
 	if ce != nil {
 		return ce
 	}
-	if e = replaceJSON(name, path); e != nil {
+	if e = replace(name, path); e != nil {
 		return e
 	}
 	return syncDir(filepath.Dir(path))

@@ -3,10 +3,27 @@
 package config
 
 import (
+	"errors"
 	"os"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+// A concurrent lan-ca reader can briefly prevent MoveFileEx from replacing
+// the record. Retry only that operation with the same synced temporary file.
+func replaceLANJSON(from, to string) error {
+	for delay := 5 * time.Millisecond; ; delay *= 2 {
+		err := replaceJSON(from, to)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		if delay > 40*time.Millisecond {
+			return ErrLANIdentityBusy
+		}
+		time.Sleep(delay)
+	}
+}
 
 // Windows does not provide Unix directory fsync on a read-only handle.
 // Sync the temporary file before closing it (atomicJSONWithSync), then request

@@ -78,6 +78,8 @@ func (s *Server) serveClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/lan-trust" || r.URL.Path == "/lan-trust/ca.crt":
+		s.serveLANTrust(w, r)
 	case r.URL.Path == "/api/v1/health":
 		// Startup and reconnect probes must not wait for the engine under gate.
 		if r.Method != http.MethodGet {

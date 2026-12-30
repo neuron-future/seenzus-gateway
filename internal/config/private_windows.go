@@ -1,10 +1,27 @@
 package config
 
 import (
-	"golang.org/x/sys/windows"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 )
+
+func lanPathSafe(path string, info os.FileInfo) bool {
+	attr, ok := info.Sys().(*syscall.Win32FileAttributeData)
+	if !ok || attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var st windows.ByHandleFileInformation
+	return UpdateHandleSafe(f, true) && windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &st) == nil && (info.IsDir() || st.NumberOfLinks == 1)
+}
 
 // The virtual service SID is deterministic (uppercase UTF-16LE service
 // name). It is needed before SCM registration, during credential creation.

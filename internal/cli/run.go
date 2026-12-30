@@ -3,6 +3,8 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"github.com/neuron-future/seenzus-gateway"
@@ -69,6 +71,17 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 	if v.help {
 		return control.Result(schema(), nil)
 	}
+	if v.cmd.Group == "" && v.cmd.Action == "lan-ca" {
+		root, err := config.Home()
+		if err != nil {
+			return control.Failure(4, "lan_ca_unavailable", "Check the gateway data directory.")
+		}
+		der, err := daemon.LocalLANCA(root)
+		if err != nil {
+			return control.Failure(4, "lan_ca_unavailable", "Check the local automatic LAN identity.")
+		}
+		return control.Result(map[string]string{"ca_der_base64": base64.StdEncoding.EncodeToString(der), "ca_sha256": fmt.Sprintf("%X", sha256.Sum256(der))}, nil)
+	}
 	if v.cmd.Action == "owner-code" || v.cmd.Action == "owner-prepare" {
 		if !interactive {
 			return control.Failure(3, "terminal_required", "Use a trusted interactive installer or host terminal.")
@@ -82,7 +95,7 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 			return control.Result(map[string]string{"owner_setup_code": code, "valid_for": "24 hours after first initialization, once", "copy_before_first_boot": filepath.Join(dir, "local-owner.json")}, nil)
 		}
 		root, err := config.Home()
-		if err != nil || config.ValidateSystemData(root) != nil {
+		if err != nil || config.ValidateControlData(root) != nil {
 			return control.Failure(4, "owner_unavailable", "Check the gateway data directory.")
 		}
 		code, err := config.IssueOwnerCode(root)
@@ -125,7 +138,7 @@ func execute(ctx context.Context, v invocation, in io.Reader, progress io.Writer
 		if v.cmd.Action != "daemon" {
 			return control.Failure(4, "restore_pending", "Run seenzus-gateway daemon to recover the interrupted restore.")
 		}
-	} else if v.cmd.Action == "daemon" && config.ValidateSystemData(root) != nil {
+	} else if v.cmd.Action == "daemon" && config.ValidateControlData(root) != nil {
 		return control.Failure(4, "unsafe_system_data", "Check system data ownership and migration approval.")
 	} else if e = config.Init(root, defaults); e != nil {
 		return control.Result(nil, e)

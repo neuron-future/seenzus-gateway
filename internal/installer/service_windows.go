@@ -252,7 +252,7 @@ func (h serviceHandler) Execute(args []string, requests <-chan svc.ChangeRequest
 	defer cancel()
 	// An elevated installer may see an engine the virtual account cannot
 	// access. Probe as the actual service identity before reporting Running.
-	if checkPath(h.data) != nil || config.ValidateSystemData(h.data) != nil {
+	if checkPath(h.data) != nil || config.ValidateControlData(h.data) != nil {
 		return true, 1
 	}
 	var auth config.Auth

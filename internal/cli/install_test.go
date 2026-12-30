@@ -33,6 +33,26 @@ func TestLocalManagement(t *testing.T) {
 	}
 }
 
+func TestLANCAHostOnly(t *testing.T) {
+	for _, line := range []string{"lan-ca --target local", "lan-ca --target cloud", "lan-ca extra", "lan-ca --yes"} {
+		if _, err := parse(strings.Fields(line), nil); err == nil {
+			t.Fatal("accepted", line)
+		}
+	}
+	root := t.TempDir()
+	t.Setenv("SEENZUS_GATEWAY_HOME", root)
+	v, err := parse([]string{"lan-ca", "--read-only", "--json"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, n := execute(t.Context(), v, nil, nil, false); n != 4 || res.Data != nil {
+		t.Fatal("export without a configured identity")
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatal("export initialized a gateway")
+	}
+}
+
 func TestOwnerCodeHostOnly(t *testing.T) {
 	for _, bad := range []string{"owner-code --json", "owner-code --target local", "owner-code --read-only", "owner-code --yes", "owner-code extra"} {
 		if _, err := parse(strings.Fields(bad), nil); err == nil {

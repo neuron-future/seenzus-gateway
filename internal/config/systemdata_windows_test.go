@@ -14,7 +14,55 @@ func validateFixture(path string, trusted func(*windows.SID) bool) error {
 		return err
 	}
 	defer dir.Close()
-	return validateServiceTree(dir, trusted)
+	return validateServiceTree(dir, trusted, true)
+}
+
+func TestLANIdentityACL(t *testing.T) {
+	root := t.TempDir()
+	if err := RestrictDir(root); err != nil {
+		t.Fatal(err)
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := func(s *windows.SID) bool { return servicePrincipal(s) || s.Equals(u.User.Sid) }
+	if err := WriteLANIdentity(root, true, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ReadLANIdentity(root, &struct{}{}); !ok || err != nil {
+		t.Fatal("restricted identity rejected", err)
+	}
+	if err = validateFixture(root, trusted); err != nil {
+		t.Fatal("unsafe control fixture before ACL change", err)
+	}
+	// Expose only an empty test record to the local Users group.
+	path := filepath.Join(root, "lan-tls", "identity.json")
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)(A;;FA;;;OW)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ReadLANIdentity(root, &struct{}{}); err == nil {
+		t.Fatal("accepted broad file ACL")
+	}
+	if err = validateFixture(root, trusted); err != nil {
+		t.Fatal("optional identity blocked control startup", err)
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if validateServiceTree(dir, trusted, false) == nil {
+		t.Fatal("full service validation accepted a broad ACL")
+	}
 }
 
 func TestServiceDataChildACL(t *testing.T) {

@@ -48,6 +48,7 @@ func TestSnapshotRestoreAndRestartRollback(t *testing.T) {
 	for name, value := range map[string]string{"config.json": "original", "engine/.storage/core.config_entries": "entry", "private/secret.json": "placeholder", "mosquitto/passwords": "hash fixture", "deploy/compose.base.yml": "services: {}", "engine/__pycache__/bad.pyc": "ignore", "engine/home-assistant.log": "ignore", "outside": "untouched"} {
 		sample(t, root, name, value)
 	}
+	sample(t, root, "lan-tls/identity.json", "host-only fixture")
 	answer, err := m.Do(t.Context(), "create", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +58,7 @@ func TestSnapshotRestoreAndRestartRollback(t *testing.T) {
 		t.Fatal("snapshot missing", err)
 	}
 	sample(t, root, "config.json", "current")
+	sample(t, root, "lan-tls/identity.json", "renewed fixture")
 	sample(t, root, "matter/new", "appeared later")
 	if _, err = m.Do(t.Context(), "restore", map[string]any{"id": info.ID}); err == nil {
 		t.Fatal("restored without consent")
@@ -80,6 +82,9 @@ func TestSnapshotRestoreAndRestartRollback(t *testing.T) {
 	}
 	wantFile(t, root, "config.json", "current")
 	m.PrepareRestore = func(staged string) error {
+		if _, err := os.Lstat(filepath.Join(staged, "lan-tls")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("snapshot included the host LAN signing identity")
+		}
 		sample(t, staged, "config.json", "adjusted before swap")
 		return nil
 	}
@@ -87,6 +92,7 @@ func TestSnapshotRestoreAndRestartRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantFile(t, root, "config.json", "adjusted before swap")
+	wantFile(t, root, "lan-tls/identity.json", "renewed fixture")
 	wantFile(t, root, "private/secret.json", "placeholder")
 	wantFile(t, root, "engine/.storage/core.config_entries", "entry")
 	wantFile(t, root, "outside", "untouched")
