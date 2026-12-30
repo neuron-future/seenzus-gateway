@@ -38,14 +38,25 @@ def requirements(metadata):
         base = metadata / arch
         rows = (base / "PACKAGES.tsv").read_bytes()
         check(part.partition(b"\n")[2] == rows, "Architecture inventory differs from OCI image")
-        check("VERSION_CODENAME=trixie" in (base / "os-release").read_text().splitlines(),
-              "Unsupported Debian distribution")
-        check("Types: deb" in (base / "sources.list.d/debian.sources").read_text(), "Missing apt origins")
-        for row in rows.decode("ascii").splitlines():
-            _, _, name, version = row.split("\t")
-            check(re.fullmatch(r"[0-9][A-Za-z0-9.+:~-]*", version), "Invalid source version")
-            sources.add((name, version))
+        sources.update(platform_sources(rows, base / "os-release", base / "sources.list.d/debian.sources"))
     return sorted(sources)
+
+
+def platform_sources(rows, release, origins):
+    check("VERSION_CODENAME=trixie" in release.read_text().splitlines(), "Unsupported Debian distribution")
+    check("Types: deb" in origins.read_text(), "Missing apt origins")
+    sources = set()
+    for row in rows.decode("ascii").splitlines():
+        _, _, name, version = row.split("\t")
+        check(re.fullmatch(r"[0-9][A-Za-z0-9.+:~-]*", version), "Invalid source version")
+        sources.add((name, version))
+    return sorted(sources)
+
+
+def single_requirements(folder, arch, manifest):
+    rows = (folder / "PACKAGES.tsv").read_bytes()
+    packages.section(arch, manifest, rows)
+    return platform_sources(rows, folder / "os-release", folder / "debian.sources")
 
 
 def safe_name(name):
@@ -98,14 +109,14 @@ def snapshot(folder, name, version):
         check(digest(dest, "sha1") == code, "Wrong snapshot content")
 
 
-def download(metadata, spool):
+def download(metadata, spool, *, single=None):
     # Called only in the isolated container. Never install or execute package code.
     apt = Path("/etc/apt/sources.list.d/debian.sources")
     text = apt.read_text()
     check("Types: deb\n" in text, "Missing Debian apt configuration")
     apt.write_text(text.replace("Types: deb\n", "Types: deb deb-src\n"))
     subprocess.run(["apt-get", "-o", "Acquire::Retries=3", "update", "--error-on=any"], check=True)
-    for name, version in requirements(metadata):
+    for name, version in (requirements(metadata) if single is None else single_requirements(metadata, *single)):
         dest = spool / name / version
         dest.mkdir(parents=True)
         result = subprocess.run(["apt-get", "-o", "Acquire::Retries=3", "source",
@@ -170,12 +181,16 @@ def verify_assets(folder, tag):
     return names
 
 
-def build(metadata, spool, dest, tag, limit=LIMIT):
-    sources = requirements(metadata)
+def source_entries(spool, sources):
     entries = {}
     for name, version in sources:
         for path in verify_source(spool / name / version, name, version):
             entries["sources/" + path.relative_to(spool).as_posix()] = path
+    return entries
+
+
+def build(metadata, spool, dest, tag, limit=LIMIT):
+    entries = source_entries(spool, requirements(metadata))
     for arch in packages.ARCHES:
         for name in ("os-release", "PACKAGES.tsv", "sources.list.d/debian.sources"):
             entries[f"metadata/{arch}/{name}"] = metadata / arch / name
@@ -193,6 +208,15 @@ def build(metadata, spool, dest, tag, limit=LIMIT):
     check("engine/Dockerfile" in entries, "Missing engine build inputs")
     archive = dest / archive_name(tag)
     dest.mkdir(parents=True)
+    verified_archive(entries, archive)
+    inv = dest / packages.NAME
+    shutil.copyfile(metadata / packages.NAME, inv)
+    assets = [inv, *split_archive(archive, limit)]
+    (dest / SUMS).write_bytes("".join(f"{digest(p)}  {p.name}\n" for p in assets).encode())
+    verify_assets(dest, tag)
+
+
+def verified_archive(entries, archive):
     # Repeating a build from identical inputs must not change published checksums.
     def normalize(info):
         info.mtime = info.uid = info.gid = 0
@@ -212,11 +236,6 @@ def build(metadata, spool, dest, tag, limit=LIMIT):
             check(member.isfile() and hashlib.file_digest(contents.extractfile(member), "sha256").hexdigest()
                   == digest(original), "Source archive verification failed")
     check(not entries, "Incomplete source archive")
-    inv = dest / packages.NAME
-    shutil.copyfile(metadata / packages.NAME, inv)
-    assets = [inv, *split_archive(archive, limit)]
-    (dest / SUMS).write_bytes("".join(f"{digest(p)}  {p.name}\n" for p in assets).encode())
-    verify_assets(dest, tag)
 
 
 if __name__ == "__main__":
@@ -225,6 +244,7 @@ if __name__ == "__main__":
     fetch = commands.add_parser("download", help="Only inside a disposable Debian trixie container")
     fetch.add_argument("metadata", type=Path)
     fetch.add_argument("spool", type=Path)
+    fetch.add_argument("--single", nargs=2, metavar=("ARCH", "MANIFEST"))
     bundle = commands.add_parser("build")
     bundle.add_argument("metadata", type=Path)
     bundle.add_argument("spool", type=Path)
@@ -236,7 +256,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.command == "download":
         check(Path("/.dockerenv").exists(), "Use the isolated source collector container")
-        download(args.metadata, args.spool)
+        download(args.metadata, args.spool, single=args.single)
     elif args.command == "build":
         build(args.metadata, args.spool, args.dest, args.tag)
     else:

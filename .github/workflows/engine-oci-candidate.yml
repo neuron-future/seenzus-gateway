@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Reviewed first-parent main commit (40 lowercase hex)
+        description: First-parent main commit from the approved Item (40 lowercase hex). Re-run all jobs on failure.
         type: string
         required: true
       source_tree:
-        description: Git tree ID from that review (40 lowercase hex)
+        description: Git tree ID from the same Item (40 lowercase hex). The gate checks identity only.
         type: string
         required: true
 
@@ -59,6 +59,7 @@ jobs:
           name: engine-${{ env.ARCH }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/oci-trial/single/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/single/engine-sources.tar.gz
             ${{ runner.temp }}/oci-trial/single/PACKAGES.tsv
             ${{ runner.temp }}/oci-trial/single/os-release
             ${{ runner.temp }}/oci-trial/single/debian.sources
@@ -114,6 +115,8 @@ jobs:
           name: engine-staging-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/oci-trial/merged/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/merged/engine-sources-amd64.tar.gz
+            ${{ runner.temp }}/oci-trial/merged/engine-sources-arm64.tar.gz
             ${{ runner.temp }}/oci-trial/merged/engine-debian-packages.tsv
             ${{ runner.temp }}/oci-trial/merged/record.json
           if-no-files-found: error
@@ -171,21 +174,22 @@ jobs:
           UPLOAD_ARM64: ${{ needs.arm64.outputs.upload }}
           UPLOAD_MERGED: ${{ needs.merge.outputs.upload }}
         run: python3 -B scripts/run_engine_candidate.py finalize
+      - name: Verify final files and report timings before upload
+        env:
+          START: ${{ needs.gate.outputs.started }}
+          PIN: ${{ steps.pack.outputs.pin }}
+        run: python3 -B scripts/run_engine_candidate.py summary
       - id: send
+        name: Upload candidate with corresponding sources (accept only a successful attempt)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/oci-trial/candidate/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/candidate/engine-sources-amd64.tar.gz
+            ${{ runner.temp }}/oci-trial/candidate/engine-sources-arm64.tar.gz
             ${{ runner.temp }}/oci-trial/candidate/engine-debian-packages.tsv
             ${{ runner.temp }}/oci-trial/candidate/record.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
-      - name: Report complete timings and hashes
-        env:
-          START: ${{ needs.gate.outputs.started }}
-          PIN: ${{ steps.pack.outputs.pin }}
-          ARTIFACT_DIGEST: ${{ steps.send.outputs.artifact-digest }}
-          UPLOAD_START: ${{ steps.pack.outputs.upload_start }}
-        run: python3 -B scripts/run_engine_candidate.py summary

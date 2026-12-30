@@ -26,6 +26,31 @@ IDS = jobs.identity(ENV)
 
 
 class GateTests(unittest.TestCase):
+    def test_native_builder_must_be_pinned_and_emulator_free(self):
+        with patch.object(jobs, "command", return_value="unverified"), self.assertRaises(ValueError):
+            jobs.check_builder("amd64")
+        self.assertRegex(jobs.BUILDKIT, r"^moby/buildkit@sha256:[0-9a-f]{64}$")
+        for found in ["", "/usr/bin/buildkit-qemu-aarch64", "/opt/bin/qemu-arm-static"]:
+            with patch.object(jobs, "command", side_effect=[jobs.BUILDKIT, "x86_64", found]) as run:
+                if found:
+                    with self.assertRaisesRegex(ValueError, "emulator"):
+                        jobs.check_builder("amd64")
+                else:
+                    jobs.check_builder("amd64")
+                self.assertIn("buildx_buildkit_native0", run.call_args.args)
+                self.assertIn("buildkit-qemu-*", run.call_args.args)
+
+    def test_builder_quarantine_failure_stops_before_first_solve(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(jobs, "gate"),
+              patch.object(jobs, "native"), patch.object(jobs, "context"),
+              patch.object(jobs.subprocess, "run") as run, patch.object(jobs, "build_once") as solve,
+              patch.object(jobs, "check_builder", side_effect=ValueError("emulator"))):
+            with self.assertRaisesRegex(ValueError, "emulator"):
+                jobs.build(Path(tmp), IDS, "arm64")
+            self.assertIn("image=" + jobs.BUILDKIT, run.call_args_list[0].args[0])
+            self.assertIn("/usr/bin/buildkit-qemu-*", run.call_args_list[1].args[0][-1])
+            solve.assert_not_called()
+
     def test_invalid_dispatch(self):
         for k, v in [("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REPOSITORY", "fork/repo"),
                      ("GITHUB_EVENT_NAME", "push"), ("PROTECTED", "false"), ("WORKFLOW_SHA", "d"*40),
@@ -134,15 +159,59 @@ class TransferTests(unittest.TestCase):
         self.base = Path(tmp.name)
         self.pins, self.configs, self.evidence = {}, {}, {}
         self.merged = self.base / "merged"
+        self.spool = self.base / "spool"
+        deb = self.spool / "demo/1"
+        deb.mkdir(parents=True)
+        self.payload = deb / "demo.tar.xz"
+        self.payload.write_bytes(b"demo")
+        (deb / "demo.dsc").write_text("Source: demo\nVersion: 1\n"
+                                      f"Checksums-Sha256:\n {oci.digest(self.payload)} 4 demo.tar.xz\n"
+                                      f"Files:\n {'a'*32} 4 demo.tar.xz\n")
+        self.inputs = {"build/engine/Dockerfile": ROOT / "engine/Dockerfile"}
         for arch in oci.ARCHES:
             layout = self.base / ("layout-" + arch)
             self.configs[arch] = fixture_layout(layout, arch)
             folder = self.base / arch
-            self.evidence[arch] = {"manifest": oci.export(layout, folder, arch)}
+            manifest = oci.export(layout, folder, arch)
+            sources = oci.bundle_sources(folder, self.spool, IDS, arch, manifest, self.inputs)
+            self.evidence[arch] = {"manifest": manifest, "sources_sha256": sources}
             self.pins[arch] = oci.seal(folder, IDS, arch, self.evidence[arch])
 
     def merge(self):
         return oci.merge(self.base, self.merged, IDS, self.pins)
+
+    def test_missing_source_blocks_first_upload(self):
+        folder = self.base / "amd64"
+        (folder / oci.RECORD).rename(self.base / "saved-record")
+        bundle = folder / "engine-sources.tar.gz"
+        if bundle.exists():
+            bundle.rename(self.base / "saved-bundle")
+        with self.assertRaises(ValueError):
+            oci.seal(folder, IDS, "amd64", self.evidence["amd64"])
+        self.assertFalse((folder / oci.RECORD).exists())
+
+    def test_corrupt_source_rejected_at_collection(self):
+        self.payload.write_bytes(b"oops")
+        folder = self.base / "amd64"
+        (folder / oci.SOURCE).rename(self.base / "saved-source")
+        with self.assertRaisesRegex(ValueError, "corrupt Debian source"):
+            oci.bundle_sources(folder, self.spool, IDS, "amd64", self.evidence["amd64"]["manifest"], self.inputs)
+        self.assertFalse((folder / oci.SOURCE).exists())
+
+    def test_swapped_source_rejected_even_if_rehashed(self):
+        folder = self.base / "amd64"
+        (folder / oci.SOURCE).write_bytes((self.base / "arm64" / oci.SOURCE).read_bytes())
+        self.reseal("amd64")
+        with self.assertRaisesRegex(ValueError, "Source archive digest"):
+            self.merge()
+        path = folder / oci.RECORD
+        record = json.loads(path.read_bytes())
+        record["evidence"]["sources_sha256"] = oci.digest(folder / oci.SOURCE)
+        path.write_bytes(oci.encode(record))
+        self.pins["amd64"] = oci.digest(path)
+        with self.assertRaisesRegex(ValueError, "Source archive identity"):
+            self.merge()
+        self.assertFalse(self.merged.exists())
 
     def test_round_trip(self):
         pin = self.merge()
@@ -162,6 +231,16 @@ class TransferTests(unittest.TestCase):
             self.assertFalse(final.exists())
         code = jobs.finalize(self.base, IDS, pin, receipts, {})
         self.assertEqual(oci.verify(final, IDS, "candidate", code)["index"], evidence["index"])
+        for arch in oci.ARCHES:
+            archive = final / oci.SOURCES[arch]
+            self.assertEqual(oci.digest(archive), oci.digest(self.base / arch / oci.SOURCE))
+            with tarfile.open(archive) as tar:
+                binding = json.load(tar.extractfile("SOURCE.json"))
+                self.assertEqual(binding["identity"], IDS)
+                self.assertEqual(binding["manifest"], self.evidence[arch]["manifest"])
+                self.assertEqual(tar.extractfile("sources/demo/1/demo.tar.xz").read(), b"demo")
+                self.assertEqual(tar.extractfile("build/engine/Dockerfile").read(),
+                                 (ROOT / "engine/Dockerfile").read_bytes())
 
     def test_run_attempt_source_arch_and_pin(self):
         for field in IDS:
@@ -203,8 +282,19 @@ class TransferTests(unittest.TestCase):
         self.pins[arch] = oci.digest(folder / oci.RECORD)
 
     def test_debian_bytes_must_match_export(self):
-        (self.base / "amd64" / "PACKAGES.tsv").write_bytes(b"demo\t2\tdemo\t2\n")
+        (self.base / "amd64" / "PACKAGES.tsv").write_bytes(b"demo\t2\tdemo\t1\n")
         self.reseal("amd64")
+        with self.assertRaisesRegex(ValueError, "Source archive identity"):
+            self.merge()
+        # Even if the source bundle agrees with the modified sidecar, the OCI
+        # layer still has to match independently.
+        folder = self.base / "amd64"
+        (folder / oci.RECORD).rename(self.base / "old-record")
+        (folder / oci.SOURCE).rename(self.base / "old-source")
+        entry = self.evidence["amd64"]
+        entry["sources_sha256"] = oci.bundle_sources(folder, self.spool, IDS, "amd64",
+                                                   entry["manifest"], self.inputs)
+        self.pins["amd64"] = oci.seal(folder, IDS, "amd64", entry)
         with self.assertRaisesRegex(ValueError, "metadata differs"):
             self.merge()
         self.assertFalse(self.merged.exists())
@@ -229,6 +319,31 @@ class TransferTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = yaml.load((ROOT / ".github/workflows/engine-oci-candidate.yml").read_text(),
+                             Loader=yaml.BaseLoader)
+
+    def test_upload_is_last(self):
+        steps = self.doc["jobs"]["candidate"]["steps"]
+        self.assertEqual(steps[-1].get("id"), "send")
+        self.assertIn("upload-artifact@", steps[-1]["uses"])
+        self.assertTrue(any("summary" in s.get("run", "") for s in steps[:-1]))
+
+    def test_item_approval_is_external(self):
+        inputs = self.doc["on"]["workflow_dispatch"]["inputs"]
+        self.assertIn("Item", inputs["source_sha"]["description"])
+        self.assertIn("same", inputs["source_tree"]["description"])
+
+    def test_whole_run_retry_notice(self):
+        self.assertIn("Re-run all jobs", str(self.doc["on"]["workflow_dispatch"]["inputs"]))
+
+    def test_sources_accompany_every_oci(self):
+        for name in ("amd64", "arm64", "merge", "candidate"):
+            step, = [s for s in self.doc["jobs"][name]["steps"] if s.get("id") == "send"]
+            paths = step["with"]["path"]
+            for suffix in ([""] if name in oci.ARCHES else ["-amd64", "-arm64"]):
+                self.assertIn("engine-sources" + suffix + ".tar.gz", paths)
+
     def test_manual_and_readonly(self):
         text = (ROOT / ".github/workflows/engine-oci-candidate.yml").read_text()
         doc = yaml.load(text, Loader=yaml.BaseLoader)

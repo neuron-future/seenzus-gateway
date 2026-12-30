@@ -1,4 +1,5 @@
 """Local-only, unsigned engine candidate transfer and OCI verification."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -7,13 +8,16 @@ import tarfile
 import tempfile
 
 import engine_oci as oci
-from engine_packages import ARCHES, NAME, section
+import engine_sources as sources
+from engine_packages import ARCHES, NAME, section, validate
 from engine_sources import check, digest, requirements
 
 IMAGE = "engine.oci.tar"
 RECORD = "record.json"
-SINGLE = {IMAGE, "PACKAGES.tsv", "os-release", "debian.sources"}
-DUAL = {IMAGE, NAME}
+SOURCE = "engine-sources.tar.gz"
+SOURCES = {a: f"engine-sources-{a}.tar.gz" for a in ARCHES}
+SINGLE = {IMAGE, SOURCE, "PACKAGES.tsv", "os-release", "debian.sources"}
+DUAL = {IMAGE, NAME, *SOURCES.values()}
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
@@ -36,10 +40,52 @@ def hashes(folder, names):
     return {k: {"bytes": (folder / k).stat().st_size, "sha256": digest(folder / k)} for k in names}
 
 
+def source_identity(identity, arch, manifest, rows):
+    return encode(dict(identity=identity, architecture=arch, manifest=manifest,
+                       packages_sha256=hashlib.sha256(rows).hexdigest()))
+
+
+def bundle_sources(folder, spool, identity, arch, manifest, context):
+    # Use the exact build context of the selected tree, not the workflow checkout.
+    required = sources.single_requirements(folder, arch, manifest)
+    entries = sources.source_entries(spool, required)
+    entries.update(context)
+    for name in oci.FILES:
+        entries["metadata/" + name] = folder / Path(name).name
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        binding = Path(tmp) / "SOURCE.json"
+        binding.write_bytes(source_identity(identity, arch, manifest, (folder / "PACKAGES.tsv").read_bytes()))
+        entries["SOURCE.json"] = binding
+        sources.verified_archive(entries, folder / SOURCE)
+    return digest(folder / SOURCE)
+
+
+def check_sources(folder, identity, kind, evidence, files):
+    if kind in ARCHES:
+        platforms = [(kind, SOURCE, evidence, (folder / "PACKAGES.tsv").read_bytes())]
+    else:
+        data = validate((folder / NAME).read_bytes(), evidence["index"])
+        platforms = []
+        for arch, part in zip(ARCHES, data.split(b"# linux/")[1:]):
+            item = evidence["platforms"][arch]
+            header, _, rows = part.partition(b"\n")
+            check(header == f"{arch}\t{item['manifest']}".encode(), "Source manifest mismatch")
+            platforms.append((arch, SOURCES[arch], item, rows))
+    for arch, name, item, rows in platforms:
+        check(item["sources_sha256"] == files[name]["sha256"], "Source archive digest mismatch")
+        expected = source_identity(identity, arch, item["manifest"], rows)
+        with tarfile.open(folder / name, "r|gz") as tar:
+            binding = tar.next()
+            check(binding and binding.name == "SOURCE.json" and binding.isfile() and
+                  binding.size == len(expected) and tar.extractfile(binding).read() == expected,
+                  "Source archive identity mismatch")
+
+
 def seal(folder, identity, kind, evidence):
     names = SINGLE if kind in ARCHES else DUAL
     exact_files(folder, names)
     record = {"identity": identity, "kind": kind, "files": hashes(folder, names), "evidence": evidence}
+    check_sources(folder, identity, kind, evidence, record["files"])
     (folder / RECORD).write_bytes(encode(record))
     return digest(folder / RECORD)
 
@@ -53,6 +99,7 @@ def verify(folder, identity, kind, expected):
     record = oci.decode(path.read_bytes())
     check(record["identity"] == identity and record["kind"] == kind, "Wrong candidate identity")
     check(record["files"] == hashes(folder, names), "Wrong candidate file SHA-256 or size")
+    check_sources(folder, identity, kind, record["evidence"], record["files"])
     return record["evidence"]
 
 
@@ -171,6 +218,8 @@ def merge(inputs, dest, identity, pins):
         out.mkdir()
         pack(layout, blobs.iterdir(), out / IMAGE)
         shutil.copyfile(meta / NAME, out / NAME)
+        for arch in ARCHES:
+            shutil.copyfile(inputs / arch / SOURCE, out / SOURCES[arch])
         pin = seal(out, identity, "merged", {"index": ref, "platforms": evidence,
                                              "debian_sources": len(source_list), "input_records": pins})
         out.rename(dest)
