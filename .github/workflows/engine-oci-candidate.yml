@@ -1,0 +1,195 @@
+name: Manual native engine OCI candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: First-parent main commit from the approved Item (40 lowercase hex). Re-run all jobs on failure.
+        type: string
+        required: true
+      source_tree:
+        description: Git tree ID from the same Item (40 lowercase hex). The gate checks identity only.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  SOURCE_TREE: ${{ inputs.source_tree }}
+  PROTECTED: ${{ github.ref_protected }}
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      started: ${{ steps.check.outputs.started }}
+    steps:
+      - name: Require manual dispatch on protected upstream main before checkout
+        if: "!(github.event_name == 'workflow_dispatch' && github.repository == 'neuron-future/seenzus-gateway' && github.ref == 'refs/heads/main' && github.ref_protected)"
+        run: exit 1
+      - &history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        run: python3 -B scripts/run_engine_candidate.py gate
+
+  amd64:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      ARCH: amd64
+    outputs: &transfer
+      pin: ${{ steps.pack.outputs.pin }}
+      upload: ${{ steps.elapsed.outputs.upload }}
+    steps: &build
+      - *history
+      - id: pack
+        run: python3 -B scripts/run_engine_candidate.py build
+      - id: send
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-${{ env.ARCH }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/oci-trial/single/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/single/engine-sources.tar.gz
+            ${{ runner.temp }}/oci-trial/single/PACKAGES.tsv
+            ${{ runner.temp }}/oci-trial/single/os-release
+            ${{ runner.temp }}/oci-trial/single/debian.sources
+            ${{ runner.temp }}/oci-trial/single/record.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - &elapsed
+        id: elapsed
+        env:
+          ARTIFACT_DIGEST: ${{ steps.send.outputs.artifact-digest }}
+          UPLOAD_START: ${{ steps.pack.outputs.upload_start }}
+        run: python3 -B scripts/run_engine_candidate.py uploaded
+
+  arm64:
+    needs: gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 100
+    env:
+      ARCH: arm64
+    outputs: *transfer
+    steps: *build
+
+  merge:
+    needs: [amd64, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs: *transfer
+    steps:
+      - &tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oci-trial/amd64
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oci-trial/arm64
+          digest-mismatch: error
+      - id: pack
+        env:
+          PIN_AMD64: ${{ needs.amd64.outputs.pin }}
+          PIN_ARM64: ${{ needs.arm64.outputs.pin }}
+        run: python3 -B scripts/run_engine_candidate.py merge
+      - id: send
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/oci-trial/merged/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/merged/engine-sources-amd64.tar.gz
+            ${{ runner.temp }}/oci-trial/merged/engine-sources-arm64.tar.gz
+            ${{ runner.temp }}/oci-trial/merged/engine-debian-packages.tsv
+            ${{ runner.temp }}/oci-trial/merged/record.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - *elapsed
+
+  smoke_amd64:
+    needs: merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ARCH: amd64
+    outputs: &smoke_output
+      receipt: ${{ steps.offline.outputs.receipt }}
+    steps: &smoke
+      - *tools
+      - &staging
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oci-trial/merged
+          digest-mismatch: error
+      - name: Install local OCI importer before offline test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+      - id: offline
+        env:
+          PIN: ${{ needs.merge.outputs.pin }}
+        run: python3 -B scripts/run_engine_candidate.py smoke
+
+  smoke_arm64:
+    needs: merge
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      ARCH: arm64
+    outputs: *smoke_output
+    steps: *smoke
+
+  candidate:
+    needs: [gate, amd64, arm64, merge, smoke_amd64, smoke_arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *tools
+      - *staging
+      - id: pack
+        env:
+          PIN: ${{ needs.merge.outputs.pin }}
+          SMOKE_AMD64: ${{ needs.smoke_amd64.outputs.receipt }}
+          SMOKE_ARM64: ${{ needs.smoke_arm64.outputs.receipt }}
+          UPLOAD_AMD64: ${{ needs.amd64.outputs.upload }}
+          UPLOAD_ARM64: ${{ needs.arm64.outputs.upload }}
+          UPLOAD_MERGED: ${{ needs.merge.outputs.upload }}
+        run: python3 -B scripts/run_engine_candidate.py finalize
+      - name: Verify final files and report timings before upload
+        env:
+          START: ${{ needs.gate.outputs.started }}
+          PIN: ${{ steps.pack.outputs.pin }}
+        run: python3 -B scripts/run_engine_candidate.py summary
+      - id: send
+        name: Upload candidate with corresponding sources (accept only a successful attempt)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/oci-trial/candidate/engine.oci.tar
+            ${{ runner.temp }}/oci-trial/candidate/engine-sources-amd64.tar.gz
+            ${{ runner.temp }}/oci-trial/candidate/engine-sources-arm64.tar.gz
+            ${{ runner.temp }}/oci-trial/candidate/engine-debian-packages.tsv
+            ${{ runner.temp }}/oci-trial/candidate/record.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
