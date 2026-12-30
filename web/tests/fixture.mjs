@@ -1093,6 +1093,29 @@ try {
       );
       checks.push("service logs and confirmed disable");
       await click("seenzus 与 Agent 接入");
+      for (const en of [false, true]) {
+        if (en) await toEnglish();
+        const standalone = page.getByRole("button", { name: en ? "Use Gateway standalone" : "独立使用 Gateway", exact: true });
+        const connect = page.getByRole("button", { name: en ? "Connect seenzus" : "连接 seenzus", exact: true });
+        await standalone.waitFor();
+        for (const width of [320, 390, 768, 1376]) {
+          await page.setViewportSize({ width, height: 900 });
+          await widthOK(page);
+          const row = await page.locator(".connector-row").boundingBox();
+          const a = await standalone.boundingBox(), b = await connect.boundingBox();
+          for (const button of [a, b]) {
+            assert.ok(button.x >= row.x && button.x + button.width <= row.x + row.width);
+          }
+          assert.equal(a.height, b.height);
+          assert.ok(a.x + a.width <= b.x || a.y + a.height <= b.y);
+          if (width === 1376) {
+            assert.equal(a.y, b.y);
+            assert.ok(a.x > row.x + row.width / 2);
+          }
+        }
+      }
+      await toChinese();
+      checks.push("zh/en connector actions aligned on desktop and contained on narrow screens");
       await click("独立使用 Gateway");
       await page.getByText("已选择独立使用 Gateway", { exact: false }).waitFor();
       assert.equal(generation, 0);
