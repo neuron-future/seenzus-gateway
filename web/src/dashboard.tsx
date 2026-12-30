@@ -479,7 +479,9 @@ export function Dashboard({
           {removal && <div role="status" class="pad">
             {removal.removal_sync === "queued"
               ? tr("本地已移除，独占设备已排队同步至云端，尚未确认删除。", "Removed locally. Exclusive devices are queued for cloud deletion, awaiting confirmation.")
-              : tr("仅本地移除。", "Removed locally only. ") + removalReason(removal.removal_reason || removal.removal_sync)}
+              : removal.removal_sync === "unknown"
+                ? tr("本地已移除，云端排队状态未知。请核对云端设备清单，无需重复移除。", "Removed locally. Cloud queue status is unknown. Check the cloud device list without repeating removal.")
+                : tr("仅本地移除。", "Removed locally only. ") + removalReason(removal.removal_reason || removal.removal_sync)}
             <button class="btn small" onClick={() => setRemoval(undefined)}>{tr("知道了", "Dismiss")}</button>
           </div>}
           {alerts.length > 0 && (

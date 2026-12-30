@@ -74,6 +74,9 @@ func (c *Connector) PrepareRemoval(entry string) (flow.RemovalPlan, error) {
 	case c.catalogDisabledBinding == rec.BindingID:
 		return flow.RemovalPlan{Reason: "cloud_disabled"}, nil
 	case l.current(rec.Binding) && l.Stopped:
+		if l.Reason == catalogRejectedSize {
+			return flow.RemovalPlan{Reason: catalogRejectedSize}, nil
+		}
 		return flow.RemovalPlan{Reason: "ledger_paused"}, nil
 	case !l.current(rec.Binding) || l.Next <= 1 || c.catalogEpoch != l.Epoch:
 		return flow.RemovalPlan{Reason: "baseline_pending"}, nil

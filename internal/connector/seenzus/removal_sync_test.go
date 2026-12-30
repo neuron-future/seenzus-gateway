@@ -238,6 +238,13 @@ func TestCatalogRemovalPermanentRejection(t *testing.T) {
 			if code == 413 && (h.c.status(h.b)["catalog_removal_reason"] != catalogRejectedSize || len(h.requests) != 0) {
 				t.Fatal("413 retried or not visible")
 			}
+			want := "ledger_paused"
+			if code == 413 {
+				want = catalogRejectedSize
+			}
+			if plan, err := h.c.PrepareRemoval("entry"); err != nil || plan.Confirm != nil || plan.Reason != want {
+				t.Fatal("wrong removal pause reason", plan.Reason, err)
+			}
 			h.round(0, "", 0, nil)
 			rec := removalRecord(t, h.c)
 			if rec.Catalog != nil || len(rec.Removals) != 0 {

@@ -234,7 +234,11 @@ func Remove(ctx context.Context, c *engine.Client, args map[string]any, prepare 
 	if plan.Confirm != nil {
 		queued, err := plan.Confirm()
 		if err != nil {
-			return nil, err
+			// The engine already confirmed the DELETE. A failed directory
+			// sync can still leave the queue record visible after restart.
+			out["removal_sync"] = "unknown"
+			out["removal_reason"] = "confirmation_failed"
+			return out, nil
 		}
 		if queued {
 			out["removal_sync"] = "queued"

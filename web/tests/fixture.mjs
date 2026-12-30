@@ -992,15 +992,27 @@ try {
       for (const [result, expected] of [
         [{ removal_sync: "queued" }, "已排队同步至云端"],
         [{ removal_sync: "local_only", removal_reason: "cloud_disabled" }, "仅本地移除。云端未开启同步删除"],
+        [{ removal_sync: "unknown", removal_reason: "confirmation_failed" }, "本地已移除，云端排队状态未知"],
+        [{ removal_sync: "local_only", removal_reason: "catalog_http_413" }, "仅本地移除。云端拒绝了设备目录请求（413）"],
       ]) {
         removalResult = result;
+        if (result.removal_reason === "catalog_http_413") {
+          paired = true;
+          removalReason = result.removal_reason;
+          await page.reload();
+        }
         await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
         await detail.getByRole("button", { name: /移除/ }).click();
+        if (result.removal_reason === "catalog_http_413")
+          await page.getByRole("dialog").getByText(/云端拒绝了设备目录请求（413）/).waitFor();
         await page.getByRole("button", { name: "确认移除", exact: true }).click();
         await page.getByText(expected, { exact: false }).waitFor();
         await page.getByRole("button", { name: "知道了", exact: true }).click();
       }
-      checks.push("integration removal distinguishes queued and local only");
+      paired = false;
+      removalReason = "pairing_missing_catalog_removal_proof";
+      await page.reload();
+      checks.push("integration removal distinguishes queued, unknown and local only with 413 before and after removal");
       await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
       assert.equal(await page.locator(".device-row").count(), 3);
       await page.getByRole("searchbox", { name: "搜索设备" }).fill("台灯");
@@ -2530,11 +2542,18 @@ try {
         await page.evaluate(() => navigator.clipboard.readText()),
         "帮我接入家里的智能设备",
       );
-      await click("复制配置命令");
-      assert.equal(
-        await page.evaluate(() => navigator.clipboard.readText()),
-        "seenzus-gateway mcp config --client codex --target local",
-      );
+      const guide = page.getByRole("dialog", { name: "通过 Agent 添加" });
+      assert.equal(await guide.getByRole("button", { name: "复制配置命令" }).count(), 0,
+        "MCP setup command must not be offered before choosing access");
+      assert.equal(await guide.locator('input[type="radio"]:checked').count(), 0);
+      await guide.getByText(/请在此网关所在的电脑上运行/).waitFor();
+      for (const [label, flag] of [["仅查看", " --read-only"], ["本机配置并接入设备（含设备控制）", ""]]) {
+        await guide.getByRole("radio", { name: label, exact: true }).check();
+        await click("复制配置命令");
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()),
+          "seenzus-gateway mcp config --client codex --target local" + flag);
+      }
+      checks.push("explicit MCP permissions and host warning before copying either local command");
       await shot("agent-guide");
       await click("Agent / MCP 接入");
       await page.getByRole("heading", { name: "MCP 接入" }).waitFor();

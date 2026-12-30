@@ -84,6 +84,7 @@ func TestActiveRemovalEngineEvidence(t *testing.T) {
 		{"accepted", 202, success}, {"empty", 204, ""}, {"invalid", 200, "{"},
 		{"unknown", 200, "{}"}, {"conflict", 200, `{"require_restart":false,"success":false}`},
 		{"trailing", 200, success + "{}"}, {"timeout", 0, ""}, {"directory sync failure", 200, success},
+		{"confirmation sync failure", 200, success},
 		{"unready", 200, success}, {"dry run", 200, success}, {"no confirmation", 200, success},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,6 +96,14 @@ func TestActiveRemovalEngineEvidence(t *testing.T) {
 				c.cloud.barrier = func(string) error { return errors.New("directory sync") }
 			}
 			var calls atomic.Int32
+			if tc.name == "confirmation sync failure" {
+				c.cloud.barrier = func(string) error {
+					if calls.Load() > 0 {
+						return errors.New("confirmation directory sync")
+					}
+					return nil
+				}
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if r.Method != "DELETE" || r.URL.Path != "/api/config/config_entries/entry/entry" {
@@ -122,6 +131,24 @@ func TestActiveRemovalEngineEvidence(t *testing.T) {
 			defer cancel()
 			args := object{"id": "entry", "yes": tc.name != "no confirmation", "dry_run": tc.name == "dry run"}
 			out, err := flow.Remove(ctx, client, args, c.PrepareRemoval)
+			if tc.name == "confirmation sync failure" {
+				if err != nil || calls.Load() != 1 || obj(out)["removed"] != "entry" ||
+					obj(out)["removal_sync"] != "unknown" || obj(out)["removal_reason"] != "confirmation_failed" {
+					t.Fatal("lost local removal receipt or misreported queue after failed confirmation")
+				}
+				if !c.cloud.resync {
+					t.Fatal("failed confirmation did not require a new durability barrier")
+				}
+				p.replace(removalSnapshot())
+				if got, err := c.readyRemovals(b); err == nil || len(got) != 0 {
+					t.Fatal("sent unconfirmed event before sync")
+				}
+				c.cloud.barrier = nil
+				if got, err := c.readyRemovals(b); err != nil || len(got) != 1 {
+					t.Fatal("lost visible event after sync")
+				}
+				return
+			}
 			wantOK := tc.name == "confirmed" || tc.name == "already absent" || tc.name == "unready" || tc.name == "dry run"
 			noCall := tc.name == "directory sync failure" || tc.name == "dry run" || tc.name == "no confirmation"
 			if (err == nil) != wantOK || noCall && calls.Load() != 0 || !noCall && calls.Load() != 1 {

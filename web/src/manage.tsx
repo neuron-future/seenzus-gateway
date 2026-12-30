@@ -38,6 +38,8 @@ export function removalReason(reason?: string) {
     case "disabled_or_unverified": return tr("云端未开启同步删除或尚未验证。", "Cloud deletion is disabled or unverified.");
     case "baseline_pending": return tr("设备目录基线尚未就绪。", "The initial device catalog is not ready.");
     case "ledger_paused": return tr("同步账本已暂停。", "The sync ledger is paused.");
+    case "catalog_frame_too_large": return tr("设备目录请求超过 4 MiB，已暂停同步删除。请核对设备清单。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. Review the device list.");
+    case "catalog_http_413": return tr("云端拒绝了设备目录请求（413）。同步删除已停止，请核对请求大小限制。", "The server rejected the catalog request (413). Automatic deletion has stopped. Check the request size limit.");
     case "non_exclusive": return tr("没有此集成独占的设备。", "No devices belong exclusively to this integration.");
     case "ownership_unproven": return tr("暂时无法确认设备归属。", "Device ownership could not be verified.");
     case "already_absent": return tr("该集成此前已不存在。", "This integration was already absent.");
@@ -129,6 +131,7 @@ export function AgentGuide({
   close: () => void;
   access: () => void;
 }) {
+  const [permission, setPermission] = useState<"configurable" | "read_only">();
   const phrases = [
     tr("帮我接入家里的智能设备", "Connect my smart home devices"),
     tr("帮我开启本地 Mosquitto 并接入 MQTT", "Start Mosquitto locally and connect MQTT"),
@@ -147,14 +150,33 @@ export function AgentGuide({
           </div>
         ))}
       </div>
+      <p>
+        {tr("请在此网关所在的电脑上运行配置命令。当前网关地址为 ", "Run the setup command on the computer hosting this gateway at ")}
+        <code>{location.host}</code>
+        {tr("。在其他电脑上运行会指向那台电脑的本地网关。", ". Running it elsewhere targets that computer’s local gateway.")}
+      </p>
+      <fieldset>
+        <legend>{tr("选择本机 MCP 权限", "Choose local MCP access")}</legend>
+        <label class="check-label">
+          <input type="radio" name="mcp-access" checked={permission === "configurable"} onChange={() => setPermission("configurable")} />
+          {tr("本机配置并接入设备（含设备控制）", "Configure locally and add devices (includes device control)")}
+        </label>
+        <label class="check-label">
+          <input type="radio" name="mcp-access" checked={permission === "read_only"} onChange={() => setPermission("read_only")} />
+          {tr("仅查看", "View only")}
+        </label>
+      </fieldset>
       <div class="actions">
         <button class="primary" onClick={access}>
           {tr("Agent / MCP 接入", "Connect an agent via MCP")} <ArrowRight size={15} />
         </button>
-        <CopyButton
-          value="seenzus-gateway mcp config --client codex --target local"
-          label={tr("复制配置命令", "Copy setup command")}
-        />
+        {permission && (
+          <CopyButton
+            key={permission}
+            value={"seenzus-gateway mcp config --client codex --target local" + (permission === "read_only" ? " --read-only" : "")}
+            label={tr("复制配置命令", "Copy setup command")}
+          />
+        )}
       </div>
     </Modal>
   );
@@ -381,15 +403,8 @@ export function AccessPanel({
                   tr(" · 心跳 ", " · heartbeat ") + connector.heartbeat_seconds + tr(" 秒前", connector.heartbeat_seconds === 1 ? " second ago" : " seconds ago")}
               </small>
             )}
-            {connector.bound && connector.catalog_removal_enabled === false &&
-              !["catalog_frame_too_large", "catalog_http_413"].includes(connector.catalog_removal_reason || "") && (
-                <small>{removalReason(connector.catalog_removal_reason)}{tr("移除集成时，云端设备不会自动删除。", "Cloud devices will not be deleted automatically on removal.")}</small>
-              )}
-            {connector.bound && connector.catalog_removal_reason === "catalog_frame_too_large" && (
-              <small>{tr("设备目录请求超过 4 MiB，已暂停同步删除。请核对设备清单。", "Automatic deletion is paused because the catalog request exceeds 4 MiB. Review the device list.")}</small>
-            )}
-            {connector.bound && connector.catalog_removal_reason === "catalog_http_413" && (
-              <small>{tr("云端拒绝了设备目录请求（413）。同步删除已停止，请核对请求大小限制。", "The server rejected the catalog request (413). Automatic deletion has stopped. Check the request size limit.")}</small>
+            {connector.bound && connector.catalog_removal_enabled === false && (
+              <small>{removalReason(connector.catalog_removal_reason)}{tr("移除集成时，云端设备不会自动删除。", "Cloud devices will not be deleted automatically on removal.")}</small>
             )}
           </div>
           {admin && !connector.pending_commit &&

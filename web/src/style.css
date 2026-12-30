@@ -191,7 +191,7 @@ input,
 select {
   max-width: 100%;
 }
-input:not([type="checkbox"]),
+input:not([type="checkbox"], [type="radio"]),
 select {
   display: block;
   width: 100%;
@@ -997,7 +997,8 @@ details[open] > summary {
 .check-label {
   align-items: center;
 }
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="radio"] {
   accent-color: var(--action);
 }
 .check-label input {

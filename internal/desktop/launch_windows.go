@@ -100,10 +100,9 @@ func installManaged(ctx context.Context, opts installer.Options, exe string) (an
 	if err := config.RestrictDir(dir); err != nil {
 		return nil, err
 	}
-	lock := flock.New(filepath.Join(dir, "setup.lock"))
-	ok, err := lock.TryLock()
-	if err != nil || !ok {
-		return nil, errConflict
+	lock, err := setupLock(dir)
+	if err != nil {
+		return nil, err
 	}
 	defer lock.Unlock()
 	image, err := os.ReadFile(exe)
@@ -120,4 +119,16 @@ func installManaged(ctx context.Context, opts installer.Options, exe string) (an
 	opts.Gateway.Resume = windowsResume{hook, show}
 	// Only the core holding the installation lock can disarm this entry.
 	return cli.InstallPackage(ctx, opts, true)
+}
+
+func setupLock(dir string) (*flock.Flock, error) {
+	lock := flock.New(filepath.Join(dir, "setup.lock"))
+	ok, err := lock.TryLock()
+	if err != nil {
+		return nil, installer.StepFailure("lock", err)
+	}
+	if !ok {
+		return nil, errConflict
+	}
+	return lock, nil
 }
