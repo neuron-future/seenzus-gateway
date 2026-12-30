@@ -66,7 +66,9 @@ On `readback_timeout` or an unknown control outcome, check current device state 
 
 ## Choose an MCP tool
 
-Generate client settings with `seenzus-gateway mcp config --client codex --transport stdio`. Supported clients are `codex`, `claude`, `cursor` and `generic`. For HTTP, use `--transport http` and set the client environment variable `SEENZUS_GATEWAY_AGENT_TOKEN` to a dashboard-issued agent token. Local stdio uses the selected gateway's protected credentials. A named remote target, an environment-bound endpoint or a forwarded or non-loopback MCP request is read-only. Only a direct local connection can configure the gateway. For stdio with an external agent token, set both `SEENZUS_GATEWAY_AGENT_TOKEN` and its exact `SEENZUS_GATEWAY_MCP_URL`. Use `--read-only` for observation.
+The dashboard’s **Add via agent** and **MCP setup** sections both offer `seenzus-gateway mcp config --client codex --target local` for immediate copying. Run it on the gateway computer to generate local stdio settings. The default allows configuration, device setup and control when authorized. Append `--read-only` for observation. Copying the command does not change client settings.
+
+Supported clients are `codex`, `claude`, `cursor` and `generic`. For HTTP, use `--transport http` and set the client environment variable `SEENZUS_GATEWAY_AGENT_TOKEN` to a dashboard-issued agent token. Local stdio uses the selected gateway's protected credentials. A named remote target, an environment-bound endpoint or a forwarded or non-loopback MCP request is read-only. Only a direct local connection can configure the gateway. For stdio with an external agent token, set both `SEENZUS_GATEWAY_AGENT_TOKEN` and its exact `SEENZUS_GATEWAY_MCP_URL`.
 
 | Tool | Use |
 |---|---|
