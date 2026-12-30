@@ -147,6 +147,57 @@ func (s *simulatedOCI) mountInfo() string {
 	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p drvfs rw,trans=virtio,aname=drvfs;path=" + src + ";metadata"
 }
 
+func TestWSLFirstMount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantCalls int
+		wantError bool
+	}{
+		{"transient", 2, false},
+		{"lost receipt", 1, false},
+		{"delayed visibility", 1, false},
+		{"persistent", 2, true},
+		{"missing after retry", 2, true},
+		{"unsafe", 1, true},
+		{"cancelled", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := simulateOCI(t, "windows")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls, probes := 0, 0
+			s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
+				switch {
+				case slices.Contains(args, "/usr/bin/mount"):
+					calls++
+					if tc.name == "cancelled" {
+						cancel()
+					}
+					if tc.name == "delayed visibility" || (tc.name == "transient" || tc.name == "missing after retry") && calls == 2 {
+						return "", nil
+					}
+					return "", errors.New("mount failed")
+				case slices.Contains(args, "/usr/bin/realpath"):
+					return engineShare, nil
+				case slices.Contains(args, "/proc/self/mountinfo"):
+					probes++
+					if calls == 0 || tc.name == "persistent" || tc.name == "missing after retry" || tc.name == "transient" && calls < 2 || tc.name == "delayed visibility" && probes == 2 {
+						return "1 2 0:1 / / rw - ext4 /dev/sda rw", nil
+					}
+					if tc.name == "unsafe" {
+						return strings.Replace(s.mountInfo(), ",nodev", "", 1), nil
+					}
+					return s.mountInfo(), nil
+				}
+				return s.command(ctx, bin, args...)
+			}
+			if err := s.Preflight(ctx); (err != nil) != tc.wantError || calls != tc.wantCalls {
+				t.Fatalf("mount calls %d, preflight error %v", calls, err)
+			}
+		})
+	}
+}
+
 func TestR1WindowsGuestScope(t *testing.T) {
 	const gpu = "[gpu]\nenabled=false\n"
 	if !strings.Contains(wslPolicy, gpu) {

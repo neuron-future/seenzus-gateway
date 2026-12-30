@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
@@ -17,8 +18,9 @@ import (
 const wslPolicy = "[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[gpu]\nenabled=false\n[boot]\nsystemd=true"
 const engineShare = "/mnt/seenzus-engine"
 const aggregateRoot = "/run/wsl/virtiofs-mounts/drvfs"
+const wslMountTimeout = 45 * time.Second
 
-var errWSLPolicy = errors.New("WSL guest must disable automatic drives, interop and GPU access and share only the engine directory")
+var errWSLPolicy = config.NewError(4, "runtime_wsl_policy", "WSL guest must disable automatic drives, interop and GPU access and share only the engine directory")
 var errWSLAggregate = config.NewError(4, "runtime_wsl_aggregate_unsupported", "WSL2 requires a single-directory DrvFS (9p) mount. Aggregate virtiofs with pre-exported fixed drives, other shares or unverifiable isolation is unsupported. Startup stopped to protect host data.")
 
 // Check the imported rootfs before the first boot, when WSL applies wsl.conf.
@@ -216,27 +218,62 @@ func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 }
 
 func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
+	ctx, cancel := context.WithTimeout(ctx, wslMountTimeout)
+	defer cancel()
+	err := r.checkMountAttempt(ctx, create, create)
+	return wslMountResult(ctx, err)
+}
+
+// Preserve context identity for callers, and distinct fault codes for the
+// CLI, whose generic fallback otherwise reports both conditions as timeout.
+func wslMountResult(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return errors.Join(config.NewError(4, "runtime_wsl_mount_cancelled", "WSL mount verification was cancelled."), context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return errors.Join(config.NewError(4, "runtime_wsl_mount_timeout", "WSL mount verification exceeded its deadline."), context.DeadlineExceeded)
+	}
+	return err
+}
+
+func (r *ociRuntime) checkMountAttempt(ctx context.Context, create, retry bool) error {
 	source := r.Launch().EngineDir
 	if !safeRuntimePath(source, true) || strings.ContainsAny(source, ";\r\n,") {
 		return errWSLPolicy
 	}
 	conf, e := r.guest(ctx, "/usr/bin/cat", "/etc/wsl.conf")
-	if e != nil || conf != wslPolicy {
+	if e != nil {
+		return e
+	}
+	if conf != wslPolicy {
 		return errWSLPolicy
 	}
 	if _, e = r.guest(ctx, "/usr/bin/test", "!", "-e", "/proc/sys/fs/binfmt_misc/WSLInterop"); e != nil {
-		return errWSLPolicy
+		return e
 	}
 	inspect := func() (bool, error) {
 		raw, err := r.guest(ctx, "/usr/bin/cat", "/proc/self/mountinfo")
 		if err != nil {
-			return false, errWSLPolicy
+			return false, err
 		}
-		return mountScope(raw, source, func(tag string) (string, error) {
-			return r.guest(ctx, "/usr/bin/readlink", "--", "/run/wsl/virtiofs/"+tag)
+		var probeErr error
+		probe := func(args ...string) (string, error) {
+			var out string
+			out, probeErr = r.guest(ctx, args...)
+			return out, probeErr
+		}
+		ok, err := mountScope(raw, source, func(tag string) (string, error) {
+			return probe("/usr/bin/readlink", "--", "/run/wsl/virtiofs/"+tag)
 		}, func(dir string) (string, error) {
-			return r.guest(ctx, "/usr/bin/find", dir, "-mindepth", "1", "-maxdepth", "1", "-printf", "%y:%f\\0")
+			return probe("/usr/bin/find", dir, "-mindepth", "1", "-maxdepth", "1", "-printf", "%y:%f\\0")
 		})
+		if probeErr != nil {
+			return false, probeErr
+		}
+		return ok, err
 	}
 	ok, e := inspect()
 	if e != nil || ok {
@@ -246,24 +283,41 @@ func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
 		return errWSLPolicy
 	}
 	real, e := r.guest(ctx, "/usr/bin/realpath", "-e", engineShare)
-	if e != nil || real != engineShare {
+	if e != nil {
+		return e
+	}
+	if real != engineShare {
 		return errWSLPolicy
 	}
 	bin, e := r.wsl()
 	if e != nil {
 		return e
 	}
-	_, e = r.run(ctx, bin, "--distribution", r.guestName(), "--user", "root", "--cd", "/", "--exec", "/usr/bin/mount", "-t", "drvfs", source, engineShare, "-o", "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev")
-	if e != nil {
+	_, mountErr := r.run(ctx, bin, "--distribution", r.guestName(), "--user", "root", "--cd", "/", "--exec", "/usr/bin/mount", "-t", "drvfs", source, engineShare, "-o", "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev")
+	if errors.Is(mountErr, context.Canceled) || errors.Is(mountErr, context.DeadlineExceeded) {
+		return mountErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Even a failed command can leave a valid mount. Never retry over an
+	// existing, unsafe or unverifiable share. On a cold guest allow one
+	// more fully validated probe, remounting only if the command failed.
+	if ok, e = inspect(); e != nil || ok {
 		return e
 	}
-	if ok, e = inspect(); e != nil {
-		return e
+	if retry {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+			return r.checkMountAttempt(ctx, mountErr != nil, false)
+		}
 	}
-	if !ok {
-		return errWSLPolicy
+	if mountErr != nil {
+		return mountErr
 	}
-	return nil
+	return errWSLPolicy
 }
 
 func verifyRootFS(root string) error {

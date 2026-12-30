@@ -28,6 +28,7 @@ type simulatedOCI struct {
 	commands                                             [][]string
 	id, cid, template, rootless, arch, repo, owner, link string
 	authorized, created, running, missing, broken        bool
+	retry, stoppedByUser, ignoreUpdate, ignoreStop       bool
 }
 
 func TestDesktopEngineArchive(t *testing.T) {
@@ -204,28 +205,128 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 		}
 		return "", nil
 	case "container":
-		return fmt.Sprintf(`[{"Id":%q,"Image":%q,"Name":%q,"Config":{"Labels":{"ai.seenzus.instance":%q,"ai.seenzus.runtime":%q}},"State":{"Running":%t}}]`, s.cid, s.id, s.client.Project(), s.owner, s.bundle, s.running), nil
+		policy, status := `{"Name":"no","MaximumRetryCount":0}`, "exited"
+		if s.retry {
+			policy = `{"Name":"on-failure","MaximumRetryCount":3}`
+		}
+		if s.running {
+			status = "running"
+		}
+		return fmt.Sprintf(`[{"Id":%q,"Image":%q,"Name":%q,"Config":{"Env":["SEENZUS_LOOPBACK_PORT=18123"],"Labels":{"ai.seenzus.instance":%q,"ai.seenzus.runtime":%q}},"HostConfig":{"RestartPolicy":%s},"State":{"Running":%t,"StoppedByUser":%t,"Status":%q}}]`, s.cid, s.id, s.client.Project(), s.owner, s.bundle, policy, s.running, s.stoppedByUser, status), nil
+	case "update":
+		if !slices.Equal(a, []string{"update", "--restart=on-failure:3", s.cid}) {
+			s.t.Fatal("unexpected container update")
+		}
+		s.retry = !s.ignoreUpdate
+		return s.cid, nil
 	case "run":
 		if slices.Contains(a, "cat") {
 			return s.template, nil
+		}
+		if slices.Contains(a, "--entrypoint") && slices.Contains(a, probePython) {
+			return "available", nil
 		}
 		if s.created {
 			s.t.Fatal("duplicate run")
 		}
 		s.created, s.running = true, true
+		s.retry = slices.Contains(a, "--restart=on-failure:3")
 		if s.broken {
 			return "", errors.New("lost acknowledgement")
 		}
 		return s.cid, nil
+	case "exec":
+		if !s.running || !slices.Equal(a, []string{"exec", s.cid, probePython, "-IS", "-c", listenerProbe, "18123"}) {
+			s.t.Fatal("invalid listener check")
+		}
+		return "0100007F:46CB", nil
 	case "stop", "restart", "start":
 		if a[len(a)-1] != s.cid {
 			s.t.Fatal("mutable container name")
 		}
-		s.running = a[0] != "stop"
+		if a[0] != "stop" || !s.ignoreStop {
+			s.running = a[0] != "stop"
+			s.stoppedByUser = !s.running
+		}
 		return "", nil
 	}
 	s.t.Fatalf("unexpected operation %s", a[0])
 	return "", nil
+}
+
+func TestNativeHTTPBootstrap(t *testing.T) {
+	for _, platform := range []string{"windows", "darwin", "linux"} {
+		t.Run(platform, func(t *testing.T) {
+			s := simulateOCI(t, platform)
+			if err := s.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store := filepath.Join(s.Launch().EngineDir, ".storage", "http")
+			raw, err := os.ReadFile(store)
+			if err != nil {
+				t.Fatal("no stable HTTP configuration before first boot", err)
+			}
+			// Core 2026.12.2 migrates a v1 record through HTTP_STORAGE_SCHEMA
+			// to stable, then compares it to the normalized YAML.
+			var record struct {
+				Key     string
+				Version int
+				Data    struct {
+					Host []string `json:"server_host"`
+					Port int      `json:"server_port"`
+				}
+			}
+			if json.Unmarshal(raw, &record) != nil || record.Key != "http" || record.Version != 1 ||
+				!slices.Equal(record.Data.Host, []string{"127.0.0.1"}) || record.Data.Port != 18123 {
+				t.Fatal("unexpected HTTP bootstrap")
+			}
+			if err := s.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(store, []byte(migratedHTTP), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(store); err != nil || string(got) != migratedHTTP {
+				t.Fatal("overwrote existing HTTP store", err)
+			}
+		})
+	}
+}
+
+func TestNativeHTTPConflictingStore(t *testing.T) {
+	s := simulateOCI(t, "windows")
+	dir := filepath.Join(s.Launch().EngineDir, ".storage")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(dir, "http")
+	if err := os.WriteFile(store, []byte("operator"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(t.Context()); err == nil || s.created {
+		t.Fatal("started with an orphaned HTTP store")
+	}
+	if data, err := os.ReadFile(store); err != nil || string(data) != "operator" {
+		t.Fatal("replaced existing HTTP data", err)
+	}
+}
+
+func TestWSLRestartPolicy(t *testing.T) {
+	s := simulateOCI(t, "windows")
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range s.commands {
+		if slices.Contains(cmd, "--restart=on-failure:3") != slices.Contains(cmd, "--detach") {
+			t.Fatal("only the long-lived WSL engine should retry non-zero exits")
+		}
+	}
+	if err := s.Stop(t.Context()); err != nil || s.running {
+		t.Fatal("explicit stop failed", err)
+	}
 }
 
 func TestOCILifecycle(t *testing.T) {
