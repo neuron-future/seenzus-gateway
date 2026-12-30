@@ -12,33 +12,52 @@ jobs:
   community-flow:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: docker build -f engine/Dockerfile -t seenzus-gateway-engine:ci .
       - run: python3 -B scripts/check_midea_engine.py seenzus-gateway-engine:ci
 
+  community-flow-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      # Build and fetch pinned fixtures on the runner. Both probes run with no network.
+      - run: |
+          test "$(uname -m)" = aarch64
+          docker build --platform linux/arm64 -f engine/Dockerfile -t seenzus-gateway-engine:ci-arm64 .
+      - run: python3 -B scripts/verify_engine_start.py seenzus-gateway-engine:ci-arm64 arm64
+      - run: python3 -B scripts/check_midea_engine.py seenzus-gateway-engine:ci-arm64
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - *checkout
+      - &setup-go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - &setup-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm --prefix web ci
-      - run: npm --prefix web run build
-      - run: go mod verify
+      - &web-deps
+        run: npm --prefix web ci
+      - &web-build
+        run: npm --prefix web run build
+      # Populate target-specific dependencies before the offline desktop checks.
+      - if: runner.os == 'Linux'
+        run: go mod download
+      - &verify
+        run: go mod verify
       - run: go vet ./...
       - name: Prepare isolated macOS test paths and loopback addresses
         if: runner.os == 'macOS'
@@ -49,22 +68,65 @@ jobs:
           echo "TMPDIR=$test_tmp" >> "$GITHUB_ENV"
           # The callback and engine tests bind the same port on two addresses.
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 netmask 255.255.255.255
-      # Windows flow tests persist every transition under real deadlines.
-      # Isolate package writers while retaining goroutine and race coverage.
       - run: go test -count=1 ./...
-        env:
-          GOFLAGS: ${{ runner.os == 'Windows' && '-p=1' || '' }}
       - run: go test -race -count=1 ./...
-        env:
-          GOFLAGS: ${{ runner.os == 'Windows' && '-p=1' || '' }}
       - if: runner.os == 'Linux'
         run: |
           docker compose -f deploy/compose.full.yml --profile '*' config -q
           docker build -f deploy/Dockerfile.seenzus-gateway -t seenzus-gateway:ci .
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-cryptography python3-yaml
+      - name: Check engine requirements and build desktop packages from offline fixtures
+        if: runner.os == 'Linux'
+        env:
+          PYTHONPATH: scripts
+          GOPROXY: 'off'
+        run: |
+          /usr/bin/python3 -B -m unittest scripts/test_engine_requirements.py \
+            scripts/test_desktop_runtime.py scripts/test_build_desktop.py scripts/test_platform_runtimes.py
+      - if: runner.os == 'Linux'
+        run: |
           /usr/bin/python3 -B -m unittest scripts/test_ota_release.py scripts/test_distribution.py scripts/test_release_batch.py scripts/test_install_pin.py scripts/test_anonymous_engine.py
           /usr/bin/python3 -B scripts/test_ota_recovery.py
           python3 -B scripts/release.py
           python3 -B scripts/check_compliance.py
           (cd output/m3/release && sha256sum --check SHA256SUMS.txt)
+
+  # Separate VMs keep the two suites from sharing ports or filesystem deadlines.
+  windows-normal:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-node
+      - *web-deps
+      - *web-build
+      - *verify
+      - run: go vet ./...
+      - run: go test -p=1 -count=1 ./...
+
+  windows-race:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-node
+      - *web-deps
+      - *web-build
+      - *verify
+      - run: go test -p=1 -race -count=1 ./...
+
+  # A matrix result can hide a cancelled leg. Require both job results directly.
+  windows:
+    name: test (windows-latest)
+    needs: [windows-normal, windows-race]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: |
+          test "${{ needs.windows-normal.result }}" = success &&
+          test "${{ needs.windows-race.result }}" = success

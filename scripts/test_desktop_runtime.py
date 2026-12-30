@@ -241,14 +241,19 @@ class RuntimeTests(unittest.TestCase):
                 args = ["build_desktop.py", "--target", target, "--engine-image", ref, "--out", temp,
                         "--runtime-bundle", str(manifest), "--runtime-manifest-sha256", checksum,
                         "--runtime-public-key", public, "--runtime-signature", str(sig), "--offline", str(sidecar)]
-                with patch.object(desktop, "compile_package", return_value=b"gui") as compile_package:
+                # Exercise both Go link steps and the PE/Mach-O checks. Never launch the installer.
+                with patch.object(desktop, "compile_package", wraps=desktop.compile_package) as compile_package:
                     for case in (args[:-2], args[:-4], args[:-6]):
                         with patch("sys.argv", case), self.assertRaises(ValueError):
                             desktop.main()
                     compile_package.assert_not_called()
                     with patch("sys.argv", args):
                         desktop.main()
-                    with ZipFile(next(root.glob("*.zip"))) as zip_file:
+                    archive, = root.glob("*.zip")
+                    desktop.verify(archive)
+                    with ZipFile(archive) as zip_file:
+                        runtime = desktop.APP + "Resources/runtime.bin" if target == bundle.MAC else "runtime.bin"
+                        self.assertEqual(zip_file.read(runtime), sidecar.read_bytes())
                         self.assertEqual(zip_file.read("RUNTIME_NOTICES.txt"), (root / "notices.txt").read_bytes())
                         self.assertIn(b"  RUNTIME_NOTICES.txt\n", zip_file.read("SHA256SUMS.txt"))
                     self.assertEqual(compile_package.call_args.args[-1], bundle.file_sha(root / "engine.oci.tar"))
