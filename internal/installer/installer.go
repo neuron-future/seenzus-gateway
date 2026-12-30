@@ -57,6 +57,7 @@ type plan struct {
 	Options
 	tx                                  *transaction
 	backend                             string
+	dockerTarget                        string
 	binary, data, unit, launcher, state string
 	sid, wscript                        string
 }
@@ -222,7 +223,7 @@ func priorPackage(dir, sha string) (string, error) {
 	return pin, nil
 }
 
-func (p plan) verifyDocker(ctx context.Context, prior engine.Retention) error {
+func (p *plan) verifyDocker(ctx context.Context, prior engine.Retention, inspect func(context.Context, bool) (hostState, error)) error {
 	selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
 	machine := p.Mode == "service" || p.Scope == "system"
 	personal := !machine && p.Sandbox == "" && !p.ResumeOnly && engine.ReleaseRuntime == "" &&
@@ -233,7 +234,11 @@ func (p plan) verifyDocker(ctx context.Context, prior engine.Retention) error {
 	if !personal || !p.Yes || p.DryRun || p.Uninstall {
 		return engine.VerifyInstallEngine(ctx, p.data, selected, machine, prior)
 	}
-	err := engine.VerifyPersonalInstallEngine(ctx, p.data, selected)
+	target, err := engine.VerifyPersonalInstallEngine(ctx, p.data, selected)
+	if err == nil {
+		p.dockerTarget = target
+		return nil
+	}
 	var missing *engine.MissingImage
 	if !errors.As(err, &missing) {
 		return err
@@ -262,7 +267,14 @@ func (p plan) verifyDocker(ctx context.Context, prior engine.Retention) error {
 			return err
 		}
 	}
-	return missing.PullForInstall(ctx, p.data)
+	if _, err = inspect(ctx, installed); err != nil {
+		return err
+	}
+	if err = missing.PullForInstall(ctx, p.data); err != nil {
+		return err
+	}
+	p.dockerTarget = target
+	return nil
 }
 
 func Run(ctx context.Context, opts Options) (any, error) {
@@ -459,7 +471,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 				}
 			}
 		}
-		if err := p.verifyDocker(ctx, prior); err != nil {
+		if err := p.verifyDocker(ctx, prior, p.installHostState); err != nil {
 			return nil, err
 		}
 		report["engine_image"] = engine.ReleaseEngine
@@ -705,13 +717,11 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 	if err != nil {
 		return err
 	}
-	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation}
-	host, e := p.hostState(ctx)
+	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation,
+		DockerTarget: expected.DockerTarget, ActivationTarget: p.dockerTarget}
+	host, e := p.installHostState(ctx, installed)
 	if e != nil {
 		return e
-	}
-	if host.Registered && !installed && p.Mode != "systemd" {
-		return bad("Installation registration already exists.")
 	}
 	prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
 	if p.tx.switchRuntime == nil {
@@ -755,8 +765,11 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 	}
 	matched := false
 	if err = config.Update(p.data, func(s *config.Settings) {
-		if s.InstallID == expected.InstallID && s.Backend == prior.Backend && s.Generation == prior.Generation {
+		if s.InstallID == expected.InstallID && s.Backend == prior.Backend && s.Generation == prior.Generation && s.DockerTarget == prior.DockerTarget {
 			matched = true
+			if p.dockerTarget != "" {
+				s.DockerTarget = p.dockerTarget
+			}
 			s.Desired, s.Backend, s.Generation = true, expected.Backend, expected.Generation
 		}
 	}); err != nil {

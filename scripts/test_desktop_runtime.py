@@ -179,6 +179,40 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "traverse"):
                 bundle.verify_payload(payload, bundle.WIN, json.loads(lock.read_bytes())["files"])
 
+    def test_wsl_supplementary_group_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ref, path, records = fixture(root, bundle.WIN)
+            directory = tarfile.TarInfo("usr/local/share")
+            directory.type, directory.gid, directory.mode = tarfile.DIRTYPE, 27, 0o701
+            records += [("etc/group", b"sudo:x:27:alice,gateway\n"), (directory.name, directory)]
+            tar(path, records)
+            paths = {p.name: p for p in root.iterdir()}
+            with self.subTest(stage="assembly"), self.assertRaisesRegex(ValueError, "traverse"):
+                bundle.write_tar(root / "reject", paths, False)
+            directory.mode = 0o711
+            tar(path, records)
+            lock, expected = make_lock(root, bundle.WIN, ref)
+            bundle.assemble(lock, expected, bundle.WIN, ref, root / "out")
+            payload = root / "out/runtime.bin"
+            with tarfile.open(payload) as archive:
+                item = archive.getmember(directory.name)
+            item.mode = 0o701
+            with payload.open("r+b") as stream:
+                stream.seek(item.offset)
+                stream.write(item.tobuf())
+            with self.assertRaisesRegex(ValueError, "traverse"):
+                bundle.verify_payload(payload, bundle.WIN, json.loads(lock.read_bytes())["files"])
+            directory.mode = 0o710
+            tar(path, records)
+            bundle.write_tar(root / "group-only", paths, False)
+            directory.mode = 0o701
+            tar(path, records[:-2] + [("etc/group", b"extra:x:27:gateway2\n"), records[-1]])
+            bundle.write_tar(root / "other-only", paths, False)
+            tar(path, records[:-2] + [("etc/group", b"extra:x:bad:gateway\n"), records[-1]])
+            with self.assertRaisesRegex(ValueError, "Invalid guest group"):
+                bundle.write_tar(root / "malformed", paths, False)
+
     def test_signature_binding_and_desktop(self):
         for target in desktop.TARGETS:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:

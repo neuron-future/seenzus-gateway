@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -224,18 +225,64 @@ type installDocker struct{ bin, host string }
 
 // Resolve a mutable context only once. Local sockets need no per-context TLS
 // or SSH state. Other transports remain eligible for read-only checks only.
-func VerifyPersonalInstallEngine(ctx context.Context, root, selected string) error {
+func VerifyPersonalInstallEngine(ctx context.Context, root, selected string) (string, error) {
 	bin, err := DockerPath()
 	if err != nil {
-		return err
+		return "", err
 	}
+	target := localInstallDocker(ctx, bin)
+	err = target.verifyInstallEngine(ctx, root, selected, false, Retention{})
+	var missing *MissingImage
+	if errors.As(err, &missing) {
+		return target.identity(missing.daemon), err
+	}
+	if err != nil {
+		return "", err
+	}
+	// Cached installs also hand off to a separately launched daemon.
+	id := target.currentIdentity(ctx)
+	if id == "" {
+		return "", errDockerTarget
+	}
+	return id, nil
+}
+
+var errDockerTarget = errors.New("Cannot confirm the installed Docker endpoint and daemon. Restore the original local Docker context.")
+
+func localInstallDocker(ctx context.Context, bin string) installDocker {
 	target := installDocker{bin: bin}
 	raw, err := target.probe(ctx)("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 	host := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
 	if err == nil && localDockerHost(host) {
 		target.host = host
 	}
-	return target.verifyInstallEngine(ctx, root, selected, false, Retention{})
+	return target
+}
+
+// Settings can constrain the target but must never supply a socket address.
+func (d installDocker) identity(daemon string) string {
+	if d.host == "" || daemon == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(d.host+"\n"+daemon)))
+}
+
+func (d installDocker) currentIdentity(ctx context.Context) string {
+	if d.host == "" {
+		return ""
+	}
+	return d.identity(healthyDaemon(d.probe(ctx), runtime.GOARCH))
+}
+
+func boundDocker(ctx context.Context, bin, expected string) (installDocker, error) {
+	if expected == "" {
+		return installDocker{bin: bin}, nil
+	}
+	d := localInstallDocker(ctx, bin)
+	if d.currentIdentity(ctx) != expected {
+		return installDocker{}, errDockerTarget
+	}
+	return d, nil
 }
 
 func localDockerHost(host string) bool {

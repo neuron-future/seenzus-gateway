@@ -96,13 +96,23 @@ def check_wsl(archive, members, assembled=False):
     require(all(len(row) == 7 for row in users)
             and [(row[0], row[2], row[3]) for row in users if row[0] == b"gateway" or row[2] == b"1000"]
             == [(b"gateway", b"1000", b"1000")], "Expected gateway 1000:1000")
+    groups = {1000}
+    if "etc/group" in members:
+        for line in small(archive, members, "etc/group").splitlines():
+            if not line.strip() or line.lstrip().startswith(b"#"):
+                continue
+            fields = line.split(b":")
+            require(len(fields) == 4 and fields[2].isdigit() and int(fields[2]) < 2**32 - 1
+                    and b"\0" not in line, "Invalid guest group")
+            if b"gateway" in (member.strip() for member in fields[3].split(b",")):
+                groups.add(int(fields[2]))
     for name in WSL_DIRS:
         directory = members.get(name)
         if directory is None and not assembled:
             continue  # write_tar supplies root-owned 0755 directories.
         require(directory and directory.isdir(), f"Missing WSL directory: {name}")
         # POSIX checks only the applicable permission class, in this order.
-        search = 0o100 if directory.uid == 1000 else 0o010 if directory.gid == 1000 else 0o001
+        search = 0o100 if directory.uid == 1000 else 0o010 if directory.gid in groups else 0o001
         require(directory.mode & search, f"gateway cannot traverse {name}")
     for name in ("etc/subuid", "etc/subgid"):
         rows = [line.split(b":") for line in small(archive, members, name).splitlines()

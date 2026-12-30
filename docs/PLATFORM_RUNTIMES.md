@@ -77,7 +77,7 @@ Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 
 
 准备 WSL 输入时导出未压缩的 amd64 `rootfs.tar`，保留数字 UID/GID、普通文件模式、受控符号链接和 setuid 映射助手。预先展开硬链接，去除设备节点、运行中挂载和稀疏文件。归档不会携带扩展属性，依赖文件能力的底座不适用。确保 `gateway` 独占 UID 1000，主 GID 1000，有可写私有主目录及各不少于 65536 的 subuid、subgid 范围。核对 systemd、GNU find、coreutils、mount、Podman、存储与网络后端在来宾内可用。重打包后复查权限及上文的 WSL 挂载策略。
 
-组装和封包复查都会按 `gateway` 的 1000:1000 身份逐级检查 `/usr/local/share/seenzus-gateway/engine.oci.tar` 的父目录是否可遍历。输入中缺少的父目录由组装器以 root 所有、模式 `0755` 补齐。已有目录权限不足时，须修正上游底座并重新核准摘要。
+组装和封包复查都会按 `gateway` 的 1000:1000 身份和来宾 `/etc/group` 中的补充组，逐级检查 `/usr/local/share/seenzus-gateway/engine.oci.tar` 的父目录是否可遍历。命中所属组时按组执行位判断，即使其他用户有执行权限也不能替代。输入中缺少的父目录由组装器以 root 所有、模式 `0755` 补齐。已有目录权限不足时，须修正上游底座并重新核准摘要。
 
 组装器将核准的引擎归档、目标 manifest、软件包清单和告知放在 Mac 的 `share/seenzus-gateway/` 或 WSL 来宾的 `/usr/local/share/seenzus-gateway/`。引擎缺失时，Mac 用受管 Lima shell 的标准输入送入 [Podman load](https://docs.podman.io/en/latest/markdown/podman-load.1.html)，WSL 由 gateway 用户校验并在来宾内读取同一归档。两端都要求导入后按原始索引摘要检索成功，平台、RepoDigests 和入口完全匹配。若目标 Podman 仅保留单平台摘要、找不到原引用或导入失败，验收不通过。不可改用临时标签。分发前须在两端以空镜像库、断网方式实测导入和重启复用，验证磁盘容量、临时空间、系统功能及本机 doctor。
 

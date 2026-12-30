@@ -33,9 +33,13 @@ func init() {
 	old := "sha256:" + strings.Repeat("b", 64)
 	marker := os.Getenv("GATEWAY_PULL_MARKER")
 	_, statErr := os.Stat(marker)
+	firstBoot := os.Getenv("GATEWAY_FIXTURE_BOOT")
+	other := os.Getenv("DOCKER_HOST") != fixtureEndpoint()
 	if marker != "" && args[0] == "context" && args[1] == "inspect" {
 		if os.Getenv("GATEWAY_PULL_RESULT") == "remote" {
 			fmt.Println("ssh://other")
+		} else if firstBoot == "switched" {
+			fmt.Println(fixtureEndpoint() + "-other")
 		} else {
 			fmt.Println(fixtureEndpoint())
 		}
@@ -67,6 +71,10 @@ func init() {
 			os.Exit(1)
 		}
 	case args[0] == "info" && marker != "":
+		if firstBoot == "replaced" || firstBoot == "switched" && other {
+			fmt.Println("aaaaaaaa-2222-3333-4444-555555555555 linux/" + runtime.GOARCH)
+			os.Exit(0)
+		}
 		fmt.Println("11111111-2222-3333-4444-555555555555 linux/" + runtime.GOARCH)
 	case args[0] == "image" && args[1] == "ls":
 		if args[len(args)-1] == "seenzus-gateway-engine:2026.12.1" {
@@ -160,6 +168,19 @@ func init() {
 			json.NewEncoder(os.Stdout).Encode(map[string]any{"services": map[string]any{"seenzus-gateway-engine": svc, "seenzus-gateway-init": svc}})
 		} else if slices.Contains(args, "config") {
 			fmt.Printf("{\"services\":{\"seenzus-gateway-engine\":{\"image\":%q,\"platform\":%q,\"pull_policy\":\"never\"}}}", pin, "linux/"+runtime.GOARCH)
+		} else if firstBoot != "" {
+			// Both daemons have the release image. Record actual writes, including
+			// the temporary container used to obtain the initial configuration.
+			for _, action := range []string{"run", "up"} {
+				if slices.Contains(args, action) {
+					if other || firstBoot == "replaced" {
+						action = "foreign"
+					}
+					if os.WriteFile(marker+"."+action, []byte("started"), 0600) != nil {
+						os.Exit(9)
+					}
+				}
+			}
 		} else if pin == old && !strings.Contains(strings.Join(args, " "), "--force-recreate --pull never seenzus-gateway-engine") {
 			os.Exit(9)
 		} else if !slices.Contains(args, "up") {
@@ -181,9 +202,12 @@ func TestConfirmedInstallPull(t *testing.T) {
 	defer func() { engine.ReleaseEngine = original }()
 	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
 	for _, name := range []string{"desktop", "cli", "failure", "mismatch", "still-missing", "tag", "denied", "preview", "no-consent", "conflict", "sandbox", "cached",
-		"switch", "remote", "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "occupied", "modified", "reinstall"} {
+		"switch", "remote", "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "occupied", "modified", "reinstall",
+		"registered", "boot", "switched", "replaced", "cached-switch"} {
 		t.Run(name, func(t *testing.T) {
 			p := sandbox(t)
+			root := p.Sandbox
+			inspect := p.installHostState // Keep registration queries inside the fixture.
 			fixtureDocker(t, p.Sandbox)
 			marker := filepath.Join(p.Sandbox, "pull")
 			t.Setenv("GATEWAY_PULL_MARKER", marker)
@@ -196,6 +220,14 @@ func TestConfirmedInstallPull(t *testing.T) {
 				p.Sandbox = "" // only call the image gate, never host installation
 			}
 			switch name {
+			case "registered":
+				writeFixture(t, filepath.Join(root, "registration"), "stopped")
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+			case "boot", "switched", "replaced", "cached-switch":
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+				if name == "cached-switch" {
+					t.Setenv("GATEWAY_TARGET_ERROR", "")
+				}
 			case "switch":
 				t.Setenv("DOCKER_CONTEXT", "mutable")
 				t.Setenv("DOCKER_HOST", "ssh://ignored")
@@ -252,7 +284,47 @@ func TestConfirmedInstallPull(t *testing.T) {
 			case "no-consent":
 				p.Yes = false
 			}
-			err := p.verifyDocker(t.Context(), engine.Retention{})
+			err := p.verifyDocker(t.Context(), engine.Retention{}, inspect)
+			if name == "registered" {
+				absent(t, marker)
+				if err == nil || !strings.Contains(err.Error(), "registration already exists") {
+					t.Fatalf("expected registration conflict, got %v", err)
+				}
+				return
+			}
+			if name == "boot" || name == "switched" || name == "replaced" || name == "cached-switch" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Sandbox, p.NoHosts = root, true
+				if err := p.install(t.Context(), receipt{}, false, map[string]any{}); err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(p.data, "deploy")
+				if err := deploy.Materialize(dir); err != nil {
+					t.Fatal(err)
+				}
+				if name == "cached-switch" {
+					absent(t, marker)
+					name = "switched"
+				} else {
+					readFixture(t, marker)
+				}
+				t.Setenv("GATEWAY_FIXTURE_BOOT", name)
+				t.Setenv("DOCKER_HOST", fixtureEndpoint()+"-other")
+				err := engine.New(p.data, dir, 2, 3).Up(t.Context())
+				absent(t, marker+".foreign")
+				if name == "boot" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					readFixture(t, marker+".run")
+					readFixture(t, marker+".up")
+				} else if err == nil {
+					t.Fatal("accepted a changed Docker target")
+				}
+				return
+			}
 			if name == "switch" {
 				absent(t, marker+".other")
 				absent(t, marker+".unbound")
