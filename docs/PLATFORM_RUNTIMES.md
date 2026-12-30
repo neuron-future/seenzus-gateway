@@ -18,6 +18,7 @@
 | --- | --- |
 | `engine.ReleaseEngine` | 项目引擎仓库的完整 `@sha256:` 引用。镜像需含本版回环检查、发现模板、依赖和默认入口，并能在目标架构的 Podman 中按同一摘要复核 |
 | `engine.ReleaseRuntime` | 本平台运行包的 SHA-256，64 位小写十六进制。Docker ZIP 留空 |
+| `engine.ReleaseEngineArchive` | 仅签名桌面运行包使用，值为包内原始双架构 OCI tar 的 SHA-256。非空时缺镜像只允许校验后本地导入 |
 | `installer.ReleaseRuntimeSize` | 运行包精确字节数，十进制 |
 | `installer.ReleaseRuntimeURL` | 一个或多个固定 HTTPS 下载地址，以逗号分隔，按顺序尝试，禁止携带凭据或重定向 |
 
@@ -59,6 +60,26 @@ systemd=true
 **不支持预先导出固定盘或额外用户共享的聚合 virtiofs。** 发行版的 `[automount] enabled=false` 无法限制宿主预导出。即使只绑定了引擎目录，聚合根仍可暴露其他数据。发现额外导出或无法核实聚合范围时，启动检查返回 `runtime_wsl_aggregate_unsupported`，认证状态的 `runtime.diagnostic` 说明原因。不会自动放宽隔离、改用整盘挂载或修改宿主配置。
 
 Windows 首次启用 WSL 时由系统请求 UAC 授权，只执行系统的 WSL 安装命令，原生 CLI 包使用当前用户 RunOnce 续装。[图形桌面包](DESKTOP_INSTALLER.md) 复用同一原生后端，改由图形入口管理带归属校验的当前用户 Run 项。若返回 `runtime_restart_required`（退出码 4），请重启 Windows 并用同一账户登录。续装保留原来的打开 Web 选项。不会自动重启、修改全局网络模式或关闭其他发行版。
+
+## 桌面原生包的外部输入
+
+[离线组装步骤](DESKTOP_INSTALLER.md#组装自带引擎的原生运行包)以经过独立审核的系统盘或根文件系统为起点。构建记录需包含上游锁定版本、原始下载地址、签名验证记录、校验和、补丁与构建参数、依赖及许可证清单。每次更换上游输入须重新审核。禁止把在用机器的根文件系统、用户密钥、历史记录、设备身份或容器缓存直接打包。
+
+| 输入 | 来源和再分发要求 |
+| --- | --- |
+| [Lima](https://github.com/lima-vm/lima) | 取[官方发行包](https://github.com/lima-vm/lima/releases)匹配架构的版本，验证发布者证据和完整摘要。主项目 Apache-2.0，保留许可证、归属声明和所附第三方告知。核对来宾代理与 limactl 同版 |
+| [Podman](https://github.com/podman-container-tools/podman) | 主项目 Apache-2.0。核对上游受信发行版或系统包仓库签名、包索引和二进制摘要。逐项核对 conmon、OCI 执行器、uidmap、存储和网络组件的许可证与源码义务 |
+| [Ubuntu 云镜像](https://cloud-images.ubuntu.com/)或 rootfs | 遵循[官方镜像验签流程](https://documentation.ubuntu.com/security/software-integrity/image-verification/)，以独立可信的发行密钥核对 SHA256SUMS.gpg，再核对原始镜像摘要。逐包保存版权、许可证、对应源码或有效提供方式。修改后分发须另核对 [Canonical 商标和再分发条款](https://canonical.com/legal/intellectual-property-policy) |
+
+`notices.txt` 须汇总实际分发内容的许可文本、归属、修改说明和源码获取方式。签名清单构建会将同一文件作为 `RUNTIME_NOTICES.txt` 放入 ZIP 根目录并列入校验清单。组装器校验文件非空、UTF-8 与批准摘要，许可范围及告知是否完整由发行审核负责。此处未引入第三方二进制或任何签名权限。
+
+准备 VZ 输入时使用能由 Lima 引导的 arm64 磁盘，预置来宾登录用户的 rootless Podman、iproute2、映射工具和依赖。先独立引导同一摘要的副本，核对系统架构、Podman 版本、rootless 状态和命令路径。磁盘对组装器是不透明的。将解压后的 Lima 树按原层级制作成未压缩的 `lima.tar`，仅含 `bin/`、`lib/`、`share/` 下的目录和普通文件。须含 arm64 Mach-O `bin/limactl` 和 `share/lima/lima-guestagent.Linux-aarch64` 或其压缩文件。不要附加顶层目录。
+
+准备 WSL 输入时导出未压缩的 amd64 `rootfs.tar`，保留数字 UID/GID、普通文件模式、受控符号链接和 setuid 映射助手。预先展开硬链接，去除设备节点、运行中挂载和稀疏文件。归档不会携带扩展属性，依赖文件能力的底座不适用。确保 `gateway` 独占 UID 1000，主 GID 1000，有可写私有主目录及各不少于 65536 的 subuid、subgid 范围。核对 systemd、GNU find、coreutils、mount、Podman、存储与网络后端在来宾内可用。重打包后复查权限及上文的 WSL 挂载策略。
+
+组装和封包复查都会按 `gateway` 的 1000:1000 身份和来宾 `/etc/group` 中的补充组，逐级检查 `/usr/local/share/seenzus-gateway/engine.oci.tar` 的父目录是否可遍历。命中所属组时按组执行位判断，即使其他用户有执行权限也不能替代。输入中缺少的父目录由组装器以 root 所有、模式 `0755` 补齐。已有目录权限不足时，须修正上游底座并重新核准摘要。
+
+组装器将核准的引擎归档、目标 manifest、软件包清单和告知放在 Mac 的 `share/seenzus-gateway/` 或 WSL 来宾的 `/usr/local/share/seenzus-gateway/`。引擎缺失时，Mac 用受管 Lima shell 的标准输入送入 [Podman load](https://docs.podman.io/en/latest/markdown/podman-load.1.html)，WSL 由 gateway 用户校验并在来宾内读取同一归档。两端都要求导入后按原始索引摘要检索成功，平台、RepoDigests 和入口完全匹配。若目标 Podman 仅保留单平台摘要、找不到原引用或导入失败，验收不通过。不可改用临时标签。分发前须在两端以空镜像库、断网方式实测导入和重启复用，验证磁盘容量、临时空间、系统功能及本机 doctor。
 
 ## 诊断与验收
 

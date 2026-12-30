@@ -23,6 +23,7 @@ import (
 
 type Client struct {
 	Root, Deploy           string
+	InstallDockerTarget    string // Installer snapshot and rollback, before settings have been committed.
 	EnginePort, BrokerPort int
 	base                   string
 	http                   *http.Client

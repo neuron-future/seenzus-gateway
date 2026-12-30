@@ -76,15 +76,25 @@ func install(ctx context.Context, opts installer.Options, prompt string, show di
 	if !opts.ResumeOnly {
 		if engine.ReleaseRuntime == "" {
 			prompt += "\n此兼容包使用已有运行环境。首次安装需先启动 Docker 和 Compose。"
+			if engine.ReleaseEngine != "" {
+				prompt += "\n确认后，如缺少引擎，将用当前 Docker 配置联网拉取并校验 linux/" + runtime.GOARCH + " 镜像：\n" + engine.ReleaseEngine
+			}
 		}
 		if !show(intro+"\n\n"+prompt+"\n\n继续安装吗？", true) {
 			return 0
 		}
 	}
 	report, err := run(ctx, opts, true)
+	var pull *engine.InstallPullError
 	switch {
 	case err == nil:
 		return 0
+	case errors.As(err, &pull):
+		message := "固定引擎下载失败，请检查 Docker 和 GHCR 网络连接。"
+		if pull.Verification {
+			message = "引擎校验失败，请核对 Docker 上下文、镜像摘要、平台和 Compose 配置。请保留已有镜像。"
+		}
+		show(message+"\n请在原 Docker 上下文手动执行以下命令，再打开同一安装包。\n"+pull.Command, false)
 	case errors.Is(err, errConflict):
 		if !opts.ResumeOnly {
 			show("另一个安装或登录续装项正在使用此目录。请先完成原安装。", false)

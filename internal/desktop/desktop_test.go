@@ -14,6 +14,31 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/installer"
 )
 
+func TestDesktopPullConsentAndAdvice(t *testing.T) {
+	old := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = old }()
+	engine.ReleaseEngine = config.EngineRepository + "@sha256:" + strings.Repeat("d", 64)
+	approved, ran := false, false
+	command := "docker pull --platform linux/amd64 " + engine.ReleaseEngine
+	show := func(message string, confirm bool) bool {
+		if !strings.Contains(message, engine.ReleaseEngine) || !confirm && !strings.Contains(message, command) {
+			t.Fatal(message)
+		}
+		return approved
+	}
+	run := func(context.Context, installer.Options, bool) (any, error) {
+		ran = true
+		return nil, &engine.InstallPullError{Command: command}
+	}
+	if install(t.Context(), installer.Options{}, "", show, run) != 0 || ran {
+		t.Fatal("pull before consent")
+	}
+	approved = true
+	if install(t.Context(), installer.Options{}, "", show, run) != 1 || !ran {
+		t.Fatal("missing pull failure")
+	}
+}
+
 func TestDesktopManifest(t *testing.T) {
 	dir := t.TempDir()
 	old, pin, size, urls := engine.ReleaseRuntime, engine.ReleaseEngine, installer.ReleaseRuntimeSize, installer.ReleaseRuntimeURL

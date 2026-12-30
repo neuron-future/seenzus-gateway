@@ -57,6 +57,7 @@ type plan struct {
 	Options
 	tx                                  *transaction
 	backend                             string
+	dockerTarget                        string
 	binary, data, unit, launcher, state string
 	sid, wscript                        string
 }
@@ -220,6 +221,60 @@ func priorPackage(dir, sha string) (string, error) {
 		return "", bad("Provide the verified current signed ZIP directory matching this installation before removal.")
 	}
 	return pin, nil
+}
+
+func (p *plan) verifyDocker(ctx context.Context, prior engine.Retention, inspect func(context.Context, bool) (hostState, error)) error {
+	selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
+	machine := p.Mode == "service" || p.Scope == "system"
+	personal := !machine && p.Sandbox == "" && !p.ResumeOnly && engine.ReleaseRuntime == "" &&
+		prior == (engine.Retention{}) && !deploy.LegacyFull(filepath.Join(p.data, "deploy"))
+	if (p.Gateway != nil || personal) && selected == "" {
+		selected = engine.ReleaseEngine
+	}
+	if !personal || !p.Yes || p.DryRun || p.Uninstall {
+		return engine.VerifyInstallEngine(ctx, p.data, selected, machine, prior)
+	}
+	target, err := engine.VerifyPersonalInstallEngine(ctx, p.data, selected)
+	if err == nil {
+		p.dockerTarget = target
+		return nil
+	}
+	var missing *engine.MissingImage
+	if !errors.As(err, &missing) {
+		return err
+	}
+	// Under the install lock, reject local conflicts before changing the
+	// daemon. Run repeats these checks before publishing any files.
+	if updater.HasPending(p.data) {
+		return bad("Complete the pending update before downloading the engine.")
+	}
+	old, installed, err := p.load()
+	if err != nil {
+		return err
+	}
+	r, _, err := p.installFiles(old, installed)
+	if err != nil {
+		return err
+	}
+	if installed {
+		if r.InitializingID == "" {
+			cfg, e := config.Load(p.data)
+			if e != nil || cfg.Backend != p.backend {
+				return bad("Restore the installed gateway configuration.")
+			}
+		}
+		if err = p.verifyFiles(old); err != nil {
+			return err
+		}
+	}
+	if _, err = inspect(ctx, installed); err != nil {
+		return err
+	}
+	if err = missing.PullForInstall(ctx, p.data); err != nil {
+		return err
+	}
+	p.dockerTarget = target
+	return nil
 }
 
 func Run(ctx context.Context, opts Options) (any, error) {
@@ -416,13 +471,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 				}
 			}
 		}
-		selected := os.Getenv("SEENZUS_GATEWAY_INSTALL_ENGINE")
-		// Finder and Explorer launch the signed-in user's package directly,
-		// without the CLI wrapper that normally supplies the selected image.
-		if p.Gateway != nil && selected == "" {
-			selected = engine.ReleaseEngine
-		}
-		if err := engine.VerifyInstallEngine(ctx, p.data, selected, p.Mode == "service" || p.Scope == "system", prior); err != nil {
+		if err := p.verifyDocker(ctx, prior, p.installHostState); err != nil {
 			return nil, err
 		}
 		report["engine_image"] = engine.ReleaseEngine
@@ -542,8 +591,7 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 	if p.Gateway != nil && installed && (old.SHA256 != p.Gateway.SHA256 || old.Deactivated) {
 		return bad("Use the original gateway package or the supported update path.")
 	}
-	// A compatibility package does not provision an engine. Check its
-	// existing runtime before reserving a new identity or changing files.
+	// Check the compatibility package's host runtime before reserving an identity.
 	if p.Gateway != nil && p.Distribution == nil {
 		cfg, err := config.Load(p.data)
 		if errors.Is(err, os.ErrNotExist) {
@@ -568,22 +616,22 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 	})
 }
 
-func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, report map[string]any) error {
+func (p plan) installFiles(old receipt, installed bool) (receipt, []byte, error) {
 	var binary []byte
 	var err error
 	if g := p.Gateway; g != nil {
 		binary = g.Bytes
 		if digest(binary) != g.SHA256 {
-			return ErrIntegrity
+			return receipt{}, nil, ErrIntegrity
 		}
 	} else {
 		source, e := os.Executable()
 		if e != nil {
-			return e
+			return receipt{}, nil, e
 		}
 		binary, err = os.ReadFile(source)
 		if err != nil {
-			return err
+			return receipt{}, nil, err
 		}
 	}
 	r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest(binary), AddedPath: old.AddedPath, PathWasMissing: old.PathWasMissing, Hosts: old.Hosts}
@@ -594,10 +642,10 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		}
 	}
 	if installed && old.SHA256 != r.SHA256 {
-		return bad("Uninstall the previous binary without --purge-data before installing another version.")
+		return receipt{}, nil, bad("Uninstall the previous binary without --purge-data before installing another version.")
 	}
 	if old.Deactivated {
-		return bad("Finish the previous uninstall before reinstalling.")
+		return receipt{}, nil, bad("Finish the previous uninstall before reinstalling.")
 	}
 	if p.launcher != "" {
 		r.LauncherSHA256 = digest([]byte(launcherScript))
@@ -611,10 +659,26 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		for _, path := range []string{p.binary, p.launcher, p.unit} {
 			if path != "" {
 				if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
-					return bad("Installation target is already occupied: " + path)
+					return receipt{}, nil, bad("Installation target is already occupied: " + path)
 				}
 			}
 		}
+	} else if old.Installing {
+		if old.Backend != p.backend || old.UnitSHA256 != r.UnitSHA256 || old.LauncherSHA256 != r.LauncherSHA256 || old.InstalledEngine != r.InstalledEngine || old.RollbackImage != r.RollbackImage {
+			return receipt{}, nil, bad("Resume using the original installer and runtime.")
+		}
+		r.Installing = true
+		r.InitializingID, r.Backend = old.InitializingID, old.Backend
+	}
+	return r, binary, nil
+}
+
+func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, report map[string]any) error {
+	r, binary, err := p.installFiles(old, installed)
+	if err != nil {
+		return err
+	}
+	if !installed {
 		r.Installing = true
 		r.Backend = p.backend
 		if _, e := config.Load(p.data); errors.Is(e, os.ErrNotExist) {
@@ -626,12 +690,6 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		if err = p.replace("receipt", intent, 0600, ""); err != nil {
 			return err
 		}
-	} else if old.Installing {
-		if old.Backend != p.backend || old.UnitSHA256 != r.UnitSHA256 || old.LauncherSHA256 != r.LauncherSHA256 || old.InstalledEngine != r.InstalledEngine || old.RollbackImage != r.RollbackImage {
-			return bad("Resume using the original installer and runtime.")
-		}
-		r.Installing = true
-		r.InitializingID, r.Backend = old.InitializingID, old.Backend
 	}
 	if err = p.replace("binary", binary, 0755, old.SHA256); err != nil {
 		return err
@@ -659,13 +717,11 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 	if err != nil {
 		return err
 	}
-	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation}
-	host, e := p.hostState(ctx)
+	prior := hostState{Desired: expected.Desired, Backend: expected.Backend, Generation: expected.Generation,
+		DockerTarget: expected.DockerTarget, ActivationTarget: p.dockerTarget}
+	host, e := p.installHostState(ctx, installed)
 	if e != nil {
 		return e
-	}
-	if host.Registered && !installed && p.Mode != "systemd" {
-		return bad("Installation registration already exists.")
 	}
 	prior.Registered, prior.Running, prior.Enabled = host.Registered, host.Running, host.Enabled
 	if p.tx.switchRuntime == nil {
@@ -709,8 +765,11 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 	}
 	matched := false
 	if err = config.Update(p.data, func(s *config.Settings) {
-		if s.InstallID == expected.InstallID && s.Backend == prior.Backend && s.Generation == prior.Generation {
+		if s.InstallID == expected.InstallID && s.Backend == prior.Backend && s.Generation == prior.Generation && s.DockerTarget == prior.DockerTarget {
 			matched = true
+			if p.dockerTarget != "" {
+				s.DockerTarget = p.dockerTarget
+			}
 			s.Desired, s.Backend, s.Generation = true, expected.Backend, expected.Generation
 		}
 	}); err != nil {

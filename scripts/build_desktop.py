@@ -12,6 +12,7 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import check_compliance as policy
+import desktop_runtime
 import platform_runtimes
 from release import add_file
 
@@ -34,10 +35,12 @@ def engine_image(version, supplied):
     return ref
 
 
-def check_programs(data, gateway, raw, ref, entry=None):
+def check_programs(data, gateway, raw, ref, entry=None, archive=None):
     before, embedded, after = data.partition(gateway)
     policy.require(embedded and raw in data, "Missing or modified gateway or manifest")
     pins = [ref]
+    if archive:
+        pins.append(archive)
     if entry:
         pins.extend([entry["sha256"], str(entry["bytes"])])
         if entry["sources"]:
@@ -97,7 +100,7 @@ def plist(version):
                                NSLocalNetworkUsageDescription="仅在你允许后访问本地网络以发现和连接设备。"))
 
 
-def compile_package(temp, target, spec, version, image=None):
+def compile_package(temp, target, spec, version, image=None, archive=None):
     system, arch = target.split("-")
     env = dict(os.environ, GOOS=system, GOARCH=arch, CGO_ENABLED="0", GOFLAGS="")
     ref = engine_image(version, image)
@@ -105,6 +108,9 @@ def compile_package(temp, target, spec, version, image=None):
     entry = runtime_entry(spec) if spec else None
     if entry:
         common += platform_runtimes.flags(entry)
+    if archive is not None:
+        policy.require(entry and spec["offline"] and desktop_runtime.digest(archive), "Invalid engine archive")
+        common += f" -X github.com/neuron-future/seenzus-gateway/internal/engine.ReleaseEngineArchive={archive}"
     flags = (f"{common} -buildid=seenzus-gateway-v{version}-{target} "
              f"-X github.com/neuron-future/seenzus-gateway/internal/config.BuildVersion={version}")
 
@@ -122,7 +128,7 @@ def compile_package(temp, target, spec, version, image=None):
     (temp / "main.go").write_bytes((policy.ROOT / "scripts/desktop/main.go.in").read_bytes())
     build(temp / "main.go", temp / "setup", common + (" -H=windowsgui" if system == "windows" else ""))
     data = (temp / "setup").read_bytes()
-    check_programs(data, gateway, raw, ref, entry)
+    check_programs(data, gateway, raw, ref, entry, archive)
     if system == "windows":
         pe = int.from_bytes(data[60:64], "little")
         policy.require(data[:2] == b"MZ" and data[pe:pe+6] == b"PE\0\0\x64\x86"
@@ -132,7 +138,7 @@ def compile_package(temp, target, spec, version, image=None):
     return data
 
 
-def package(out, target, version, data, sidecar=None, pin=None):
+def package(out, target, version, data, sidecar=None, pin=None, notices=None):
     mac = target == "darwin-arm64"
     name = f"seenzus-gateway-{version}-{target}-setup"
     exe = MAC if mac else WIN
@@ -141,6 +147,8 @@ def package(out, target, version, data, sidecar=None, pin=None):
         files[APP + "Info.plist"] = plist(version)
     for legal in policy.LEGAL:
         files[legal] = (policy.ROOT / legal).read_bytes()
+    if notices is not None:
+        files["RUNTIME_NOTICES.txt"] = notices
     sums = {k: policy.sha(v) for k, v in files.items()}
     runtime = (APP + "Resources/" if mac else "") + "runtime.bin"
     if sidecar is not None:
@@ -185,15 +193,30 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--runtime", type=Path, help="Trusted single-target desktop runtime JSON")
     inputs.add_argument("--runtime-manifest", type=Path, help="Approved native release or target manifest")
+    inputs.add_argument("--runtime-bundle", type=Path, help="Signed desktop-runtime-v1 manifest")
+    parser.add_argument("--runtime-signature", type=Path, help="Detached 64-byte Ed25519 signature")
+    parser.add_argument("--runtime-public-key", help="Independently approved Ed25519 public key in hex")
     parser.add_argument("--runtime-manifest-sha256", help="Independently approved SHA-256 for that manifest")
     parser.add_argument("--offline", type=Path, help="Verified runtime file instead of HTTPS sources")
     args = parser.parse_args()
     version = policy.version()
     ref = engine_image(version, args.engine_image)
     sidecar = args.offline
-    if args.runtime_manifest or args.runtime:
+    archive = None
+    notices = None
+    if args.runtime_manifest or args.runtime or args.runtime_bundle:
         policy.require(args.engine_image, "Supply the approved --engine-image for the native runtime")
-    if args.runtime_manifest:
+    if not args.runtime_bundle:
+        policy.require(args.runtime_signature is None and args.runtime_public_key is None, "Missing --runtime-bundle")
+    if args.runtime_bundle:
+        policy.require(sidecar is not None, "Supply --offline runtime.bin for the signed bundle")
+        record = desktop_runtime.verify_bundle(args.runtime_bundle, args.runtime_manifest_sha256,
+                                               args.runtime_signature, args.runtime_public_key, args.target, ref)
+        archive = record["inputs"]["files"]["engine.oci.tar"]
+        spec = runtime_spec(dict(backend=BACKENDS[args.target], size=record["bytes"],
+                                 sha256=record["sha256"], sources=[]), sidecar, args.target, ref)
+        notices = desktop_runtime.verify_payload(sidecar, args.target, record["inputs"]["files"])
+    elif args.runtime_manifest:
         spec = manifest_spec(args.runtime_manifest, args.runtime_manifest_sha256, args.target, ref, sidecar)
     else:
         policy.require(args.runtime_manifest_sha256 is None, "Missing --runtime-manifest")
@@ -204,8 +227,8 @@ def main():
     work = policy.ROOT / "output"
     work.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work, prefix="desktop-build-") as tmp:
-        data = compile_package(Path(tmp), args.target, spec, version, ref)
-        path = package(args.out, args.target, version, data, sidecar, spec["sha256"] if sidecar else None)
+        data = compile_package(Path(tmp), args.target, spec, version, ref, archive)
+        path = package(args.out, args.target, version, data, sidecar, spec["sha256"] if sidecar else None, notices)
         print(path, file_sha(path), ref)
 
 

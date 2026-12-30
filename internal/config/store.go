@@ -35,6 +35,7 @@ type Settings struct {
 	InstallID    string         `json:"install_id"`
 	Update       UpdateSettings `json:"update"`
 	EngineImage  string         `json:"engine_image,omitempty"`
+	DockerTarget string         `json:"docker_target,omitempty"` // Digest of the approved local endpoint and daemon ID.
 	Language     string         `json:"language,omitempty"`
 	MachineName  string         `json:"machine_name,omitempty"`
 	// UI hint only. Both fresh and legacy roots require the same host approval.

@@ -16,6 +16,13 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func fixtureEndpoint() string {
+	if runtime.GOOS == "windows" {
+		return "npipe:////./pipe/dockerDesktopLinuxEngine"
+	}
+	return "unix:///tmp/fixture.sock"
+}
+
 // Link only the test executable as Docker, with no access to a daemon.
 func init() {
 	pin := os.Getenv("GATEWAY_FIXTURE_PIN")
@@ -24,7 +31,51 @@ func init() {
 	}
 	args := os.Args[1:]
 	old := "sha256:" + strings.Repeat("b", 64)
+	marker := os.Getenv("GATEWAY_PULL_MARKER")
+	_, statErr := os.Stat(marker)
+	firstBoot := os.Getenv("GATEWAY_FIXTURE_BOOT")
+	other := os.Getenv("DOCKER_HOST") != fixtureEndpoint()
+	if marker != "" && args[0] == "context" && args[1] == "inspect" {
+		if os.Getenv("GATEWAY_PULL_RESULT") == "remote" {
+			fmt.Println("ssh://other")
+		} else if firstBoot == "switched" {
+			fmt.Println(fixtureEndpoint() + "-other")
+		} else {
+			fmt.Println(fixtureEndpoint())
+		}
+		os.Exit(0)
+	}
+	if os.Getenv("GATEWAY_PULL_RESULT") == "switch" {
+		// Change the selected context just after the final pre-pull info.
+		checks, _ := os.ReadFile(marker + ".health")
+		if os.Getenv("DOCKER_CONTEXT") != "" || os.Getenv("DOCKER_HOST") != fixtureEndpoint() || os.Getenv("DOCKER_TLS_VERIFY") != "" {
+			if len(checks) >= 3 {
+				if args[0] == "pull" {
+					_ = os.WriteFile(marker+".other", []byte("pull"), 0600)
+				}
+				os.Exit(8)
+			}
+			_ = os.WriteFile(marker+".unbound", []byte(args[0]), 0600)
+		}
+		if args[0] == "info" && os.WriteFile(marker+".health", append(checks, 'x'), 0600) != nil {
+			os.Exit(9)
+		}
+	}
 	switch {
+	case args[0] == "pull" && marker != "":
+		if statErr == nil || os.WriteFile(marker, []byte(strings.Join(args, " ")), 0600) != nil {
+			os.Exit(9)
+		}
+		if os.Getenv("GATEWAY_PULL_RESULT") == "failure" {
+			fmt.Fprintln(os.Stderr, "PRIVATE")
+			os.Exit(1)
+		}
+	case args[0] == "info" && marker != "":
+		if firstBoot == "replaced" || firstBoot == "switched" && other {
+			fmt.Println("aaaaaaaa-2222-3333-4444-555555555555 linux/" + runtime.GOARCH)
+			os.Exit(0)
+		}
+		fmt.Println("11111111-2222-3333-4444-555555555555 linux/" + runtime.GOARCH)
 	case args[0] == "image" && args[1] == "ls":
 		if args[len(args)-1] == "seenzus-gateway-engine:2026.12.1" {
 			fmt.Println(old)
@@ -45,6 +96,15 @@ func init() {
 				info["RepoDigests"] = []string{pin}
 			}
 		case pin:
+			if marker != "" && statErr == nil {
+				switch os.Getenv("GATEWAY_PULL_RESULT") {
+				case "ok", "switch":
+					os.Setenv("GATEWAY_TARGET_ERROR", "")
+				case "mismatch":
+					info["RepoDigests"] = []string{pin + "b"}
+					os.Setenv("GATEWAY_TARGET_ERROR", "")
+				}
+			}
 			switch os.Getenv("GATEWAY_TARGET_ERROR") {
 			case "missing":
 				fmt.Fprintln(os.Stderr, "Error response from daemon: No such image: "+pin)
@@ -108,6 +168,19 @@ func init() {
 			json.NewEncoder(os.Stdout).Encode(map[string]any{"services": map[string]any{"seenzus-gateway-engine": svc, "seenzus-gateway-init": svc}})
 		} else if slices.Contains(args, "config") {
 			fmt.Printf("{\"services\":{\"seenzus-gateway-engine\":{\"image\":%q,\"platform\":%q,\"pull_policy\":\"never\"}}}", pin, "linux/"+runtime.GOARCH)
+		} else if firstBoot != "" {
+			// Both daemons have the release image. Record actual writes, including
+			// the temporary container used to obtain the initial configuration.
+			for _, action := range []string{"run", "up"} {
+				if slices.Contains(args, action) {
+					if other || firstBoot == "replaced" {
+						action = "foreign"
+					}
+					if os.WriteFile(marker+"."+action, []byte("started"), 0600) != nil {
+						os.Exit(9)
+					}
+				}
+			}
 		} else if pin == old && !strings.Contains(strings.Join(args, " "), "--force-recreate --pull never seenzus-gateway-engine") {
 			os.Exit(9)
 		} else if !slices.Contains(args, "up") {
@@ -120,6 +193,160 @@ func init() {
 }
 
 var privilegedDockerLookup bool
+
+func TestConfirmedInstallPull(t *testing.T) {
+	if privilegedDockerLookup {
+		t.Skip("system Docker lookup cannot be replaced by a fixture")
+	}
+	original := engine.ReleaseEngine
+	defer func() { engine.ReleaseEngine = original }()
+	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
+	for _, name := range []string{"desktop", "cli", "failure", "mismatch", "still-missing", "tag", "denied", "preview", "no-consent", "conflict", "sandbox", "cached",
+		"switch", "remote", "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "occupied", "modified", "reinstall",
+		"registered", "boot", "switched", "replaced", "cached-switch"} {
+		t.Run(name, func(t *testing.T) {
+			p := sandbox(t)
+			root := p.Sandbox
+			inspect := p.installHostState // Keep registration queries inside the fixture.
+			fixtureDocker(t, p.Sandbox)
+			marker := filepath.Join(p.Sandbox, "pull")
+			t.Setenv("GATEWAY_PULL_MARKER", marker)
+			t.Setenv("GATEWAY_TARGET_ERROR", "missing")
+			t.Setenv("GATEWAY_PULL_RESULT", name)
+			t.Setenv("GATEWAY_FIXTURE_PIN", pin)
+			t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", pin)
+			engine.ReleaseEngine = pin
+			if name != "sandbox" {
+				p.Sandbox = "" // only call the image gate, never host installation
+			}
+			switch name {
+			case "registered":
+				writeFixture(t, filepath.Join(root, "registration"), "stopped")
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+			case "boot", "switched", "replaced", "cached-switch":
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+				if name == "cached-switch" {
+					t.Setenv("GATEWAY_TARGET_ERROR", "")
+				}
+			case "switch":
+				t.Setenv("DOCKER_CONTEXT", "mutable")
+				t.Setenv("DOCKER_HOST", "ssh://ignored")
+				t.Setenv("DOCKER_TLS_VERIFY", "1")
+			case "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "modified", "reinstall":
+				if err := config.Init(p.data, config.Settings{Listen: "127.0.0.1:9831", EnginePort: 2, BrokerPort: 3, EngineImage: pin}); err != nil {
+					t.Fatal(err)
+				}
+				r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest([]byte("old")), Deactivated: name == "deactivated"}
+				if name != "cli-mismatch" {
+					p.Gateway = &EmbeddedGateway{Bytes: []byte("old"), SHA256: r.SHA256}
+				}
+				switch name {
+				case "pending":
+					if err := atomicFile(filepath.Join(p.data, "updates", "pending.json"), []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "bad-receipt":
+					r.Scope = "system"
+				case "wrong-package":
+					r.SHA256 = digest([]byte("different"))
+				case "reinstall", "modified":
+					if err := atomicFile(p.binary, []byte("old"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if name == "modified" {
+						writeFixture(t, p.binary, "changed")
+					}
+					t.Setenv("GATEWAY_PULL_RESULT", "ok")
+				}
+				data, _ := json.Marshal(r)
+				if err := atomicFile(p.state, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "occupied":
+				if err := atomicFile(p.binary, []byte("occupied"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "desktop", "cli":
+				if name == "desktop" {
+					p.Gateway = &EmbeddedGateway{Bytes: []byte("new"), SHA256: digest([]byte("new"))}
+				}
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", "")
+				t.Setenv("GATEWAY_PULL_RESULT", "ok")
+			case "tag":
+				engine.ReleaseEngine = config.EngineRepository + ":1.2.3"
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", engine.ReleaseEngine)
+			case "conflict":
+				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", pin[:len(pin)-1]+"b")
+			case "denied", "cached":
+				t.Setenv("GATEWAY_TARGET_ERROR", name)
+			case "preview":
+				p.DryRun = true
+			case "no-consent":
+				p.Yes = false
+			}
+			err := p.verifyDocker(t.Context(), engine.Retention{}, inspect)
+			if name == "registered" {
+				absent(t, marker)
+				if err == nil || !strings.Contains(err.Error(), "registration already exists") {
+					t.Fatalf("expected registration conflict, got %v", err)
+				}
+				return
+			}
+			if name == "boot" || name == "switched" || name == "replaced" || name == "cached-switch" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Sandbox, p.NoHosts = root, true
+				if err := p.install(t.Context(), receipt{}, false, map[string]any{}); err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(p.data, "deploy")
+				if err := deploy.Materialize(dir); err != nil {
+					t.Fatal(err)
+				}
+				if name == "cached-switch" {
+					absent(t, marker)
+					name = "switched"
+				} else {
+					readFixture(t, marker)
+				}
+				t.Setenv("GATEWAY_FIXTURE_BOOT", name)
+				t.Setenv("DOCKER_HOST", fixtureEndpoint()+"-other")
+				err := engine.New(p.data, dir, 2, 3).Up(t.Context())
+				absent(t, marker+".foreign")
+				if name == "boot" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					readFixture(t, marker+".run")
+					readFixture(t, marker+".up")
+				} else if err == nil {
+					t.Fatal("accepted a changed Docker target")
+				}
+				return
+			}
+			if name == "switch" {
+				absent(t, marker+".other")
+				absent(t, marker+".unbound")
+				if readFixture(t, marker+".health") != "xxxx" {
+					t.Fatal("missing daemon checks")
+				}
+			}
+			ok := name == "desktop" || name == "cli" || name == "cached" || name == "switch" || name == "reinstall"
+			if (err == nil) != ok {
+				t.Fatalf("expected success=%t, got %v", ok, err)
+			}
+			if ok && name != "cached" || name == "failure" || name == "mismatch" || name == "still-missing" {
+				command := "pull --platform linux/" + runtime.GOARCH + " " + pin
+				if readFixture(t, marker) != command || err != nil && (!strings.Contains(err.Error(), "docker "+command) || strings.Contains(err.Error(), "PRIVATE")) {
+					t.Fatal("unexpected command or diagnostic", err)
+				}
+			} else {
+				absent(t, marker)
+			}
+		})
+	}
+}
 
 func TestSignedPersonalRetainedRoot(t *testing.T) {
 	if privilegedDockerLookup {

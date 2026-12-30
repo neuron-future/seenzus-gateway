@@ -190,7 +190,15 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 		argv = append(argv, "-f", filepath.Join(c.Deploy, "compose.update.yml"))
 		image = settings.EngineImage
 	}
-	cmd, err := DockerCommand(ctx, bin, append(argv, args...)...)
+	expected := c.InstallDockerTarget
+	if expected == "" {
+		expected = settings.DockerTarget
+	}
+	docker, err := boundDocker(ctx, bin, expected)
+	if err != nil {
+		return "", err
+	}
+	cmd, err := docker.command(ctx, append(argv, args...)...)
 	if err != nil {
 		return "", err
 	}
@@ -210,7 +218,7 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 	}
 	if ReleaseEngine != "" || machine || imageID.MatchString(image) {
 		cmd.Env = append(cmd.Env, platformEnv())
-		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
+		if err := docker.verifyResolved(ctx, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
 			return "", err
 		}
 	}
@@ -222,6 +230,9 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 	cmd.Stdout = &stdout
 	// The Docker CLI and companion programs can echo configuration on failure.
 	cmd.Stderr = io.Discard
+	if expected != "" && docker.currentIdentity(ctx) != expected {
+		return "", errDockerTarget
+	}
 	if err = cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -296,7 +307,11 @@ func (c *Client) RunningServices(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd, err := DockerCommand(ctx, bin, "ps", "--filter", "label=com.docker.compose.project="+c.Project(), "--format", `{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}`)
+	docker, err := boundDocker(ctx, bin, c.InstallDockerTarget)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := docker.command(ctx, "ps", "--filter", "label=com.docker.compose.project="+c.Project(), "--format", `{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}`)
 	if err != nil {
 		return nil, err
 	}

@@ -681,6 +681,7 @@ func keepOperatorChoices(restored *config.Settings, current config.Settings) {
 	restored.Backend, restored.Generation, restored.Initializing, restored.DaemonInitID = current.Backend, current.Generation, false, ""
 	restored.OwnerSetup = current.OwnerSetup
 	restored.Update, restored.EngineImage = current.Update, current.EngineImage
+	restored.DockerTarget = current.DockerTarget
 	restored.OfferDeferred = current.OfferDeferred
 	if current.SeenzusTip != "" && restored.SeenzusTip != seenzus.TipDeclined {
 		restored.SeenzusTip = current.SeenzusTip

@@ -222,9 +222,9 @@ func TestDeferredIntegrationRemote(t *testing.T) {
 }
 
 func TestRestoreKeepsOperatorChoices(t *testing.T) {
-	restored := config.Settings{OfferDeferred: true, EngineImage: "from-backup", Language: "en"}
-	keepOperatorChoices(&restored, config.Settings{EngineImage: "current"})
-	if restored.OfferDeferred || restored.EngineImage != "current" || restored.Language != "en" {
+	restored := config.Settings{OfferDeferred: true, EngineImage: "from-backup", DockerTarget: "foreign", Language: "en"}
+	keepOperatorChoices(&restored, config.Settings{EngineImage: "current", DockerTarget: "local"})
+	if restored.OfferDeferred || restored.EngineImage != "current" || restored.DockerTarget != "local" || restored.Language != "en" {
 		t.Fatal("a backup changed the operator's choices", restored)
 	}
 }

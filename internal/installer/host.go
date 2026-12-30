@@ -15,18 +15,24 @@ import (
 // Snapshot before the first stop, registration or change to Desired. Runtime
 // restoration and host restoration must both be replayable after a crash.
 type hostState struct {
-	Registered, Running, Enabled bool
-	Desired                      bool
-	Backend, Generation          string
-	Engine                       *engine.RuntimeState `json:",omitempty"`
-	EnginePort, BrokerPort       int                  `json:",omitempty"`
+	Registered, Running, Enabled   bool
+	Desired                        bool
+	Backend, Generation            string
+	DockerTarget, ActivationTarget string               `json:",omitempty"`
+	Engine                         *engine.RuntimeState `json:",omitempty"`
+	EnginePort, BrokerPort         int                  `json:",omitempty"`
 }
 
 func (p plan) hostRuntime(cfg config.Settings) (engine.Runtime, error) {
 	if p.Sandbox != "" {
 		return p.sandboxRuntime, nil
 	}
-	return engine.ResolveRuntime(engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort), cfg.Backend)
+	client := engine.New(p.data, filepath.Join(p.data, "deploy"), cfg.EnginePort, cfg.BrokerPort)
+	client.InstallDockerTarget = p.dockerTarget
+	if client.InstallDockerTarget == "" {
+		client.InstallDockerTarget = cfg.DockerTarget
+	}
+	return engine.ResolveRuntime(client, cfg.Backend)
 }
 
 func (p plan) restoreEngine(ctx context.Context, id string, prior hostState) error {
@@ -45,6 +51,7 @@ func (p plan) restoreEngine(ctx context.Context, id string, prior hostState) err
 	if err != nil || cfg.InstallID != id || cfg.Backend != prior.Backend || cfg.Generation != prior.Generation || cfg.EnginePort != prior.EnginePort || cfg.BrokerPort != prior.BrokerPort {
 		return bad("Gateway changed before engine rollback.")
 	}
+	p.dockerTarget = prior.ActivationTarget
 	backend, err := p.hostRuntime(cfg)
 	if err != nil {
 		return err
@@ -64,6 +71,14 @@ func (p plan) hostState(ctx context.Context) (hostState, error) {
 		return hostState{Registered: true, Enabled: true, Running: string(b) == "running"}, e
 	}
 	return p.queryHost(ctx)
+}
+
+func (p plan) installHostState(ctx context.Context, installed bool) (hostState, error) {
+	host, err := p.hostState(ctx)
+	if err == nil && host.Registered && !installed && p.Mode != "systemd" {
+		return hostState{}, bad("Installation registration already exists.")
+	}
+	return host, err
 }
 
 func (p plan) startHost(ctx context.Context, installed bool) error {
@@ -113,6 +128,7 @@ func (p plan) restoreHost(ctx context.Context, id string, prior hostState, resto
 		if s.InstallID == id {
 			matched = true
 			s.Desired, s.Backend, s.Generation = prior.Desired, prior.Backend, prior.Generation
+			s.DockerTarget = prior.DockerTarget
 		}
 	}); err != nil {
 		return err
