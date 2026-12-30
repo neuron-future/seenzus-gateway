@@ -104,6 +104,9 @@ func (c *Catalog) Do(ctx context.Context, action string, args map[string]any) (a
 		case "米家", "小米", "mijia", "mi home", "mihome", "xiaomi home":
 			query = availability.XiaomiHome
 		}
+		if _, ok := community[query]; query == availability.XiaomiHome && !ok {
+			return nil, invalid("conflicting Xiaomi Home catalog entry")
+		}
 		hidden := availability.HiddenDomains(c.root)
 		for _, items := range []map[string]Integration{builtins(), community} {
 			for _, entry := range items {
@@ -238,7 +241,8 @@ func (c *Catalog) community() (map[string]Integration, error) {
 		if item.Domain == availability.XiaomiHome {
 			pin := xiaomiEntry()
 			if item.Repository != pin.Repository || item.Version != pin.Version || item.ArchiveSHA256 != pin.ArchiveSHA256 {
-				return nil, invalid("conflicting Xiaomi Home catalog entry")
+				// A legacy override disables only Xiaomi Home, not the rest of the catalog.
+				delete(items, item.Domain)
 			}
 			continue // Operator metadata must not replace the license or restrictions.
 		}
@@ -288,6 +292,9 @@ func (c *Catalog) install(ctx context.Context, community map[string]Integration,
 	entry, found := community[domain]
 	xiaomi := domain == availability.XiaomiHome
 	if xiaomi {
+		if !found {
+			return nil, invalid("conflicting Xiaomi Home catalog entry")
+		}
 		if args["dry_run"] != true && c.Activate == nil {
 			return nil, invalid("Xiaomi Home requires managed activation")
 		}

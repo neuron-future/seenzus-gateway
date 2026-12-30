@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/neuron-future/seenzus-gateway/internal/availability"
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
@@ -120,6 +121,11 @@ func readRecord(dir *os.Root, domain string) (Plan, error) {
 		return Plan{}, invalidPending
 	}
 	p.recordSHA = hashBytes(b)
+	// Present the current notice for a trial installation. The receipt and
+	// tree must still match the original bytes, including the trial notice.
+	if domain == availability.XiaomiHome && p.Installed && !p.DryRun && p.Notice == TrialNotice {
+		p.Notice = xiaomiNotice()
+	}
 	return p, nil
 }
 

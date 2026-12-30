@@ -82,13 +82,99 @@ func TestXiaomiCatalogCannotOverridePin(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(c.root, "catalog.json"), []byte(row), 0600); err != nil {
 			t.Fatal(err)
 		}
-		items, err := c.community()
+		raw, err := c.Do(t.Context(), "search", map[string]any{"query": "xiaomi_home"})
 		if pin.Domain == "" {
 			if err == nil {
 				t.Fatal("accepted conflicting pin", pin)
 			}
-		} else if err != nil || !items[pin.Domain].Noncommercial || items[pin.Domain].Name != pin.Name {
+			continue
+		}
+		items, _ := raw.([]Integration)
+		if err != nil || len(items) != 1 || !items[0].Noncommercial || items[0].Name != pin.Name {
 			t.Fatal("operator metadata replaced trusted entry", err)
 		}
+	}
+}
+
+func TestPublicXiaomiTrialRecord(t *testing.T) {
+	dir, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const license = "Synthetic license"
+	p := Plan{Integration: xiaomiEntry(), Commit: xiaomiCommit, DownloadSource: "github", Integrity: "catalog",
+		ConfigFlow: true, Installed: true, Notice: TrialNotice, LicenseURL: xiaomiLicenseURL,
+		LicenseText: license, LicenseSHA256: hashBytes([]byte(license))}
+	if err := dir.WriteFile(".seenzus-gateway-license", []byte(license), 0600); err != nil {
+		t.Fatal(err)
+	}
+	savePendingRecord(t, dir.Name(), p)
+	original, err := dir.ReadFile(provenance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readRecord(dir, p.Domain)
+	if err != nil || got.Notice != NoncommercialNotice || got.recordSHA != hashBytes(original) {
+		t.Fatal("expected standard notice with original trial receipt hash", err)
+	}
+	if checkXiaomiPlan(got) == nil {
+		t.Fatal("accepted an unpinned license")
+	}
+	p.Notice = "unknown"
+	savePendingRecord(t, dir.Name(), p)
+	got, err = readRecord(dir, p.Domain)
+	if err == nil && got.Notice != p.Notice {
+		t.Fatal("translated an unknown notice")
+	}
+}
+
+func TestLegacyXiaomiCatalogConflictIsScoped(t *testing.T) {
+	data := fixture(t, "", 0)
+	c := New(t.TempDir())
+	row := fmt.Sprintf(`{"integrations":[
+		{"domain":"xiaomi_home","repository":%q,"version":"HEAD"},
+		{"domain":"fixture_lamp","repository":%q,"version":%q,"archive_sha256":%q}
+	]}`, xiaomiRepository, fixtureRepo, fixtureSHA, hashBytes(data))
+	if err := os.WriteFile(filepath.Join(c.root, "catalog.json"), []byte(row), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"mqtt", "midea_auto_cloud", "fixture_lamp", ""} {
+		raw, err := c.Do(t.Context(), "search", map[string]any{"query": q})
+		if err != nil {
+			t.Fatalf("search %q: %v", q, err)
+		}
+		items := raw.([]Integration)
+		if len(items) == 0 || (q != "" && items[0].Domain != q) {
+			t.Fatal("missing unrelated integration", q)
+		}
+		for _, item := range items {
+			if item.Domain == "xiaomi_home" {
+				t.Fatal("listed a conflicting entry")
+			}
+		}
+	}
+	t.Setenv("SEENZUS_GATEWAY_COMMUNITY_SOURCES", "github")
+	c.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://codeload.github.com/example/fixture/zip/"+fixtureSHA {
+			t.Fatal("unexpected download", r.URL)
+		}
+		return response(200, data), nil
+	})
+	c.Activate = func(a Activation) error { return a.Verify(t.Context()) }
+	for _, args := range []map[string]any{
+		{"id": "xiaomi_home", "dry_run": true, "repository": xiaomiRepository, "ref": xiaomiCommit},
+		confirmPending(Plan{Integration: xiaomiEntry(), Commit: xiaomiCommit, LicenseSHA256: xiaomiLicense}),
+	} {
+		if _, err := c.Do(t.Context(), "install", args); err == nil {
+			t.Fatal("accepted conflicting Xiaomi entry")
+		}
+	}
+	raw, err := c.Do(t.Context(), "install", map[string]any{"domain": "fixture_lamp", "dry_run": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do(t.Context(), "install", confirmPending(raw.(Plan))); err != nil {
+		t.Fatal(err)
 	}
 }
