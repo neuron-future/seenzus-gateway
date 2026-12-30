@@ -163,13 +163,22 @@ func (id *localIdentity) certificate(now time.Time) (*tls.Certificate, error) {
 	defer id.mu.Unlock()
 	if !id.readOnly && needsRenewal(id.pair.Leaf, id.ca, now) && !now.Before(id.retry) {
 		// Don't turn repeated handshakes into repeated disk writes on failure.
-		id.retry = now.Add(time.Hour)
-		_ = id.load(now)
+		if id.load(now) != nil {
+			id.retry = now.Add(time.Hour)
+		} else {
+			id.retry = time.Time{}
+		}
 	}
-	if now.Before(id.pair.Leaf.NotBefore) || !now.Before(id.pair.Leaf.NotAfter) {
+	if !id.validAt(now) {
 		return nil, errLANIdentity
 	}
 	return id.pair, nil
+}
+
+// Call with mu held. Observing status must not trigger issuance.
+func (id *localIdentity) validAt(now time.Time) bool {
+	return !now.Before(id.pair.Leaf.NotBefore) && now.Before(id.pair.Leaf.NotAfter) &&
+		!now.Before(id.ca.NotBefore) && now.Before(id.ca.NotAfter)
 }
 
 func (id *localIdentity) serverIdentity() (string, *tls.Config, error) {
@@ -185,14 +194,26 @@ func (id *localIdentity) serverIdentity() (string, *tls.Config, error) {
 type lanTrust struct {
 	CA, Leaf string
 	DER      []byte
+	Valid    bool
+	Renewal  string
 }
 
 func (id *localIdentity) trust() lanTrust {
 	id.mu.Lock()
 	defer id.mu.Unlock()
-	return lanTrust{
-		CA:   fmt.Sprintf("%X", sha256.Sum256(id.ca.Raw)),
-		Leaf: fmt.Sprintf("%X", sha256.Sum256(id.pair.Leaf.Raw)),
-		DER:  bytes.Clone(id.ca.Raw),
+	now := time.Now()
+	trust := lanTrust{
+		CA:    fmt.Sprintf("%X", sha256.Sum256(id.ca.Raw)),
+		Leaf:  fmt.Sprintf("%X", sha256.Sum256(id.pair.Leaf.Raw)),
+		DER:   bytes.Clone(id.ca.Raw),
+		Valid: id.validAt(now),
 	}
+	if needsRenewal(id.pair.Leaf, id.ca, now) {
+		if id.readOnly {
+			trust.Renewal = "read_only"
+		} else if !id.retry.IsZero() {
+			trust.Renewal = "failed"
+		}
+	}
+	return trust
 }

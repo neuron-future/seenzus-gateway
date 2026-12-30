@@ -15,10 +15,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ValidateSystemData gates both system installation and every daemon start,
-// before recovery, setup, or evaluation of any existing Compose templates.
+// Install, uninstall and restore retain full tree validation.
 func ValidateSystemData(root string) error {
 	return validateSystemData(root, validateSystemTree)
+}
+
+// Only control startup and host owner recovery can run without the optional
+// signing store. Its permissions, links and mounts are checked before use.
+func ValidateControlData(root string) error {
+	return validateSystemData(root, func(abs string) error {
+		return restoreView{controlOnly: true}.validate(abs, filepath.WalkDir)
+	})
+}
+
+func lanMountSafe(root string) bool {
+	if filepath.Clean(root) != "/var/lib/seenzus-gateway" || ExternalEngine(root) {
+		return true
+	}
+	return mountguard.Check(root, lanIdentityDir) == nil
 }
 
 // ValidateSystemInstall is only for the first system install under the
@@ -177,6 +191,7 @@ func validateSystemTreeWith(root string, walk func(string, fs.WalkDirFunc) error
 }
 
 type restoreView struct {
+	controlOnly  bool
 	firstInstall bool
 	stage        string
 	managed      []string
@@ -209,6 +224,12 @@ func (v restoreView) inspectSystemTree(root string, walk func(string, fs.WalkDir
 		rel, e := filepath.Rel(root, path)
 		if e != nil {
 			return e
+		}
+		if v.controlOnly && rel == lanIdentityDir {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		dataRoot := root
 		if v.stage != "" {
@@ -325,7 +346,7 @@ func validateOfflineInstall(root string, info fs.FileInfo, entries []fs.DirEntry
 			continue
 		}
 		lan, err := ParseLANPolicy(data)
-		if err != nil {
+		if err != nil || lan.Certificate != "" && lan.Certificate == lan.Key {
 			return invalid
 		}
 		if lan.Certificate == "" {

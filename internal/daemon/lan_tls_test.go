@@ -225,9 +225,84 @@ func TestLANAutoExternalPriority(t *testing.T) {
 	if _, err = os.Stat(filepath.Join(s.root, "lan-tls")); !os.IsNotExist(err) {
 		t.Fatal("generated identity for external policy")
 	}
+	// An unusable optional store cannot disable control, owner recovery,
+	// or an independent legacy combined PEM.
+	if err := os.WriteFile(filepath.Join(s.root, "lan-tls"), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.lanListener() != nil || s.dashboardInfo()["lan"] != "disabled" {
+		t.Fatal("unexpected LAN exposure")
+	}
+	if err := os.WriteFile(filepath.Join(s.root, "web-lan.json"), []byte(`{"listen":"192.168.1.101:9792"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.lanListener() != nil || s.dashboardInfo()["lan"] != "invalid_identity" {
+		t.Fatal("unsafe automatic identity")
+	}
+	r := entryReq(localOrigin, "/api/v1/health", nil, false)
+	r.Method = "GET"
+	if entryResponse(s, r).Code != 200 {
+		t.Fatal("loopback recovery unavailable")
+	}
+	if _, err := config.IssueOwnerCode(s.root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cert, append(c, k...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = json.Marshal(map[string]string{"Listen": testLAN, "Certificate": cert, "Key": cert})
+	p, err = config.ParseLANPolicy(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ext, err := s.lanProvider(p).serverIdentity(); err != nil || !ext.Certificates[0].Leaf.Equal(external.pair.Leaf) {
+		t.Fatal("legacy PEM unavailable")
+	}
 	for _, extra := range []string{`,"certificate":""`, `,"key":null`, `,"certificate":"","key":""`, `,"listen":"192.168.1.102:443"`, `,"extra":1`} {
 		if _, err = config.ParseLANPolicy([]byte(`{"listen":"192.168.1.101:9792"` + extra + "}")); err == nil {
 			t.Fatal("accepted malformed policy")
+		}
+	}
+}
+
+func TestLANExpiredStatus(t *testing.T) {
+	for _, readonly := range []bool{false, true} {
+		s, _ := entryFixture(t)
+		s.lanState, s.lanOrigin = "ready", siteA
+		id := &localIdentity{root: s.root, listen: testLAN}
+		s.lanTLS = id
+		now := time.Now()
+		if err := id.load(now.Add(-89 * 24 * time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		id.readOnly = readonly
+		if !readonly {
+			if err := os.Rename(filepath.Join(s.root, "lan-tls", "identity.json"), filepath.Join(s.root, "saved")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := id.certificate(now); err != nil {
+			t.Fatal("valid certificate lost", err)
+		}
+		want := "failed"
+		if readonly {
+			want = "read_only"
+		}
+		if status := s.dashboardInfo(); status["lan"] != "ready" || status["lan_renewal"] != want {
+			t.Error("blocked renewal not reported")
+		}
+		id.pair.Leaf.NotAfter = now.Add(-time.Second)
+		if _, err := id.certificate(now); err == nil {
+			t.Fatal("expired handshake")
+		}
+		status := s.dashboardInfo()
+		if status["lan"] != "invalid_identity" || status["lan_url"] != "" || status["lan_leaf_sha256"] != "" || status["lan_ca_url"] != "" {
+			t.Error("stale identity still advertised")
+		}
+		r := entryReq(localOrigin, "/lan-trust", nil, false)
+		r.Method = "GET"
+		if entryResponse(s, r).Code == 200 {
+			t.Error("expired trust page still published")
 		}
 	}
 }
@@ -298,6 +373,31 @@ func TestLANAutoTrustBoundary(t *testing.T) {
 	if out.Code != 404 {
 		t.Fatal("LAN trust bypass")
 	}
+	policy := filepath.Join(s.root, "web-lan.json")
+	if _, err := LocalLANCA(s.root); err == nil {
+		t.Fatal("exported disabled CA")
+	}
+	if err := os.WriteFile(policy, []byte(`{"listen":"192.168.1.101:9792"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(s.root, "lan-tls", "identity.json")
+	before := lanFile(t, record)
+	s.publicURL = "https://proxy.invalid"
+	if entryResponse(s, get(download)).Code != 404 || s.dashboardInfo()["lan_ca_url"] != "" {
+		t.Fatal("proxy enabled HTTP access")
+	}
+	der, err := LocalLANCA(s.root)
+	if err != nil || !bytes.Equal(der, ca.Raw) || !bytes.Equal(before, lanFile(t, record)) {
+		t.Fatal("read-only public CA export")
+	}
+	external, _ := json.Marshal(map[string]string{"listen": testLAN, "certificate": filepath.Join(s.root, "a.pem"), "key": filepath.Join(s.root, "b.pem")})
+	if err := os.WriteFile(policy, external, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LocalLANCA(s.root); err == nil {
+		t.Fatal("exported stale CA for external policy")
+	}
+	s.publicURL = ""
 	s.lanTLS = nil
 	if entryResponse(s, get(download)).Code != 404 || s.dashboardInfo()["lan_ca_url"] != "" {
 		t.Fatal("inactive identity exposed")

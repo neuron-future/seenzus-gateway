@@ -6,7 +6,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+const lanIdentityDir = "lan-tls"
+
+// Exporting the public certificate must not run the startup data migration.
+func LANRootSafe(root string) bool {
+	info, err := os.Lstat(root)
+	return err == nil && info.IsDir() && lanPathSafe(root, info)
+}
 
 // LANPolicy is shared by offline provisioning and the running daemon.
 // Only omission of BOTH path fields opts in to local issuance.
@@ -20,15 +29,35 @@ func ParseLANPolicy(data []byte) (LANPolicy, error) {
 	if json.Unmarshal(data, &fields) != nil {
 		return LANPolicy{}, invalid
 	}
-	p := LANPolicy{fields["listen"], fields["certificate"], fields["key"]}
-	addr, err := LANListen(p.Listen)
-	if err != nil {
+	// Legacy external policies decoded into a tagged struct. Preserve case
+	// folding and combined PEMs, but never infer auto mode from old aliases.
+	var p LANPolicy
+	switch len(fields) {
+	case 1:
+		p.Listen = fields["listen"]
+	case 3:
+		// Exactly three fields must fill three distinct slots. A folded
+		// duplicate therefore always leaves a required value missing.
+		for name, value := range fields {
+			switch {
+			case strings.EqualFold(name, "listen"):
+				p.Listen = value
+			case strings.EqualFold(name, "certificate"):
+				p.Certificate = value
+			case strings.EqualFold(name, "key"):
+				p.Key = value
+			default:
+				return LANPolicy{}, invalid
+			}
+		}
+		if !filepath.IsAbs(p.Certificate) || !filepath.IsAbs(p.Key) {
+			return LANPolicy{}, invalid
+		}
+	default:
 		return LANPolicy{}, invalid
 	}
-	if len(fields) == 1 && addr.Addr().Is4() {
-		return p, nil
-	}
-	if len(fields) != 3 || !filepath.IsAbs(p.Certificate) || !filepath.IsAbs(p.Key) || p.Certificate == p.Key {
+	addr, err := LANListen(p.Listen)
+	if err != nil || len(fields) == 1 && !addr.Addr().Is4() {
 		return LANPolicy{}, invalid
 	}
 	return p, nil
@@ -38,13 +67,13 @@ func ParseLANPolicy(data []byte) (LANPolicy, error) {
 // portable restores. The daemon owns this directory exclusively. An existing
 // directory with missing or unsafe contents must never silently change trust.
 func ReadLANIdentity(root string, dst any) (bool, error) {
-	dir := filepath.Join(root, "lan-tls")
+	dir := filepath.Join(root, lanIdentityDir)
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	invalid := errors.New("invalid LAN identity storage")
-	if err != nil || !info.IsDir() || !lanPathSafe(dir, info) {
+	if err != nil || !info.IsDir() || !lanPathSafe(dir, info) || !lanMountSafe(root) {
 		return false, invalid
 	}
 	path := filepath.Join(dir, "identity.json")
@@ -69,17 +98,28 @@ func ReadLANIdentity(root string, dst any) (bool, error) {
 }
 
 func WriteLANIdentity(root string, first bool, identity any) error {
-	dir := filepath.Join(root, "lan-tls")
+	dest := filepath.Join(root, lanIdentityDir)
+	dir := dest
 	if first {
-		if err := os.Mkdir(dir, 0700); err != nil {
+		// Publish the protected directory and its complete record together.
+		// An interrupted attempt never looks like a damaged published CA.
+		var err error
+		dir, err = os.MkdirTemp(root, ".lan-tls-")
+		if err != nil {
 			return err
 		}
+		defer os.RemoveAll(dir)
 		if err := protect(dir); err != nil {
 			return err
 		}
 	}
 	if err := atomicJSON(filepath.Join(dir, "identity.json"), identity); err != nil {
 		return err
+	}
+	if first {
+		if err := os.Rename(dir, dest); err != nil {
+			return err
+		}
 	}
 	return syncDirectory(root)
 }

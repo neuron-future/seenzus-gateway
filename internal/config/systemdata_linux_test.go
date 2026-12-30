@@ -10,6 +10,48 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestLANControlIsolation(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root-only ownership fixtures")
+	}
+	for _, scenario := range []string{"link", "owner", "permissions"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.Chmod(root, 0700))
+			must(os.WriteFile(filepath.Join(root, ".seenzus-gateway-system-reviewed"), []byte("reviewed-system-import-v1\n"), 0600))
+			dir := filepath.Join(root, lanIdentityDir)
+			switch scenario {
+			case "link":
+				must(os.Symlink(t.TempDir(), dir))
+			case "owner":
+				must(os.Mkdir(dir, 0700))
+				must(os.Chown(dir, 1000, 0))
+			case "permissions":
+				must(os.Mkdir(dir, 0700))
+				must(os.Chmod(dir, 0777))
+			}
+			control := restoreView{controlOnly: true}
+			must(control.validate(root, filepath.WalkDir))
+			if validateSystemTree(root) == nil {
+				t.Fatal("full validation accepted unsafe storage")
+			}
+			if _, err := ReadLANIdentity(root, &struct{}{}); err == nil {
+				t.Fatal("automatic TLS admitted unsafe storage")
+			}
+			must(os.Symlink(t.TempDir(), filepath.Join(root, "private")))
+			if control.validate(root, filepath.WalkDir) == nil {
+				t.Fatal("skipped sibling validation")
+			}
+		})
+	}
+}
+
 func TestLegacyUVLock(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("root-only ownership fixtures")

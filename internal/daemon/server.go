@@ -740,7 +740,7 @@ func Run(parent context.Context, root string, readOnly bool) error {
 	return RunWithOptions(parent, root, readOnly, false)
 }
 func RunWithOptions(parent context.Context, root string, readOnly, allowDestructive bool) (result error) {
-	if err := config.ValidateSystemData(root); err != nil {
+	if err := config.ValidateControlData(root); err != nil {
 		return err
 	}
 	lock := flock.New(filepath.Join(root, ".daemon.lock"))

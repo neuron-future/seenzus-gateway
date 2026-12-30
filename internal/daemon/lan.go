@@ -63,21 +63,45 @@ func (s *Server) serveLAN(w http.ResponseWriter, r *http.Request) {
 	s.serveClients(w, r.WithContext(context.WithValue(r.Context(), lanKey{}, true)))
 }
 
-func (s *Server) lanListener() net.Listener {
-	path := filepath.Join(s.root, "web-lan.json")
+func readLANPolicy(root string) (config.LANPolicy, error) {
+	path := filepath.Join(root, "web-lan.json")
 	fi, err := os.Lstat(path)
+	if err != nil {
+		return config.LANPolicy{}, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > 8192 {
+		return config.LANPolicy{}, errLANIdentity
+	}
+	data, err := config.ReadManagedFile(path)
+	if err != nil {
+		return config.LANPolicy{}, errLANIdentity
+	}
+	return config.ParseLANPolicy(data)
+}
+
+// LocalLANCA is for the host CLI only. Never serve the on-disk record or
+// generate/reissue a certificate as a side effect of exporting the public CA.
+func LocalLANCA(root string) ([]byte, error) {
+	if !config.LANRootSafe(root) {
+		return nil, errLANIdentity
+	}
+	p, err := readLANPolicy(root)
+	if err != nil || p.Certificate != "" {
+		return nil, errLANIdentity
+	}
+	id := &localIdentity{root: root, listen: p.Listen, readOnly: true}
+	if err := id.load(time.Now()); err != nil {
+		return nil, errLANIdentity
+	}
+	return id.ca.Raw, nil
+}
+
+func (s *Server) lanListener() net.Listener {
+	id, err := readLANPolicy(s.root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	s.lanState = "invalid_settings"
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 8192 {
-		return nil
-	}
-	data, err := config.ReadManagedFile(path)
-	if err != nil {
-		return nil
-	}
-	id, err := config.ParseLANPolicy(data)
 	if err != nil {
 		return nil
 	}
@@ -117,16 +141,23 @@ func (s *Server) dashboardInfo() map[string]string {
 	if s.lanState != "" {
 		result["lan"] = s.lanState
 	}
-	if s.lanOrigin != "" {
-		result["lan_url"] = s.lanOrigin
-	}
 	if s.lanTLS != nil {
 		trust := s.lanTLS.trust()
+		if !trust.Valid {
+			result["lan"] = "invalid_identity"
+			return result
+		}
+		if trust.Renewal != "" {
+			result["lan_renewal"] = trust.Renewal
+		}
 		result["lan_ca_sha256"], result["lan_leaf_sha256"] = trust.CA, trust.Leaf
 		if s.publicURL == "" && s.callbackURL == "" {
 			result["lan_trust_url"] = cfg.ControlURL() + "/lan-trust"
 			result["lan_ca_url"] = cfg.ControlURL() + "/lan-trust/ca.crt"
 		}
+	}
+	if s.lanOrigin != "" {
+		result["lan_url"] = s.lanOrigin
 	}
 	return result
 }
@@ -159,6 +190,10 @@ func (s *Server) serveLANTrust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trust := s.lanTLS.trust()
+	if !trust.Valid {
+		http.Error(w, "LAN certificate unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if r.URL.Path == "/lan-trust/ca.crt" {
 		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 		w.Header().Set("Content-Disposition", `attachment; filename="seenzus-gateway-ca.crt"`)

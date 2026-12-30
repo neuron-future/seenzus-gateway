@@ -60,9 +60,17 @@ func validDescriptor(sd *windows.SECURITY_DESCRIPTOR, trusted func(*windows.SID)
 	return true
 }
 
-func validateServiceTree(root *os.Root, trusted func(*windows.SID) bool) error {
+func validateServiceTree(root *os.Root, trusted func(*windows.SID) bool, controlOnly bool) error {
 	unsafeData := errors.New("unsafe Windows service data: migrate offline into a new protected directory and verify owners, permissions and links")
 	return fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		// The optional provider validates its own directory before use. Never
+		// follow a junction or skip a sibling when the entry isn't a directory.
+		if controlOnly && strings.EqualFold(path, lanIdentityDir) {
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if err != nil {
 			return unsafeData
 		}
@@ -166,6 +174,14 @@ func checkedDirectory(anchor, path, data string, trusted func(*windows.SID) bool
 func volumeRoot(path string) string { return filepath.VolumeName(path) + string(os.PathSeparator) }
 
 func ValidateSystemData(root string) error {
+	return validateWindowsData(root, false)
+}
+
+func ValidateControlData(root string) error {
+	return validateWindowsData(root, true)
+}
+
+func validateWindowsData(root string, controlOnly bool) error {
 	base, err := serviceBase()
 	if err != nil {
 		return err
@@ -187,7 +203,7 @@ func ValidateSystemData(root string) error {
 			return e
 		}
 		if path == data {
-			e = validateServiceTree(dir, servicePrincipal)
+			e = validateServiceTree(dir, servicePrincipal, controlOnly)
 		}
 		dir.Close()
 		if e != nil {

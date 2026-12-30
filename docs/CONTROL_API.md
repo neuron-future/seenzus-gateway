@@ -22,6 +22,8 @@ The [private HTTPS dashboard](LAN_LOGIN.md) runs alongside a loopback control li
 
 With automatic LAN certificates, `data.dashboard.lan_ca_sha256` and `lan_leaf_sha256` are uppercase SHA-256 digests of the DER certificates. On a direct loopback control socket with no configured public or callback proxy, `lan_trust_url` points to `GET /lan-trust` and `lan_ca_url` to `GET /lan-trust/ca.crt`. These read-only resources require no login and issue no session. The download contains only the public root certificate. Compare it against the trusted host terminal before installation. Neither route is available on the LAN listener or for an externally supplied identity.
 
+During the renewal window, `lan_renewal` reports `read_only` or `failed` if renewal is blocked but the current automatic certificate is still valid. Once invalid, `lan` reports `invalid_identity` and the addresses and fingerprints for that identity are omitted. With a configured proxy use the host-only command `seenzus-gateway lan-ca --read-only --json` to obtain the public certificate as `data.ca_der_base64` and its digest as `data.ca_sha256`. Match it to the running instance's `lan_ca_sha256` before installation. The command has no HTTP or MCP equivalent.
+
 ## Host-only lifecycle
 
 For a new headless gateway, `owner-prepare <new-absolute-directory>` runs in the trusted installation computer's terminal before boot. Transfer the generated approval file offline to one new data root. The device starts a 24-hour window at first initialization. Neither preparation nor code issuance is exposed over the network.
