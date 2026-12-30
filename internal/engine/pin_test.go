@@ -10,6 +10,16 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
+func TestMissingImageAdvice(t *testing.T) {
+	m := &MissingImage{arch: "arm64", pin: config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)}
+	msg := m.Suggestion()
+	for _, want := range []string{"confirm", "may use", "credentials", "helper", "anonymous", "docker pull --platform linux/arm64 " + m.pin, "dry-run"} {
+		if !strings.Contains(msg, want) || strings.Contains(msg, "confirm an anonymous pull") {
+			t.Fatal(msg)
+		}
+	}
+}
+
 func TestSignedEngineSelection(t *testing.T) {
 	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
 	other := config.EngineRepository + "@sha256:" + strings.Repeat("b", 64)

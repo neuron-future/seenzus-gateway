@@ -210,7 +210,7 @@ func (c *Client) composeInput(ctx context.Context, input io.Reader, services []s
 	}
 	if ReleaseEngine != "" || machine || imageID.MatchString(image) {
 		cmd.Env = append(cmd.Env, platformEnv())
-		if err := verifyResolved(ctx, bin, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
+		if err := (installDocker{bin: bin}).verifyResolved(ctx, argv, cmd.Env, cmd.Dir, config.MachineGateway(c.Root), image); err != nil {
 			return "", err
 		}
 	}

@@ -16,6 +16,13 @@ import (
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
 )
 
+func fixtureEndpoint() string {
+	if runtime.GOOS == "windows" {
+		return "npipe:////./pipe/dockerDesktopLinuxEngine"
+	}
+	return "unix:///tmp/fixture.sock"
+}
+
 // Link only the test executable as Docker, with no access to a daemon.
 func init() {
 	pin := os.Getenv("GATEWAY_FIXTURE_PIN")
@@ -26,6 +33,30 @@ func init() {
 	old := "sha256:" + strings.Repeat("b", 64)
 	marker := os.Getenv("GATEWAY_PULL_MARKER")
 	_, statErr := os.Stat(marker)
+	if marker != "" && args[0] == "context" && args[1] == "inspect" {
+		if os.Getenv("GATEWAY_PULL_RESULT") == "remote" {
+			fmt.Println("ssh://other")
+		} else {
+			fmt.Println(fixtureEndpoint())
+		}
+		os.Exit(0)
+	}
+	if os.Getenv("GATEWAY_PULL_RESULT") == "switch" {
+		// Change the selected context just after the final pre-pull info.
+		checks, _ := os.ReadFile(marker + ".health")
+		if os.Getenv("DOCKER_CONTEXT") != "" || os.Getenv("DOCKER_HOST") != fixtureEndpoint() || os.Getenv("DOCKER_TLS_VERIFY") != "" {
+			if len(checks) >= 3 {
+				if args[0] == "pull" {
+					_ = os.WriteFile(marker+".other", []byte("pull"), 0600)
+				}
+				os.Exit(8)
+			}
+			_ = os.WriteFile(marker+".unbound", []byte(args[0]), 0600)
+		}
+		if args[0] == "info" && os.WriteFile(marker+".health", append(checks, 'x'), 0600) != nil {
+			os.Exit(9)
+		}
+	}
 	switch {
 	case args[0] == "pull" && marker != "":
 		if statErr == nil || os.WriteFile(marker, []byte(strings.Join(args, " ")), 0600) != nil {
@@ -59,7 +90,7 @@ func init() {
 		case pin:
 			if marker != "" && statErr == nil {
 				switch os.Getenv("GATEWAY_PULL_RESULT") {
-				case "ok":
+				case "ok", "switch":
 					os.Setenv("GATEWAY_TARGET_ERROR", "")
 				case "mismatch":
 					info["RepoDigests"] = []string{pin + "b"}
@@ -149,7 +180,8 @@ func TestConfirmedInstallPull(t *testing.T) {
 	original := engine.ReleaseEngine
 	defer func() { engine.ReleaseEngine = original }()
 	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
-	for _, name := range []string{"desktop", "cli", "failure", "mismatch", "still-missing", "tag", "denied", "preview", "no-consent", "conflict", "sandbox", "cached"} {
+	for _, name := range []string{"desktop", "cli", "failure", "mismatch", "still-missing", "tag", "denied", "preview", "no-consent", "conflict", "sandbox", "cached",
+		"switch", "remote", "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "occupied", "modified", "reinstall"} {
 		t.Run(name, func(t *testing.T) {
 			p := sandbox(t)
 			fixtureDocker(t, p.Sandbox)
@@ -164,9 +196,47 @@ func TestConfirmedInstallPull(t *testing.T) {
 				p.Sandbox = "" // only call the image gate, never host installation
 			}
 			switch name {
+			case "switch":
+				t.Setenv("DOCKER_CONTEXT", "mutable")
+				t.Setenv("DOCKER_HOST", "ssh://ignored")
+				t.Setenv("DOCKER_TLS_VERIFY", "1")
+			case "pending", "bad-receipt", "wrong-package", "deactivated", "cli-mismatch", "modified", "reinstall":
+				if err := config.Init(p.data, config.Settings{Listen: "127.0.0.1:9831", EnginePort: 2, BrokerPort: 3, EngineImage: pin}); err != nil {
+					t.Fatal(err)
+				}
+				r := receipt{Binary: p.binary, Data: p.data, Mode: p.Mode, Scope: p.Scope, SHA256: digest([]byte("old")), Deactivated: name == "deactivated"}
+				if name != "cli-mismatch" {
+					p.Gateway = &EmbeddedGateway{Bytes: []byte("old"), SHA256: r.SHA256}
+				}
+				switch name {
+				case "pending":
+					if err := atomicFile(filepath.Join(p.data, "updates", "pending.json"), []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "bad-receipt":
+					r.Scope = "system"
+				case "wrong-package":
+					r.SHA256 = digest([]byte("different"))
+				case "reinstall", "modified":
+					if err := atomicFile(p.binary, []byte("old"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if name == "modified" {
+						writeFixture(t, p.binary, "changed")
+					}
+					t.Setenv("GATEWAY_PULL_RESULT", "ok")
+				}
+				data, _ := json.Marshal(r)
+				if err := atomicFile(p.state, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "occupied":
+				if err := atomicFile(p.binary, []byte("occupied"), 0600); err != nil {
+					t.Fatal(err)
+				}
 			case "desktop", "cli":
 				if name == "desktop" {
-					p.Gateway = &EmbeddedGateway{}
+					p.Gateway = &EmbeddedGateway{Bytes: []byte("new"), SHA256: digest([]byte("new"))}
 				}
 				t.Setenv("SEENZUS_GATEWAY_INSTALL_ENGINE", "")
 				t.Setenv("GATEWAY_PULL_RESULT", "ok")
@@ -183,11 +253,18 @@ func TestConfirmedInstallPull(t *testing.T) {
 				p.Yes = false
 			}
 			err := p.verifyDocker(t.Context(), engine.Retention{})
-			ok := name == "desktop" || name == "cli" || name == "cached"
+			if name == "switch" {
+				absent(t, marker+".other")
+				absent(t, marker+".unbound")
+				if readFixture(t, marker+".health") != "xxxx" {
+					t.Fatal("missing daemon checks")
+				}
+			}
+			ok := name == "desktop" || name == "cli" || name == "cached" || name == "switch" || name == "reinstall"
 			if (err == nil) != ok {
 				t.Fatalf("expected success=%t, got %v", ok, err)
 			}
-			if name == "desktop" || name == "cli" || name == "failure" || name == "mismatch" || name == "still-missing" {
+			if ok && name != "cached" || name == "failure" || name == "mismatch" || name == "still-missing" {
 				command := "pull --platform linux/" + runtime.GOARCH + " " + pin
 				if readFixture(t, marker) != command || err != nil && (!strings.Contains(err.Error(), "docker "+command) || strings.Contains(err.Error(), "PRIVATE")) {
 					t.Fatal("unexpected command or diagnostic", err)

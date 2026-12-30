@@ -19,6 +19,7 @@ WIN = "windows-amd64"
 EXTRAS = {MAC: {"lima.tar", "base.img"}, WIN: {"rootfs.tar"}}
 COMMON = {"engine.oci.tar", "engine-debian-packages.tsv", "platform.json", "notices.txt"}
 SHARE = "share/seenzus-gateway/"
+WSL_DIRS = ("usr", "usr/local", "usr/local/share", "usr/local/share/seenzus-gateway")
 WSL = (b"[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\n"
        b"appendWindowsPath=false\n[gpu]\nenabled=false\n[boot]\nsystemd=true\n")
 
@@ -88,13 +89,21 @@ def small(archive, members, name):
     return archive.extractfile(item).read()
 
 
-def check_wsl(archive, members):
+def check_wsl(archive, members, assembled=False):
     if "etc/wsl.conf" in members:
         require(small(archive, members, "etc/wsl.conf") == WSL, "Wrong WSL policy")
     users = [line.split(b":") for line in small(archive, members, "etc/passwd").splitlines()]
     require(all(len(row) == 7 for row in users)
             and [(row[0], row[2], row[3]) for row in users if row[0] == b"gateway" or row[2] == b"1000"]
             == [(b"gateway", b"1000", b"1000")], "Expected gateway 1000:1000")
+    for name in WSL_DIRS:
+        directory = members.get(name)
+        if directory is None and not assembled:
+            continue  # write_tar supplies root-owned 0755 directories.
+        require(directory and directory.isdir(), f"Missing WSL directory: {name}")
+        # POSIX checks only the applicable permission class, in this order.
+        search = 0o100 if directory.uid == 1000 else 0o010 if directory.gid == 1000 else 0o001
+        require(directory.mode & search, f"gateway cannot traverse {name}")
     for name in ("etc/subuid", "etc/subgid"):
         rows = [line.split(b":") for line in small(archive, members, name).splitlines()
                 if line.startswith(b"gateway:")]
@@ -136,15 +145,16 @@ def write_tar(dest, paths, mac):
             check_wsl(source, members)
             if "etc/wsl.conf" not in members:
                 extras["etc/wsl.conf"] = WSL
-            if "mnt/seenzus-engine" not in members:
-                extras["mnt/seenzus-engine"] = None
+            for name in (*WSL_DIRS, "mnt/seenzus-engine"):
+                if name not in members:
+                    extras[name] = None
         names = sorted(list(members) + list(extras))
 
         def key(name):
             return unicodedata.normalize("NFD", name).casefold() if mac else name
 
-        files = {key(name) for name in names if name != "mnt/seenzus-engine"
-                 and (name in extras or not members[name].isdir())}
+        files = {key(name) for name, member in members.items() if not member.isdir()}
+        files.update(key(name) for name, data in extras.items() if data is not None)
         require(len(set(map(key, names))) == len(names) and
                 not any(key(str(p)) in files for name in names for p in PurePosixPath(name).parents),
                 "Archive path collision")
@@ -186,7 +196,7 @@ def verify_payload(path, target, files):
         if mac:
             check_lima(archive, members)
         else:
-            check_wsl(archive, members)
+            check_wsl(archive, members, assembled=True)
             require("etc/wsl.conf" in members and "mnt/seenzus-engine" in members, "Incomplete WSL rootfs")
         for name, expected in embedded.items():
             item = members.get(name)

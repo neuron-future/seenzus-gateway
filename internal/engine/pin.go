@@ -31,14 +31,17 @@ var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
 
 // MissingImage carries the validated pin, target and daemon identity. Docker
 // diagnostics may contain credentials or paths and must never reach the CLI.
-type MissingImage struct{ arch, pin, daemon string }
+type MissingImage struct {
+	arch, pin, daemon string
+	target            installDocker
+}
 
 func (*MissingImage) Error() string {
 	return "The pinned engine image is missing from this Docker daemon."
 }
 
 func (m *MissingImage) Suggestion() string {
-	return fmt.Sprintf("Ask the user to confirm an anonymous pull. With the same user and Docker context, run docker pull --platform linux/%s %s then repeat the original dry-run.", m.arch, m.pin)
+	return fmt.Sprintf("Ask the user to confirm the pull. Docker may use saved credentials or a credential helper. For anonymous access, use a configuration without credentials or helpers and verify the daemon is unchanged. With the same user and Docker context, run docker pull --platform linux/%s %s then repeat the original dry-run.", m.arch, m.pin)
 }
 
 func absent(raw string, err error, pin string) bool {
@@ -197,16 +200,12 @@ func (m *MissingImage) PullForInstall(ctx context.Context, root string) error {
 	failure := &InstallPullError{Command: "docker pull --platform linux/" + m.arch + " " + m.pin}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	bin, err := DockerPath()
-	if err != nil {
-		return failure
-	}
-	health := func() string { return healthyDaemon(installProbe(ctx, bin), m.arch) }
-	if health() != m.daemon {
+	health := func() string { return healthyDaemon(m.target.probe(ctx), m.arch) }
+	if m.target.host == "" || health() != m.daemon {
 		failure.Verification = true
 		return failure
 	}
-	cmd, err := DockerCommand(ctx, bin, "pull", "--platform", "linux/"+m.arch, m.pin)
+	cmd, err := m.target.command(ctx, "pull", "--platform", "linux/"+m.arch, m.pin)
 	if err != nil {
 		return failure
 	}
@@ -214,16 +213,65 @@ func (m *MissingImage) PullForInstall(ctx context.Context, root string) error {
 	if cmd.Run() != nil {
 		return failure
 	}
-	if VerifyInstallEngine(ctx, root, m.pin, false, Retention{}) != nil || health() != m.daemon {
+	if m.target.verifyInstallEngine(ctx, root, m.pin, false, Retention{}) != nil || health() != m.daemon {
 		failure.Verification = true
 		return failure
 	}
 	return nil
 }
 
-func installProbe(ctx context.Context, docker string) imageProbe {
+type installDocker struct{ bin, host string }
+
+// Resolve a mutable context only once. Local sockets need no per-context TLS
+// or SSH state. Other transports remain eligible for read-only checks only.
+func VerifyPersonalInstallEngine(ctx context.Context, root, selected string) error {
+	bin, err := DockerPath()
+	if err != nil {
+		return err
+	}
+	target := installDocker{bin: bin}
+	raw, err := target.probe(ctx)("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	host := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
+	if err == nil && localDockerHost(host) {
+		target.host = host
+	}
+	return target.verifyInstallEngine(ctx, root, selected, false, Retention{})
+}
+
+func localDockerHost(host string) bool {
+	if strings.ContainsAny(host, "\x00\r\n") {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		pipe, ok := strings.CutPrefix(host, "npipe:////./pipe/")
+		return ok && pipe != "" && pipe != "." && pipe != ".." && !strings.ContainsAny(pipe, "/\\:")
+	}
+	path, ok := strings.CutPrefix(host, "unix://")
+	return ok && filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/"
+}
+
+func (d installDocker) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	cmd, err := DockerCommand(ctx, d.bin, args...)
+	if err != nil || d.host == "" {
+		return cmd, err
+	}
+	// DOCKER_CONTEXT takes priority over DOCKER_HOST. Keep registry settings,
+	// but never let inherited connection options override the captured host.
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH":
+			return true
+		}
+		return false
+	})
+	cmd.Env = append(cmd.Env, "DOCKER_HOST="+d.host)
+	return cmd, nil
+}
+
+func (d installDocker) probe(ctx context.Context) imageProbe {
 	return func(args ...string) (string, error) {
-		cmd, err := DockerCommand(ctx, docker, args...)
+		cmd, err := d.command(ctx, args...)
 		if err != nil {
 			return "", err
 		}
@@ -234,6 +282,10 @@ func installProbe(ctx context.Context, docker string) imageProbe {
 }
 
 func VerifyInstallEngine(ctx context.Context, root, selected string, machine bool, prior Retention) error {
+	return (installDocker{}).verifyInstallEngine(ctx, root, selected, machine, prior)
+}
+
+func (d installDocker) verifyInstallEngine(ctx context.Context, root, selected string, machine bool, prior Retention) error {
 	rollback := prior.ID
 	if ReleaseEngine == "" {
 		return nil
@@ -249,11 +301,13 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	if rollback != "" && (machine || !deploy.LegacyFull(dirName)) || deploy.LegacyFull(dirName) && settings.InstallID == "" {
 		return errors.New("rollback image requires a recognized personal installation")
 	}
-	docker, err := DockerPath()
-	if err != nil {
-		return err
+	if d.bin == "" {
+		d.bin, err = DockerPath()
+		if err != nil {
+			return err
+		}
 	}
-	run := installProbe(ctx, docker)
+	run := d.probe(ctx)
 	// A pull cannot fix Compose errors. Defer only the confirmed absence
 	// until the remaining read-only checks have succeeded.
 	imageErr := verifyImages(run, ReleaseEngine, selected, settings.EngineImage, runtime.GOARCH, "", config.BuiltinEngine)
@@ -351,8 +405,11 @@ func VerifyInstallEngine(ctx context.Context, root, selected string, machine boo
 	}
 	args := []string{"compose", "--project-name", "gateway-preview", "-f", filepath.Join(dir, base)}
 	env := []string{"SEENZUS_GATEWAY_MANAGED_ENGINE=" + ReleaseEngine, "SEENZUS_GATEWAY_DATA_DIR=" + filepath.ToSlash(root), platformEnv()}
-	if err := verifyResolved(ctx, docker, pinnedArgs(args, dir, machine), env, dir, machine, ReleaseEngine); err != nil {
+	if err := d.verifyResolved(ctx, pinnedArgs(args, dir, machine), env, dir, machine, ReleaseEngine); err != nil {
 		return err
+	}
+	if missing != nil {
+		missing.target = d
 	}
 	return imageErr
 }
@@ -369,8 +426,8 @@ func pinnedArgs(args []string, dir string, machine bool) []string {
 	return args
 }
 
-func verifyResolved(ctx context.Context, docker string, args, env []string, dir string, machine bool, expected string) error {
-	cmd, err := DockerCommand(ctx, docker, append(slices.Clone(args), "--profile", "*", "config", "--format", "json")...)
+func (d installDocker) verifyResolved(ctx context.Context, args, env []string, dir string, machine bool, expected string) error {
+	cmd, err := d.command(ctx, append(slices.Clone(args), "--profile", "*", "config", "--format", "json")...)
 	if err != nil {
 		return err
 	}

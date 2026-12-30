@@ -150,6 +150,35 @@ class RuntimeTests(unittest.TestCase):
                     with self.subTest(target=target, n=n), self.assertRaises(ValueError):
                         bundle.write_tar(root / str(n), paths, target == bundle.MAC)
 
+    def test_wsl_gateway_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ref, path, records = fixture(root, bundle.WIN)
+            for i, (name, uid, gid, mode) in enumerate((
+                    ("usr/local/share", 0, 0, 0o700), ("usr", 1000, 0, 0o055),
+                    ("usr/local", 0, 1000, 0o705), ("usr/local/share/seenzus-gateway", 0, 0, 0o750))):
+                directory = tarfile.TarInfo(name)
+                directory.type = tarfile.DIRTYPE
+                directory.uid, directory.gid, directory.mode = uid, gid, mode
+                tar(path, records + [(name, directory)])
+                paths = {p.name: p for p in root.iterdir()}
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "traverse"):
+                    bundle.write_tar(root / str(i), paths, False)
+
+            directory.mode = 0o755
+            tar(path, records + [(directory.name, directory)])
+            lock, expected = make_lock(root, bundle.WIN, ref)
+            bundle.assemble(lock, expected, bundle.WIN, ref, root / "out")
+            payload = root / "out/runtime.bin"
+            with tarfile.open(payload) as archive:
+                item = archive.getmember(directory.name)
+            item.mode = 0o700
+            with payload.open("r+b") as stream:
+                stream.seek(item.offset)
+                stream.write(item.tobuf())
+            with self.assertRaisesRegex(ValueError, "traverse"):
+                bundle.verify_payload(payload, bundle.WIN, json.loads(lock.read_bytes())["files"])
+
     def test_signature_binding_and_desktop(self):
         for target in desktop.TARGETS:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
