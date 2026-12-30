@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
@@ -216,6 +217,10 @@ func mountScope(raw, source string, lookup, list sourceMapping) (bool, error) {
 }
 
 func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
+	return r.checkMountAttempt(ctx, create, create)
+}
+
+func (r *ociRuntime) checkMountAttempt(ctx context.Context, create, retry bool) error {
 	source := r.Launch().EngineDir
 	if !safeRuntimePath(source, true) || strings.ContainsAny(source, ";\r\n,") {
 		return errWSLPolicy
@@ -253,17 +258,28 @@ func (r *ociRuntime) checkMount(ctx context.Context, create bool) error {
 	if e != nil {
 		return e
 	}
-	_, e = r.run(ctx, bin, "--distribution", r.guestName(), "--user", "root", "--cd", "/", "--exec", "/usr/bin/mount", "-t", "drvfs", source, engineShare, "-o", "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev")
-	if e != nil {
+	_, mountErr := r.run(ctx, bin, "--distribution", r.guestName(), "--user", "root", "--cd", "/", "--exec", "/usr/bin/mount", "-t", "drvfs", source, engineShare, "-o", "metadata,uid=1000,gid=1000,umask=077,nosuid,nodev")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Even a failed command can leave a valid mount. Never retry over an
+	// existing, unsafe or unverifiable share. On a cold guest allow one
+	// more fully validated probe, remounting only if the command failed.
+	if ok, e = inspect(); e != nil || ok {
 		return e
 	}
-	if ok, e = inspect(); e != nil {
-		return e
+	if retry {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+			return r.checkMountAttempt(ctx, mountErr != nil, false)
+		}
 	}
-	if !ok {
-		return errWSLPolicy
+	if mountErr != nil {
+		return mountErr
 	}
-	return nil
+	return errWSLPolicy
 }
 
 func verifyRootFS(root string) error {

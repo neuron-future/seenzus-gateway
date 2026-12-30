@@ -321,6 +321,29 @@ func (r *ociRuntime) Start(ctx context.Context) error {
 	return r.start(ctx)
 }
 
+// Core 2026.12.2 treats a first YAML import that differs from stable as a
+// five-minute trial. Its v1 HTTP store migrator normalizes these two fields
+// through the same schema as YAML and puts them in stable. Publish before
+// the new YAML, never replacing a store or editing an existing installation.
+func bootstrapNativeHTTP(dir *os.Root, port int) error {
+	store, err := managedDirectory(dir, ".storage")
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	seed := fmt.Sprintf(`{"version":1,"minor_version":1,"key":"http","data":{"server_host":["127.0.0.1"],"server_port":%d}}`, port)
+	if err := publishNewConfig(store, "http", seed); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	// A previous attempt may have stopped just before publishing YAML.
+	if st, e := store.Lstat("http"); e == nil && st.Mode().IsRegular() && st.Size() == int64(len(seed)) {
+		if data, e := store.ReadFile("http"); e == nil && string(data) == seed {
+			return nil
+		}
+	}
+	return errors.New("conflicting HTTP store without engine configuration")
+}
+
 // Restart already holds the integration activation lock (ServiceMu).
 func (r *ociRuntime) start(ctx context.Context) error {
 	if err := r.Preflight(ctx); err != nil {
@@ -341,13 +364,13 @@ func (r *ociRuntime) start(ctx context.Context) error {
 		return nil
 	}
 	port := strconv.Itoa(r.client.EnginePort)
-	if err = prepareEngineConfig(r.client.Root, func() (string, error) {
+	if err = prepareManagedConfig(r.client.Root, func() (string, error) {
 		body, e := r.podman(ctx, "run", "--rm", "--pull=never", "--network", "none", "--user", "1000:1000", "--entrypoint", "cat", id, "/usr/local/share/seenzus-gateway/configuration.yaml")
 		if e != nil || strings.Count(body, "\nhttp:\n") != 1 || !strings.Contains(body, "\nzeroconf:\n") || !strings.Contains(body, "\nssdp:\n") {
 			return "", errors.New("missing discovery-enabled engine template")
 		}
 		return strings.Replace(body, "\nhttp:\n", "\nhttp:\n  server_host: 127.0.0.1\n  server_port: "+port+"\n", 1), nil
-	}); err != nil {
+	}, r.client.EnginePort); err != nil {
 		return err
 	}
 	dir, err := r.mountPath()
@@ -374,8 +397,13 @@ func (r *ociRuntime) start(ctx context.Context) error {
 	}
 	args := []string{"run", "--detach", "--pull=never", "--name", name, "--label", ownerLabel + "=" + name, "--label", "ai.seenzus.runtime=" + r.bundle,
 		"--network", "host", "--userns", "keep-id:uid=1000,gid=1000", "--user", "1000:1000", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
-		"--volume", mount, "--env", "SEENZUS_LOOPBACK_PORT=" + port, id}
-	cid, err := r.podman(ctx, args...)
+		"--volume", mount, "--env", "SEENZUS_LOOPBACK_PORT=" + port}
+	if r.platform == "windows" {
+		// Core requests a restart with exit 100. Bound crash retries and
+		// leave explicit Podman stops (including rollback) authoritative.
+		args = append(args, "--restart=on-failure:3")
+	}
+	cid, err := r.podman(ctx, append(args, id)...)
 	return r.confirmStart(ctx, cid, id, err)
 }
 

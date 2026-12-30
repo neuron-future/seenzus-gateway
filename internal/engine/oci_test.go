@@ -228,6 +228,82 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 	return "", nil
 }
 
+func TestNativeHTTPBootstrap(t *testing.T) {
+	for _, platform := range []string{"windows", "darwin", "linux"} {
+		t.Run(platform, func(t *testing.T) {
+			s := simulateOCI(t, platform)
+			if err := s.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store := filepath.Join(s.Launch().EngineDir, ".storage", "http")
+			raw, err := os.ReadFile(store)
+			if err != nil {
+				t.Fatal("no stable HTTP configuration before first boot", err)
+			}
+			// Core 2026.12.2 migrates a v1 record through HTTP_STORAGE_SCHEMA
+			// to stable, then compares it to the normalized YAML.
+			var record struct {
+				Key     string
+				Version int
+				Data    struct {
+					Host []string `json:"server_host"`
+					Port int      `json:"server_port"`
+				}
+			}
+			if json.Unmarshal(raw, &record) != nil || record.Key != "http" || record.Version != 1 ||
+				!slices.Equal(record.Data.Host, []string{"127.0.0.1"}) || record.Data.Port != 18123 {
+				t.Fatal("unexpected HTTP bootstrap")
+			}
+			if err := s.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			const migrated = `{"version":3,"minor_version":2,"key":"http","data":{"stable":{"server_host":["127.0.0.1"],"server_port":18123},"pending":null,"yaml_migration_done":true}}`
+			if err := os.WriteFile(store, []byte(migrated), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(store); err != nil || string(got) != migrated {
+				t.Fatal("overwrote existing HTTP store", err)
+			}
+		})
+	}
+}
+
+func TestNativeHTTPConflictingStore(t *testing.T) {
+	s := simulateOCI(t, "windows")
+	dir := filepath.Join(s.Launch().EngineDir, ".storage")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(dir, "http")
+	if err := os.WriteFile(store, []byte("operator"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(t.Context()); err == nil || s.created {
+		t.Fatal("started with an orphaned HTTP store")
+	}
+	if data, err := os.ReadFile(store); err != nil || string(data) != "operator" {
+		t.Fatal("replaced existing HTTP data", err)
+	}
+}
+
+func TestWSLRestartPolicy(t *testing.T) {
+	s := simulateOCI(t, "windows")
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range s.commands {
+		if slices.Contains(cmd, "--restart=on-failure:3") != slices.Contains(cmd, "--detach") {
+			t.Fatal("only the long-lived WSL engine should retry non-zero exits")
+		}
+	}
+	if err := s.Stop(t.Context()); err != nil || s.running {
+		t.Fatal("explicit stop failed", err)
+	}
+}
+
 func TestOCILifecycle(t *testing.T) {
 	for _, platform := range []string{"linux", "darwin", "windows"} {
 		t.Run(platform, func(t *testing.T) {

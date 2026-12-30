@@ -385,6 +385,10 @@ func openGatewayRoot(root string) (*os.Root, error) {
 }
 
 func prepareEngineConfig(root string, template func() (string, error)) error {
+	return prepareManagedConfig(root, template, 0)
+}
+
+func prepareManagedConfig(root string, template func() (string, error), loopbackPort int) error {
 	base, err := openGatewayRoot(root)
 	if err != nil {
 		return err
@@ -418,6 +422,19 @@ func prepareEngineConfig(root string, template func() (string, error)) error {
 	if err := prepareDiscovery(dir); err != nil {
 		return err
 	}
+	if loopbackPort != 0 {
+		if err := bootstrapNativeHTTP(dir, loopbackPort); err != nil {
+			return err
+		}
+	}
+	// A competing owner that created the final file keeps it unchanged.
+	if err := publishNewConfig(dir, path, source+"\nhistory:\nseenzus_loader:\n"); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+func publishNewConfig(dir *os.Root, path, body string) error {
 	id, err := config.Random()
 	if err != nil {
 		return err
@@ -428,7 +445,7 @@ func prepareEngineConfig(root string, template func() (string, error)) error {
 		return err
 	}
 	defer dir.Remove(name)
-	_, err = io.WriteString(tmp, source+"\nhistory:\nseenzus_loader:\n")
+	_, err = io.WriteString(tmp, body)
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -439,11 +456,7 @@ func prepareEngineConfig(root string, template func() (string, error)) error {
 	if ce != nil {
 		return ce
 	}
-	// A competing owner that created the final file keeps it unchanged.
-	if err = dir.Link(name, path); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	return nil
+	return dir.Link(name, path)
 }
 func (c *Client) ServiceRunning(ctx context.Context, s string) (bool, error) {
 	if _, ok := overlay[s]; !ok {
