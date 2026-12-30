@@ -76,13 +76,17 @@ func launch(ctx context.Context, opts installer.Options, exe string, args []stri
 		return 1
 	}
 	prompt := "将创建当前用户的登录任务并更新用户 PATH。安装器不修改 hosts，也不安装系统服务。"
+	var dir string
+	if local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0); err == nil {
+		dir = filepath.Join(local, "SeenzusGatewaySetup")
+	}
 	if engine.ReleaseRuntime == "" {
-		return install(ctx, opts, prompt, show, cli.InstallPackage)
+		return installLogged(ctx, opts, prompt, show, cli.InstallPackage, dir)
 	}
 	prompt += "\n首次启用 WSL 2 需单独确认 UAC。若需要重启，将临时登记当前用户的登录续装项。"
-	return install(ctx, opts, prompt, show, func(c context.Context, o installer.Options, desktop bool) (any, error) {
+	return installLogged(ctx, opts, prompt, show, func(c context.Context, o installer.Options, desktop bool) (any, error) {
 		return installManaged(c, o, exe)
-	})
+	}, dir)
 }
 
 // Do not create a private directory, take a lock or access startup entries
@@ -96,10 +100,9 @@ func installManaged(ctx context.Context, opts installer.Options, exe string) (an
 	if err := config.RestrictDir(dir); err != nil {
 		return nil, err
 	}
-	lock := flock.New(filepath.Join(dir, "setup.lock"))
-	ok, err := lock.TryLock()
-	if err != nil || !ok {
-		return nil, errConflict
+	lock, err := setupLock(dir)
+	if err != nil {
+		return nil, err
 	}
 	defer lock.Unlock()
 	image, err := os.ReadFile(exe)
@@ -116,4 +119,16 @@ func installManaged(ctx context.Context, opts installer.Options, exe string) (an
 	opts.Gateway.Resume = windowsResume{hook, show}
 	// Only the core holding the installation lock can disarm this entry.
 	return cli.InstallPackage(ctx, opts, true)
+}
+
+func setupLock(dir string) (*flock.Flock, error) {
+	lock := flock.New(filepath.Join(dir, "setup.lock"))
+	ok, err := lock.TryLock()
+	if err != nil {
+		return nil, installer.StepFailure("lock", err)
+	}
+	if !ok {
+		return nil, errConflict
+	}
+	return lock, nil
 }

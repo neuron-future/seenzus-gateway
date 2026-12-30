@@ -85,3 +85,18 @@ func TestRelayPresetAndCustomHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectCloudInvitation(t *testing.T) {
+	for _, env := range []string{"cn", "global"} {
+		core := func(ctx context.Context, g, a string, args Object) (any, error) {
+			if g != "connector" || a != "bind" || args["environment"] != env || args["mode"] != "relay" || args["operation"] != "start" {
+				t.Fatal("wrong invitation route")
+			}
+			return Object{"authorization_url": "https://example.invalid/approve"}, nil
+		}
+		result := invoke(t, Handler(Access{}, core), "seenzus_gateway_configure_connector", Object{"action": "bind", "environment": env, "mode": "relay", "operation": "start"})
+		if result["isError"] != false || result["structuredContent"].(Object)["authorization_url"] != "https://example.invalid/approve" {
+			t.Fatal("missing invitation")
+		}
+	}
+}

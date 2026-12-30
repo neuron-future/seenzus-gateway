@@ -5,11 +5,68 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestOwnerNameAndApproval(t *testing.T) {
+	root := t.TempDir()
+	if err := Init(root, Settings{Listen: "127.0.0.1:12345", EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	code, err := IssueOwnerCode(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := "valid passphrase"
+	for _, name := range []string{"", "2foo", " foo", "a/b", "äbc", "a\n", strings.Repeat("A", 33)} {
+		if AuthenticateOwner(root, name, pw, code, true) == nil {
+			t.Fatal("accepted invalid account")
+		}
+	}
+	name := "B._-" + strings.Repeat("a", 28)
+	for _, bad := range []string{"123456", code[:5] + "-" + code[5:]} {
+		if AuthenticateOwner(root, name, pw, bad, true) == nil {
+			t.Fatal("accepted malformed code")
+		}
+	}
+	if err := AuthenticateOwner(root, name, pw, " "+strings.ToLower(code)+" ", true); err != nil {
+		t.Fatal(err)
+	}
+	if AuthenticateOwner(root, name, pw, "", false) != nil || AuthenticateOwner(root, strings.ToLower(name), pw, "", false) == nil || AuthenticateOwner(root, "owner", pw, "", false) == nil {
+		t.Fatal("stored username not enforced")
+	}
+}
+
+func TestOwnerLegacyIdentity(t *testing.T) {
+	root := t.TempDir()
+	if err := Init(root, Settings{Listen: "127.0.0.1:12345", EnginePort: 2, BrokerPort: 3}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := "legacy passphrase"
+	o := ownerRecord{Install: s.InstallID, Scheme: ownerKDF, Salt: make([]byte, 16)}
+	o.Verifier, err = deriveOwner(pw, o.Salt)
+	if err != nil || atomicJSON(filepath.Join(root, ownerFile), o) != nil {
+		t.Fatal("legacy fixture")
+	}
+	if AuthenticateOwner(root, "owner", pw, "", false) != nil || AuthenticateOwner(root, "other", pw, "", false) == nil {
+		t.Fatal("legacy owner login")
+	}
+	o.Username = "wrong name"
+	if atomicJSON(filepath.Join(root, ownerFile), o) != nil {
+		t.Fatal("corrupt fixture")
+	}
+	if _, _, err := OwnerState(root); err == nil {
+		t.Fatal("corrupt name treated as unclaimed")
+	}
+}
 
 func TestOwnerClaimOnceAndPersist(t *testing.T) {
 	var previous ownerRecord

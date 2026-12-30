@@ -35,6 +35,7 @@ type UpdateSource interface {
 }
 
 type Connector struct {
+	catalogDisabledBinding string // last verified disabled status, protected by life
 	catalogEpoch           string // verified in this process, protected by life
 	catalogWake            chan struct{}
 	catalogCancel          context.CancelFunc
@@ -207,6 +208,7 @@ func (c *Connector) stop() {
 func (c *Connector) Run(ctx context.Context) {
 	c.life.Lock()
 	c.catalogEpoch = ""
+	c.catalogDisabledBinding = ""
 	if rec, err := readRecordFile(c.root); err == nil && rec.Catalog != nil && c.syncBindingRecord() == nil {
 		c.projectCatalog(rec)
 	}
@@ -302,9 +304,13 @@ func (c *Connector) status(b Binding) object {
 			result["catalog_removal_reason"] = "pairing_missing_catalog_removal_proof"
 		case !c.removalAuthorized(b):
 			result["catalog_removal_reason"] = "pairing_not_authorized"
+		case b.BindingID != "" && c.catalogDisabledBinding == b.BindingID:
+			result["catalog_removal_reason"] = "cloud_disabled"
 		case projection != nil && projection.binding == b.BindingID && projection.reason != "":
 			result["catalog_removal_reason"] = projection.reason
-			result["catalog_removal_limit_bytes"] = maxCatalogBytes
+			if projection.reason == catalogTooLarge || projection.reason == catalogRejectedSize {
+				result["catalog_removal_limit_bytes"] = maxCatalogBytes
+			}
 		case c.catalogEpoch == "":
 			result["catalog_removal_reason"] = "disabled_or_unverified"
 		default:

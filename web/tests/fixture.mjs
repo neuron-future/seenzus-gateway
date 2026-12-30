@@ -34,6 +34,7 @@ const entity = (id, domain, name, state, unit) => ({
   last_updated: now,
   main_feature: true,
 });
+let removalResult;
 const accounts = [
   { entry_id: "acc1", domain: "mqtt", title: "工作室", state: "loaded" },
   { entry_id: "acc2", domain: "zigbee", title: "楼上", state: "loaded" },
@@ -528,6 +529,12 @@ const handleRequest = async (req, res) => {
         restores++;
         return ok(res, {});
       }
+      if (group === "integration" && action === "remove") {
+        assert.equal(scope, "admin");
+        assert.equal(args.yes, true);
+        assert.equal(args.id, "acc1");
+        return ok(res, removalResult);
+      }
       if (group === "integration" && action === "search")
         return ok(
           res,
@@ -982,6 +989,30 @@ try {
       await page.reload();
       await page.locator(".device-row").first().waitFor();
       checks.push("progressive inventory before gateway response, managed MQTT detail/sidebar/banner, Matter entry fallback, unmanaged Xiaomi and MQTT actions");
+      for (const [result, expected] of [
+        [{ removal_sync: "queued" }, "已排队同步至云端"],
+        [{ removal_sync: "local_only", removal_reason: "cloud_disabled" }, "仅本地移除。云端未开启同步删除"],
+        [{ removal_sync: "unknown", removal_reason: "confirmation_failed" }, "本地已移除，云端排队状态未知"],
+        [{ removal_sync: "local_only", removal_reason: "catalog_http_413" }, "仅本地移除。云端拒绝了设备目录请求（413）"],
+      ]) {
+        removalResult = result;
+        if (result.removal_reason === "catalog_http_413") {
+          paired = true;
+          removalReason = result.removal_reason;
+          await page.reload();
+        }
+        await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
+        await detail.getByRole("button", { name: /移除/ }).click();
+        if (result.removal_reason === "catalog_http_413")
+          await page.getByRole("dialog").getByText(/云端拒绝了设备目录请求（413）/).waitFor();
+        await page.getByRole("button", { name: "确认移除", exact: true }).click();
+        await page.getByText(expected, { exact: false }).waitFor();
+        await page.getByRole("button", { name: "知道了", exact: true }).click();
+      }
+      paired = false;
+      removalReason = "pairing_missing_catalog_removal_proof";
+      await page.reload();
+      checks.push("integration removal distinguishes queued, unknown and local only with 413 before and after removal");
       await page.getByRole("button", { name: /工作室.*mqtt/ }).click();
       assert.equal(await page.locator(".device-row").count(), 3);
       await page.getByRole("searchbox", { name: "搜索设备" }).fill("台灯");
@@ -1317,6 +1348,14 @@ try {
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText(/设备目录请求超过 4 MiB/).waitFor();
       await localOnly.waitFor({ state: "detached" });
+      const pausedZh = await page.locator("body").innerText();
+      assert.doesNotMatch(pausedZh, /不会自动删除/);
+      assert.match(pausedZh, /目录缩小后.*可能恢复/);
+      await toEnglish();
+      const pausedEn = await page.locator("body").innerText();
+      assert.doesNotMatch(pausedEn, /will not be deleted automatically/);
+      assert.match(pausedEn, /4 MiB.*may resume.*catalog shrinks/);
+      await toChinese();
       assert.equal(unbindCalls, 3);
       await click("解除绑定");
       await localOnly.waitFor();
@@ -1324,9 +1363,14 @@ try {
       removalReason = "catalog_http_413";
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText(/云端拒绝了设备目录请求（413）/).waitFor();
+      await localOnly.waitFor({ state: "detached" });
+      await page.getByText(/移除集成时，云端设备不会自动删除/).waitFor();
+      await toEnglish();
+      await page.getByText(/Cloud devices will not be deleted automatically on removal/).waitFor();
+      await toChinese();
+      checks.push("4 MiB pauses can recover while HTTP 413 stops automatic deletion in both languages");
       removalReason = "pairing_missing_catalog_removal_proof";
       await page.getByText("桥接 ID · bridge-replacement", { exact: true }).waitFor();
-      await localOnly.waitFor({ state: "detached" });
       assert.equal(unbindCalls, 3);
       await click("解除绑定");
       await localOnly.waitFor();
@@ -2511,11 +2555,18 @@ try {
         await page.evaluate(() => navigator.clipboard.readText()),
         "帮我接入家里的智能设备",
       );
-      await click("复制配置命令");
-      assert.equal(
-        await page.evaluate(() => navigator.clipboard.readText()),
-        "seenzus-gateway mcp config --client codex",
-      );
+      const guide = page.getByRole("dialog", { name: "通过 Agent 添加" });
+      assert.equal(await guide.getByRole("button", { name: "复制配置命令" }).count(), 0,
+        "MCP setup command must not be offered before choosing access");
+      assert.equal(await guide.locator('input[type="radio"]:checked').count(), 0);
+      await guide.getByText(/请在此网关所在的电脑上运行/).waitFor();
+      for (const [label, flag] of [["仅查看", " --read-only"], ["本机配置并接入设备（含设备控制）", ""]]) {
+        await guide.getByRole("radio", { name: label, exact: true }).check();
+        await click("复制配置命令");
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()),
+          "seenzus-gateway mcp config --client codex --target local" + flag);
+      }
+      checks.push("explicit MCP permissions and host warning before copying either local command");
       await shot("agent-guide");
       await click("Agent / MCP 接入");
       await page.getByRole("heading", { name: "MCP 接入" }).waitFor();

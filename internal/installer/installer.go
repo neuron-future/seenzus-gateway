@@ -39,8 +39,9 @@ type Options struct {
 }
 
 type EmbeddedGateway struct {
-	Bytes  []byte
-	SHA256 string
+	ConfirmDocker func() bool
+	Bytes         []byte
+	SHA256        string
 	// Only the graphical launcher supplies an offline sidecar or owns a
 	// persistent Windows login entry. The native adapter still owns setup.
 	OfflinePath string
@@ -277,7 +278,11 @@ func (p *plan) verifyDocker(ctx context.Context, prior engine.Retention, inspect
 	return nil
 }
 
-func Run(ctx context.Context, opts Options) (any, error) {
+func Run(ctx context.Context, opts Options) (_ any, failure error) {
+	step := "prepare"
+	if opts.Gateway != nil {
+		defer func() { failure = StepFailure(step, failure) }()
+	}
 	p, err := prepare(opts)
 	if err != nil {
 		return nil, err
@@ -310,6 +315,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		} else if err = os.MkdirAll(filepath.Dir(p.binary), 0755); err != nil {
 			return nil, err
 		}
+		step = "lock"
 		lock := flock.New(p.state + ".lock")
 		locked, err := lock.TryLock()
 		if err != nil || !locked {
@@ -318,6 +324,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		// Keep the empty lock file so a concurrent installer cannot acquire a
 		// different inode between Unlock and Remove.
 		defer lock.Unlock()
+		step = "selection"
 		if p.ResumeOnly {
 			state, err := p.checkpoint()
 			if err != nil {
@@ -369,6 +376,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		if p.ResumeOnly && p.Distribution == nil {
 			return nil, bad("Missing runtime for pending restart.")
 		}
+		step = "recovery"
 		if err = p.recoverInstall(ctx); err != nil {
 			return nil, err
 		}
@@ -380,6 +388,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	} else if err = p.selectPackage(); err != nil {
 		return nil, err
 	}
+	step = "selection"
 	cfg, loadErr := config.Load(p.data)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 		return nil, loadErr
@@ -432,6 +441,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		}
 	}
 	if !p.Uninstall && engine.IsDocker(p.backend) && engine.ReleaseEngine != "" {
+		step = "docker"
 		if ref := os.Getenv("SEENZUS_GATEWAY_SERVICE_ENGINE"); p.Mode == "service" && ref != "" && ref != engine.ReleaseEngine {
 			return nil, errors.New("service engine conflicts with release")
 		}
@@ -479,6 +489,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.DryRun {
 		return report, nil
 	}
+	step = "receipt"
 	if p.Mode != "service" && updater.HasPending(p.data) {
 		if p.Gateway != nil {
 			return nil, bad("Complete the pending update before desktop setup.")
@@ -509,6 +520,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 	if p.Uninstall {
 		err = p.provision(ctx, func(*transaction) error { return p.uninstall(ctx, old, installed, report) })
 	} else {
+		step = "install"
 		err = p.install(ctx, old, installed, report)
 	}
 	if err != nil {
@@ -522,6 +534,7 @@ func Run(ctx context.Context, opts Options) (any, error) {
 		report["dashboard_status"] = "seenzus-gateway status --target local"
 	}
 	if p.OpenWeb != nil {
+		step = "browser"
 		if err = p.openLocal(report); err != nil {
 			return report, err
 		}
@@ -606,7 +619,7 @@ func (p plan) install(ctx context.Context, old receipt, installed bool, report m
 		}
 		if backend != nil {
 			if err := backend.Preflight(ctx); err != nil {
-				return err
+				return p.failure("preflight", err)
 			}
 		}
 	}
@@ -692,7 +705,7 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		}
 	}
 	if err = p.replace("binary", binary, 0755, old.SHA256); err != nil {
-		return err
+		return p.failure("binary", err)
 	}
 	if p.launcher != "" {
 		if err = p.replace("launcher", []byte(launcherScript), 0600, old.LauncherSHA256); err != nil {
@@ -711,7 +724,7 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		}
 	}
 	if err = p.initData(r.InitializingID); err != nil {
-		return err
+		return p.failure("data", err)
 	}
 	expected, err := config.Load(p.data)
 	if err != nil {
@@ -782,14 +795,14 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 		report["checks"] = p.checks(ctx)
 	}
 	if err = p.startHost(ctx, installed); err != nil {
-		return err
+		return p.failure("start", err)
 	}
 	if p.Mode == "service" && engine.IsDocker(p.backend) {
 		report["checks"] = map[string]bool{"docker": true, "compose": true}
 	}
 	if p.Doctor != nil {
 		if err = p.ready(ctx, expected); err != nil {
-			return err
+			return p.failure("doctor", err)
 		}
 		cfg, e := config.Load(p.data)
 		if e != nil || cfg.InstallID != expected.InstallID || cfg.Generation != expected.Generation || cfg.Backend != expected.Backend {
@@ -798,7 +811,7 @@ func (p plan) applyInstall(ctx context.Context, old receipt, installed bool, rep
 	}
 	if p.Mode == "task" {
 		if err = p.editPath(&r, false); err != nil {
-			return err
+			return p.failure("path", err)
 		}
 	}
 	if !p.NoHosts && (p.Mode == "task" || p.Mode == "service") {

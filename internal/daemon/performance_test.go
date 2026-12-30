@@ -52,7 +52,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestCompanionReadLatency(t *testing.T) {
+func fakeCompanionDocker(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
@@ -75,6 +76,35 @@ func TestCompanionReadLatency(t *testing.T) {
 	if path, err := engine.DockerPath(); err != nil || !strings.EqualFold(bin, path) {
 		t.Skip("protected Docker selection ignores test PATH")
 	}
+	return dir
+}
+
+func TestNativeStatusWithoutDocker(t *testing.T) {
+	dir := fakeCompanionDocker(t)
+	s, _ := entryFixture(t)
+	if err := s.reset(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.sessions.Close()
+	for _, backend := range []string{"wsl2", "lima-vz", "podman"} {
+		s.bootBackend = backend
+		for _, section := range []string{"services", "all"} {
+			v, err := s.gateway(t.Context(), section)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, ok := v.(map[string]any)["services"].([]map[string]any); !ok || rows == nil || len(rows) != 0 {
+				t.Errorf("%s %s should return an empty services array", backend, section)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) {
+		t.Fatal("native status invoked Docker")
+	}
+}
+
+func TestCompanionReadLatency(t *testing.T) {
+	dir := fakeCompanionDocker(t)
 	s, a := entryFixture(t)
 	availabilitytest.Enable(t, s.root)
 	if err := s.reset(); err != nil {

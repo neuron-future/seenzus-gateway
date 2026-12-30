@@ -55,12 +55,14 @@ func TestDesktopOfflineResume(t *testing.T) {
 	p.Distribution.transport = roundTrip(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected network"); return nil, nil })
 	writeFixture(t, a.OfflinePath, "changed")
 	run := func() error { _, err := Run(t.Context(), p.Options); return err }
-	if !errors.Is(run(), ErrIntegrity) || len(f.events) > 0 {
+	var failure *StepError
+	if err := run(); !errors.Is(err, ErrIntegrity) || !errors.As(err, &failure) ||
+		failure.Step != "artifact" || failure.Reason != "integrity" || len(f.events) > 0 {
 		t.Fatal("corrupt runtime enabled")
 	}
 	writeFixture(t, a.OfflinePath, "payload")
-	if !errors.Is(run(), ErrRestartRequired) || opened != 0 {
-		t.Fatal("missing restart")
+	if err := run(); !errors.Is(err, ErrRestartRequired) || opened != 0 {
+		t.Fatal("missing restart", err)
 	}
 	// Simulate a relocated installer with only the core's authenticated cache.
 	a.OfflinePath = filepath.Join(p.Sandbox, "missing.bin")

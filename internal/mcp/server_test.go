@@ -91,6 +91,13 @@ func TestNineToolsAndReadOnly(t *testing.T) {
 			if meta["name"] != tc.name || ann["readOnlyHint"] != tc.read || ann["idempotentHint"] != tc.idempotent || ann["destructiveHint"] == nil || meta["description"] == "" {
 				t.Fatal("invalid descriptor", tc.name)
 			}
+			if tc.name == "seenzus_gateway_configure_connector" {
+				desc := meta["description"].(string)
+				if !strings.Contains(desc, "production relay") || !strings.Contains(desc, "authorization_url") ||
+					!strings.Contains(desc, "LAN claims require the operator to review and approve locally") {
+					t.Fatal("missing relay or local LAN approval guidance")
+				}
+			}
 			before := count
 			res := invoke(t, h, tc.name, tc.args)
 			expectError := readOnly && !tc.read

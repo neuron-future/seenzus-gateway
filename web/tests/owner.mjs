@@ -72,12 +72,13 @@ async function login(s, setup = false, remember = true) {
   await p.bringToFront();
   const form = p.locator(".owner-form");
   await form.waitFor();
+  await form.locator("[name=username]").fill("Test.Admin_7");
   if (setup) {
     const heading = s === sites[2] ? "设置本地管理员" : "升级本地登录";
     await p.getByRole("heading", {name: heading}).waitFor();
     await p.locator(".lang-toggle").click();
     await p.getByRole("heading", {name: s === sites[2] ? "Set up local owner" : "Upgrade local sign-in"}).waitFor();
-    await form.locator("[name=code]").fill(s.code);
+    await form.locator("[name=code]").fill(s.code.toLowerCase());
     s.password = randomBytes(18).toString("hex");
     await form.locator("[name=confirm]").fill(s.password);
   }
@@ -112,14 +113,24 @@ try {
   // This tab cannot receive a storage event from the other origin.
   await stale.bringToFront();
   const candidate = randomBytes(18).toString("hex");
-  await staleForm.locator("[name=code]").fill("expired");
+  await staleForm.locator("[name=code]").fill("123456");
   await staleForm.locator("[name=password]").fill(candidate);
   await staleForm.locator("[name=confirm]").fill(candidate);
+  await staleForm.locator("button").click();
+  await staleForm.getByText(/勿填 6 位短码/).waitFor(wait);
+  await staleForm.locator("[name=code]").fill("A".repeat(26));
+  for (const bad of ["😁".repeat(6), "中".repeat(171)]) {
+    await staleForm.locator("[name=password]").fill(bad);
+    await staleForm.locator("button").click();
+    await staleForm.getByText(/最多 512 字节/).waitFor(wait);
+  }
+  await staleForm.locator("[name=password]").fill(candidate);
   const rejected = stale.waitForResponse(r => r.url().endsWith("/owner-setup"));
   await staleForm.locator("button").click();
   assert.equal((await rejected).status(), 401);
   await stale.getByRole("heading", {name:"登录网关"}).waitFor(wait);
   assert.equal(await staleForm.locator("[name=code]").count(), 0);
+  assert.equal(await staleForm.locator("[role=alert]").count(), 0);
   assert.equal(await staleForm.locator("[name=password]").inputValue(), "");
   assert.equal(await stale.evaluate(() => performance.timeOrigin), navigationCount);
   await stale.close();

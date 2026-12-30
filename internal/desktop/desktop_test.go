@@ -155,6 +155,22 @@ func TestDesktopResume(t *testing.T) {
 	}
 }
 
+func TestDesktopFailureAdvice(t *testing.T) {
+	var message string
+	show := func(s string, confirm bool) bool {
+		if !confirm {
+			message = s
+		}
+		return true
+	}
+	run := func(context.Context, installer.Options, bool) (any, error) {
+		return nil, errors.Join(context.DeadlineExceeded, errors.New("private diagnostic"))
+	}
+	if install(t.Context(), installer.Options{}, "", show, run) != 1 || !strings.Contains(message, "timeout") || strings.Contains(message, "private diagnostic") {
+		t.Fatal("missing safe reason")
+	}
+}
+
 func TestDesktopConfirmationAndBrowserFailure(t *testing.T) {
 	calls := 0
 	var messages []string
@@ -179,5 +195,22 @@ func TestDesktopConfirmationAndBrowserFailure(t *testing.T) {
 	}
 	if install(t.Context(), installer.Options{ResumeOnly: true}, "", show, run) != 0 || len(messages) != 4 || !strings.Contains(messages[3], "手动重启") {
 		t.Fatal(messages)
+	}
+}
+
+func TestDesktopSafeLog(t *testing.T) {
+	dir := t.TempDir()
+	err := &installer.StepError{Step: "private diagnostic", Reason: "private diagnostic", Err: errors.New("private diagnostic")}
+	for range 3 {
+		msg := failureAdvice(err, dir)
+		if strings.Contains(msg, "private diagnostic") || strings.Contains(msg, dir) || !strings.Contains(msg, "%LOCALAPPDATA%") {
+			t.Fatal("unsafe advice")
+		}
+	}
+	path := filepath.Join(dir, "private")
+	files, errRead := os.ReadDir(path)
+	data, e := os.ReadFile(filepath.Join(path, "last-install.json"))
+	if errRead != nil || e != nil || len(files) != 1 || len(data) > 256 || strings.Contains(string(data), "private diagnostic") {
+		t.Fatal("unsafe log")
 	}
 }
