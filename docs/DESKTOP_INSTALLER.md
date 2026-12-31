@@ -1,4 +1,75 @@
-# 桌面安装包开发与验收
+# 桌面安装、下载校验与构建
+
+## v0.4.1 首次安装
+
+从[正式发行仓](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest)选择与电脑架构相符的附件。源码仓的 [v0.3.2](https://github.com/neuron-future/seenzus-gateway/releases/tag/v0.3.2) 仅作历史记录。以下说明适用于发布说明明确列出的包。原生包与 Docker 兼容包可能使用相同文件名，请先核对运行方式。
+
+1. 下载以 `windows-amd64-setup.zip` 或 `darwin-arm64-setup.zip` 结尾的文件和同名 `.zip.sha256`。先按下节检查，再完整解压。离线包中如有 `runtime.bin`，请保留原目录结构。
+2. Windows x64 打开 `SeenzusGatewaySetup.exe`。原生包需要 WSL 2，按系统提示确认启用。如需重启，请保存工作，手动重启并登录同一账号继续。Apple 芯片 Mac 打开 `seenzus Gateway Installer.app`，原生包使用 Lima VZ。两种原生包都无需安装 Docker。已有 Docker 数据时先核对原运行方式，安装器不会自动迁移。
+3. 等待健康检查，浏览器没有打开时使用安装器显示的本机地址。失败时保留步骤和原因，Windows 如提示已保存 `last-install.json`，可在本机查看最近一次失败的时间、步骤和原因。不要清空数据重试。
+4. 按需在这台电脑的交互终端运行 `seenzus-gateway owner-code`，刷新管理页并输入 26 位 Base32 确认码。现场码 5 分钟内有效。管理员账号区分大小写，1–32 个字符，英文字母开头，后续可用英文字母、数字、点、下划线和连字符。密码去掉首尾空白后至少 12 个字符，原文不超过 512 个 UTF-8 字节。
+
+   macOS 个人安装后若找不到命令，请用 `~/.local/bin/seenzus-gateway owner-code`，其他命令也用同一路径。若图形客户端找不到程序，将 MCP 配置的 `command` 改为 `~/.local/bin/seenzus-gateway` 展开后的绝对路径（运行 `echo "$HOME/.local/bin/seenzus-gateway"` 查看）。Windows 更新 PATH 后，请完全退出并重新打开终端和 AI 客户端。
+
+5. [连接助手和设备](../README.zh-CN.md#3-连接助手和设备)。本机 MCP 默认允许配置和控制，监测用途选 `--read-only`。可独立使用，也可让助手直接生成云端配对链接。接入米家前请核对[许可范围](../README.zh-CN.md#3-连接助手和设备)，用户确认不能扩大上游授权。写权限按设备服务统一检查，没有额外的 AI 限制。
+
+## First installation (v0.4.1)
+
+Check the [official releases page](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest) for the version, platform and runtime. The source repository’s v0.3.2 is historical. Verify the ZIP before extracting it. Keep any bundled runtime beside the installer in its original location.
+
+Open `SeenzusGatewaySetup.exe` on Windows x64 or `seenzus Gateway Installer.app` on Apple silicon. Native packages use WSL 2 or Lima VZ without Docker. If Windows requires a restart, save your work, restart and sign back into the same account. Docker-compatible packages require Docker and Compose. Existing Docker installations retain their runtime.
+
+Wait for the health check and use the local dashboard address shown by the installer. Follow [Connect your first device](../README.en.md#connect-your-first-device) for the optional local administrator, the 26-character setup code, local MCP permissions, direct cloud pairing and Xiaomi Home license review. Write-enabled assistants use the same device controls as other callers.
+
+If the command is missing after a personal macOS installation, run `~/.local/bin/seenzus-gateway owner-code` and use the same path for other commands. If the desktop client cannot find the executable, set the MCP `command` to the absolute path printed by `echo "$HOME/.local/bin/seenzus-gateway"`. On Windows, fully quit and reopen both the terminal and the AI client after PATH changes.
+
+## Offline verification
+
+**文件完整性 / File integrity.** 在下载目录执行适用的一行，将 `FILE.zip` 换成实际文件名。Run the command for your system in the download directory with the actual filename.
+
+| 平台 / Platform | 命令 / Command |
+|---|---|
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 .\FILE.zip` |
+| macOS | `shasum -a 256 FILE.zip` |
+| Linux | `sha256sum FILE.zip` |
+
+桌面包对比单独发布的 `.zip.sha256`，CLI 包对比同版外部 `SHA256SUMS.txt`。CLI 包内的同名文件只校验程序。Compare all 64 hex digits against the matching desktop sidecar or the external CLI checksum list. Stop on a missing entry or mismatch. The checksum inside a CLI archive covers the executable only.
+
+**分发签名 / Signed distribution.** `distribution/v1` 绑定版本、引擎镜像摘要引用、OTA 清单、四个 CLI ZIP 的摘要表及 Debian 对应源码摘要表。单独发布的桌面 setup ZIP 不在四包清单中。The signature authenticates these references and lists. Verify the downloaded files against the signed lists separately. Standalone setup ZIPs are outside the four CLI entries.
+
+1. 取得经独立确认的发布公钥，保存为 `trusted-public.hex`（32 字节公钥的 64 位十六进制文本）。Use a release key verified through an independent trusted channel. A key downloaded alongside the files alone cannot establish trust.
+2. 在受信源码目录下建立本地 `proof` 目录。从发行仓的**同一版本标签**取 `ota/stable/ota-manifest.json`、`ota/stable/engine-debian-packages.tsv`，以及 `ota/stable/v0.4.1/` 下的 `distribution-v1.sig`、`installer-SHA256SUMS.txt` 和 `engine-debian-sources.SHA256SUMS.txt`。将这五个文件与公钥放在 `proof` 下。Use the matching release tag for all five files, preserve the exact bytes and place them directly in `proof` with the trusted public key. Do not substitute a later stable manifest.
+3. 从对应的受信源码根目录用 Python 3.11+ 和 `cryptography` 运行以下代码。以实际标签替换示例，任何错误均应停止。Run the following Python code offline from the corresponding trusted source tree. Set the expected tag explicitly and stop on any error.
+
+```python
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "scripts")
+import distribution
+
+def load(name):
+    return (Path("proof") / name).read_bytes()
+
+distribution.verify(
+    "v0.4.1",
+    load("ota-manifest.json"),
+    load("engine-debian-packages.tsv"),
+    {name: load(name) for name in distribution.PROOFS},
+    load("trusted-public.hex").strip(),
+)
+print("Distribution signature verified")
+```
+
+4. 逐字节核对外部 `SHA256SUMS.txt` 与已验签的 `installer-SHA256SUMS.txt`，再校验所选 CLI ZIP。引擎按清单中的完整镜像摘要核对，对应源码从 `engine-sources-v0.4.1` 获取。Match the external CLI list to the verified installer list byte for byte, then check the ZIP. Compare the engine image by digest and verify the Debian inventory and source archive or parts against the verified source list.
+
+**系统信任 / Platform trust**
+
+CLI ZIP 要核对外部 `SHA256SUMS.txt` 并用独立确认的公钥离线验证 `distribution/v1`。另发的桌面 setup ZIP 不在四包签名清单内，请核对同名 `.zip.sha256`，并验证 Windows 代码签名或 macOS Developer ID 签名与公证。如 macOS Gatekeeper 或 Windows SmartScreen 提示无法验证开发者，请暂停，通过独立可信渠道核实发布者身份或签名证明。仅凭下载来源和摘要一致不能放行。
+
+For CLI ZIPs, check the external `SHA256SUMS.txt` and verify `distribution/v1` offline with an independently trusted key. Separate desktop setup ZIPs are outside the four signed CLI entries. Check the matching `.zip.sha256` and verify Windows code signing or macOS Developer ID signing and notarization. If macOS Gatekeeper or Windows SmartScreen cannot verify the developer, stop and independently verify the publisher or signature through a trusted channel. The download location and a matching checksum alone are insufficient.
+
+## 开发与验收
 
 本分支提供 Windows x64 图形 EXE 和 Apple Silicon macOS 应用的构建入口。原生包使用 Windows WSL2 或 macOS Lima VZ 来宾中的 rootless Podman。省略运行包输入时构建 Docker 兼容包。正式分发前，构建方须提供并独立验签对应的运行包、核准引擎镜像和清单摘要，并完成 #61 实机验收。脚本不会发布、签名、改动系统启动项或运行安装程序。
 

@@ -13,44 +13,64 @@
 
 网关不能定时、联动，也不能在外面控制。想要这些，或者想和别人一起用，可以连接 seenzus：[国内](https://app.seenzus.cn/?source=gateway) · [境外](https://seenzus.ai/?source=gateway)。这是可选的。
 
-## 开始之前
+## 第一次安装（v0.4.1）
 
-> [!IMPORTANT]
-> **这台机器要先装好并启动 Docker（含 Docker Compose）。** 安装程序会检查，但不会替你安装。
+从[正式发行仓](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest)核对版本、平台和运行方式。源码仓的 [v0.3.2](https://github.com/neuron-future/seenzus-gateway/releases/tag/v0.3.2) 仅供历史查阅。若最新正式版仍低于 v0.4.1，请按所下载版本的说明操作。已有安装先看[保留数据换包](docs/INSTALL.md#保留数据换包)。
 
-| 准备 | 说明 |
+| 你的电脑 | 首装选择 |
 |---|---|
-| 系统 | Windows（x64）、macOS（Apple 芯片）、Linux（x64 或 ARM64）。NAS 版延期，本次请勿部署。 |
-| Docker | macOS 推荐轻量的 OrbStack，也可用 Docker Desktop。Windows 用 Docker Desktop，Linux 用 Docker Engine 加 Compose 插件。 |
-| 网络 | 首次安装要联网下载组件。 |
-| AI 助手 | 能在这台机器上运行命令，并支持 MCP。 |
+| Windows x64 | 选发行说明标为**原生**的 `windows-amd64-setup.zip` 结尾的包。完整解压后打开 `SeenzusGatewaySetup.exe`。按提示启用 WSL 2，若需重启，保存工作后手动重启并登录原账号。 |
+| Apple 芯片 Mac | 选标为**原生**的 `darwin-arm64-setup.zip` 结尾的包。解压后打开 `seenzus Gateway Installer.app`，按提示允许虚拟化。 |
+| Linux x64 / ARM64，或继续使用 Docker | 选对应平台 CLI ZIP，先启动 Docker 和 Compose，按[安装指南](docs/INSTALL.md)操作。NAS 版延期。 |
 
-## 让 AI 来安装
+原生桌面包通过 WSL 2 或 Lima VZ 运行引擎，无需安装 Docker。**仅凭文件名无法区分原生包和 Docker 兼容包**。下载前看发行说明，运行前按下表核验。首次安装可能联网。已有 Docker 数据不会自动迁移到原生环境。
 
-首次安装时，复制下面四行发给 AI 助手。已经安装过，请看[保留数据换包](docs/INSTALL.md#保留数据换包)。
+### 下载后，先核对再打开
+
+| 要确认什么 | 操作 |
+|---|---|
+| 文件是否完整 | 桌面 ZIP 下载同名 `.zip.sha256`，CLI ZIP 下载同版外部 `SHA256SUMS.txt`。将下列命令里的 `FILE.zip` 换成实际文件名，逐位比对同名条目的 64 位摘要。缺失或不符就停止。 |
+| 分发内容是否获签 | 用独立确认的发布公钥离线验证 `distribution/v1`。它绑定四个 CLI ZIP 的清单、引擎镜像引用、OTA 清单和 Debian 对应源码清单。单独提供的 setup ZIP 不在这四项中。详见[验签步骤](https://github.com/neuron-future/seenzus-gateway/blob/main/docs/DESKTOP_INSTALLER.md#offline-verification)。 |
+| 系统能否确认发布者 | 桌面 setup ZIP 还需验证 Windows 代码签名或 macOS Developer ID 签名与公证。如 macOS Gatekeeper 或 Windows SmartScreen 提示无法验证开发者，请暂停，通过独立可信渠道核实发布者身份或签名证明。仅凭下载来源和摘要一致不能放行。 |
+
+- Windows PowerShell 用 `Get-FileHash -Algorithm SHA256 .\FILE.zip`
+- macOS 用 `shasum -a 256 FILE.zip`
+- Linux 用 `sha256sum FILE.zip`
+
+## 接入第一台设备
+
+1. **打开本机管理页。** 安装完成后等健康检查通过。浏览器没打开时，用安装器显示的本机地址，默认是 [127.0.0.1:9792](http://127.0.0.1:9792/)。独立使用无需注册 seenzus。
+2. **按需设置本地管理员。** 在网关电脑的交互终端运行 `seenzus-gateway owner-code`，刷新管理页。自定账号和至少 12 个字符的密码，填入完整的 26 位 Base32 确认码（A–Z、2–7）。现场码 5 分钟有效，重新签发会使旧码失效。只在本机填写，不要发给助手。
+
+   macOS 个人安装后若找不到命令，请用 `~/.local/bin/seenzus-gateway owner-code`，其他命令也用同一路径。若图形客户端找不到程序，将 MCP 配置的 `command` 改为 `~/.local/bin/seenzus-gateway` 展开后的绝对路径（运行 `echo "$HOME/.local/bin/seenzus-gateway"` 查看）。Windows 更新 PATH 后，请完全退出并重新打开终端和 AI 客户端。
+3. **选择助手权限。** 以 Codex 为例，在本机运行 `seenzus-gateway mcp config --client codex --target local`，将输出合并到客户端配置后重启客户端。默认允许配置网关、接入和控制设备。只需查看时，生成配置前在命令末尾加 `--read-only`。
+4. **选择独立使用或连接 seenzus。** 要连云时，告诉助手选择国内或国际服务，打开助手返回的云端配对链接，核对空间并授权。回复「我已完成授权」让助手检查绑定、在线和设备目录，或回复「取消」。以后也能从独立使用切换到连云。
+5. **添加设备并回读。** 搜索品牌，在本机授权并选择家庭。让助手读取一盏灯的状态，手动切换后再读一次。
+
+**米家许可范围**
+
+网关源码和安装包均未捆绑米家集成（`xiaomi_home`）。米家集成及相关米家云 API 仅授权个人为非商业目的使用 Home Assistant。如需将该集成或 API 用于其他软件、应用、Web 服务、商业化或云服务，或有任何超出许可范围的用途，须另行取得权利人书面许可。使用“小米”“米家”等相关名称推广使用该组件的软件或硬件，也须另行取得权利人书面许可。请先阅读[固定上游许可](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)，确认用途获准后再批准下载。
+
+> [!WARNING]
+> 所有已接入设备都按相同权限和服务规则控制，网关不再为 AI 额外拦截高风险操作。写权限可能包括开锁和报警撤防。请只授权可信客户端，保留手动控制方式。
+
+## 让助手安装 CLI 包
+
+若选择命令行安装，可把下面四行发给能在本机运行命令的助手。
 
 ```text
-请从 https://github.com/neuron-future/seenzus-gateway-releases/releases/latest 获取适合这台电脑的正式版，首次安装 seenzus Gateway。
+请从 https://github.com/neuron-future/seenzus-gateway-releases/releases/latest 获取适合这台电脑的正式版 CLI ZIP，首次安装 seenzus Gateway。
 核验安装包后按包内 SKILL.md 操作。发现已有安装先停下，让我选择客户端和权限。
 先告诉我要下载什么、会改哪些文件和端口。我确认一次后，请完成安装和健康检查。
 带我选择独立使用或连接 seenzus，再接入第一台设备并核对读数。授权由我在本机完成。
 ```
 
-请保留完整解压目录。若 macOS 的 Gatekeeper 因无法验证开发者而拦截首次运行，核对来源和摘要后，在「系统设置 → 隐私与安全性」点「仍要打开」。遇到安装问题，见[安装与更新](docs/INSTALL.md)。
-
-## 怎么工作
-
-1. **安装。** 确认预演列出的固定摘要镜像、文件和端口后，助手会按需匿名拉取镜像、重新预演、安装并检查健康。macOS 无需注销，重启 AI 客户端或在 Orca 等支持的客户端新开对话，说「继续设置 seenzus Gateway」。仅 Linux 用户组变更或 Windows 新 PATH 仍未生效时，才可能需要重新登录系统。
-2. **选择是否绑定。** 独立使用无需先创建账号或设置后台密码。选择独立后仍可主动连接 seenzus。
-3. **接入。** 选一台设备，在本机页面授权后点「我已完成授权」，助手会复查状态。
-4. **回读。** 让 AI 列出设备并读状态。改变传感器读数后再读一次。只想查看时选只读连接。
-
-网关不带 AI 模型，理解和对话由你自己的 AI 助手完成。
+请保留完整解压目录。网关不带 AI 模型，理解和对话由你自己的 AI 助手完成。
 
 ## 常见问题
 
 **安装会改动什么？**
-会装一个网关程序，设成登录后自动启动；新建一个数据目录；使用预先核验的固定摘要 Docker 镜像，并常驻运行一个引擎容器。选了 AI 客户端时，还会在它的配置里加一项，并放一份操作说明。网页和引擎只在本机开放端口。每个系统改哪些文件，见[安装会改动什么](docs/INSTALL.md#安装会改动什么)。安装前可以先预览，卸载时默认保留数据。
+个人版在登录后启动，建立本机数据目录，并在所选原生环境或 Docker 中运行引擎。选了 AI 客户端时，还会在它的配置里加一项，并放一份操作说明。网页和引擎只在本机开放端口。每个系统改哪些文件，见[安装会改动什么](docs/INSTALL.md#安装会改动什么)。安装前可以先预览，卸载时默认保留数据。
 
 **支持哪些品牌？**
 让 AI 按品牌或型号搜索，例如美的。只尝试当前版本开放的集成。不同型号和地区的情况不一样，我们不保证每一款都能接。

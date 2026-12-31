@@ -13,44 +13,64 @@ Every brand of device comes with its own app. seenzus Gateway connects them to a
 
 The gateway cannot set timers, link devices or give control while you are away. For these, or to share with other people, you can connect seenzus: [China](https://app.seenzus.cn/?source=gateway) · [International](https://seenzus.ai/?source=gateway). This is optional.
 
-## Before you start
+## First installation (v0.4.1)
 
-> [!IMPORTANT]
-> **Install and start Docker with Docker Compose on the machine first.** The installer checks for them but does not install them.
+Check the version, platform and runtime on the [official releases page](https://github.com/neuron-future/seenzus-gateway-releases/releases/latest). The source repository retains [v0.3.2](https://github.com/neuron-future/seenzus-gateway/releases/tag/v0.3.2) for historical reference. If the latest release is older than v0.4.1, follow its own instructions. Already installed? See [Replacing a personal installation](docs/INSTALL.md#replacing-a-personal-installation).
 
-| You need | Details |
+| Your computer | What to download and open |
 |---|---|
-| System | Windows (x64), macOS (Apple silicon) or Linux (x64 or ARM64). NAS deployment is deferred. |
-| Docker | On macOS, try OrbStack for a lightweight setup or use Docker Desktop. Use Docker Desktop on Windows or Docker Engine with the Compose plugin on Linux. |
-| Network | The first installation downloads components. |
-| AI agent | It must be able to run commands on this machine and support MCP. |
+| Windows x64 | Choose the **native** package ending in `windows-amd64-setup.zip`. Extract everything and open `SeenzusGatewaySetup.exe`. Follow the prompts to enable WSL 2. If a restart is required, save your work, restart manually and sign back into the same account. |
+| Apple silicon Mac | Choose the **native** package ending in `darwin-arm64-setup.zip`. Extract it and open `seenzus Gateway Installer.app`. Follow the virtualization prompts. |
+| Linux x64 / ARM64 or an existing Docker setup | Choose the CLI ZIP for your platform. Start Docker and Compose and follow the [installation guide](docs/INSTALL.md). NAS deployment is deferred. |
 
-## Let your AI install it
+Native installers use WSL 2 or Lima VZ and need no Docker installation. **Check the release notes for the runtime.** Docker-compatible installers can have the same filename. The first installation may need network access. Existing Docker data stays on its original runtime.
 
-Copy these four lines to your AI assistant for a first installation. For an existing installation, see [Replacing a personal installation](docs/INSTALL.md#replacing-a-personal-installation).
+### Verify before opening
+
+| Check | What to do |
+|---|---|
+| File integrity | Download the matching `.zip.sha256` for a desktop ZIP or the release’s external `SHA256SUMS.txt` for a CLI ZIP. Replace `FILE.zip` below with your filename. Compare all 64 hex digits on the matching line. Stop if the entry is missing or differs. |
+| Signed distribution | Use an independently trusted release key to verify `distribution/v1` offline. It binds the list of four CLI ZIPs, the engine image reference, the OTA manifest and the Debian source checksums. Separate setup ZIPs are outside that list. See [offline verification](https://github.com/neuron-future/seenzus-gateway/blob/main/docs/DESKTOP_INSTALLER.md#offline-verification). |
+| Publisher identity | For desktop setup ZIPs, also verify Windows code signing or macOS Developer ID signing and notarization. If macOS Gatekeeper or Windows SmartScreen cannot verify the developer, stop and independently verify the publisher or signature through a trusted channel. The download location and a matching checksum alone are insufficient. |
+
+- Windows PowerShell — `Get-FileHash -Algorithm SHA256 .\FILE.zip`
+- macOS — `shasum -a 256 FILE.zip`
+- Linux — `sha256sum FILE.zip`
+
+## Connect your first device
+
+1. **Open the dashboard.** Wait for the health check. If the browser stays closed, open the local address shown by the installer, normally [127.0.0.1:9792](http://127.0.0.1:9792/). Independent use needs no seenzus account.
+2. **Set up a local administrator if needed.** Run `seenzus-gateway owner-code` in an interactive terminal on the gateway computer and refresh the dashboard. Choose a username and a password of at least 12 characters. Enter the full 26-character Base32 code (A–Z, 2–7). A newly issued code replaces the old one and expires in five minutes. Keep it and your password out of chat.
+
+   If the command is missing after a personal macOS installation, run `~/.local/bin/seenzus-gateway owner-code` and use the same path for other commands. If the desktop client cannot find the executable, set the MCP `command` to the absolute path printed by `echo "$HOME/.local/bin/seenzus-gateway"`. On Windows, fully quit and reopen both the terminal and the AI client after PATH changes.
+3. **Choose your assistant’s permissions.** For Codex, run `seenzus-gateway mcp config --client codex --target local` on this computer. Merge the output into the client configuration and restart the client. Local MCP allows gateway configuration, onboarding and device control by default. For monitoring only, append `--read-only` before generating the configuration.
+4. **Stay independent or connect seenzus.** For cloud pairing, tell your assistant to use China or International. Open the cloud link it returns, check the space and authorize. Reply “Authorization complete” to check binding, connectivity and the device catalog, or “Cancel” to stop. You can pair later.
+5. **Add a device and check its state.** Search by brand, authorize locally and select a home. Ask your assistant for a light’s state, flip its switch by hand and check again.
+
+**Xiaomi Home license scope**
+
+Neither the gateway source tree nor its packages bundle the Xiaomi Home integration (`xiaomi_home`). The license covers the integration and related Xiaomi Home cloud APIs only for personal, noncommercial use of Home Assistant. Obtain separate written permission from the rights holder for use in other software, apps or web services, for commercial use or cloud services, or for any other use outside the license. You also need separate written permission to use Xiaomi-related names to promote software or hardware that uses the component. Read the [pinned upstream license](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md) and confirm your use is authorized before approving the download.
+
+> [!WARNING]
+> All connected devices use the same permission and service checks. The gateway applies no extra AI-specific restrictions. Write access can include unlocking doors and disarming alarms. Trust only selected clients and keep physical controls available.
+
+## Let your assistant install the CLI package
+
+For a first CLI installation, send these four lines to an assistant that can run commands on the gateway computer.
 
 ```text
-Install seenzus Gateway on this computer for the first time using the stable release at https://github.com/neuron-future/seenzus-gateway-releases/releases/latest.
+Install seenzus Gateway on this computer for the first time using the stable CLI ZIP at https://github.com/neuron-future/seenzus-gateway-releases/releases/latest.
 Verify the package and follow its SKILL.md. Stop if already installed. Let me choose my client and permissions.
 Show me the download, file changes and ports. Once I approve, complete the installation and health checks.
 Help me choose independent use or connect seenzus, then add my first device and verify its readings. I’ll authorize locally.
 ```
 
-Keep the extracted directory. If macOS Gatekeeper cannot verify the developer on first launch, verify the source and checksum before choosing **Open Anyway** in System Settings → Privacy & Security. See [Installation and updates](docs/INSTALL.md) for troubleshooting.
-
-## How it works
-
-1. **Install.** Approve the pinned image, files and ports in one preview. Your assistant pulls the image anonymously if needed, repeats the preview, installs and checks health. On macOS, no sign-out is needed. Restart the AI client or open a new chat in a client like Orca and say “Continue setting up seenzus Gateway”. Sign out and back in only if Linux group changes or a new Windows PATH have yet to take effect.
-2. **Decide whether to link an account.** Independent use needs no account or dashboard password setup. You can still connect seenzus later.
-3. **Connect.** Choose a device, authorize on the local page and select “Authorization complete” to recheck status.
-4. **Read back.** Ask your AI to list devices and read the sensor. Change the reading and check it again. Select read-only access for observation.
-
-The gateway does not include an AI model. Your own AI agent handles the conversation.
+Keep the extracted directory. Your own assistant provides the AI model.
 
 ## FAQ
 
 **What does the installation change?**
-It installs a gateway program that starts when you log in, creates a data directory, uses the verified, preloaded Docker image, and keeps one engine container running. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
+The personal installation starts at sign-in, creates a local data directory and runs the engine in the selected native runtime or Docker. If you choose an AI client, it also adds an entry to that client's configuration and a file with instructions. The web page and the engine open ports on this machine only. See [what the installation changes](docs/INSTALL.md#安装会改动什么) (in Chinese) for the files on each system. You can preview first, and uninstalling keeps your data by default.
 
 **Which brands are supported?**
 Ask your AI to search by brand or model, for example Midea. Choose an integration available in this release. Results vary by model and region, and we cannot promise that every device works.

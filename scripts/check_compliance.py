@@ -20,7 +20,7 @@ ENGINE = "2026.12.2"
 TARGETS = ("windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64")
 LEGAL = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
 GUIDES = ("SKILL.md", "docs/INSTALL.md", "docs/CONTROL_API.md", "docs/ARCHITECTURE.md")
-# The home pages stay free of upstream product names. Attribution is in LEGAL.
+# The only permitted upstream product reference on each home page states license scope.
 HOME = ("README.md", "README.en.md")
 DEVELOPMENT = "docs/DEVELOPMENT.md"
 PANTHER = ("deploy/panther-x2/install-panther-x2.sh", "deploy/panther-x2/verify-panther-x2.sh", "docs/PANTHER_X2.md")
@@ -271,7 +271,16 @@ def check_marks(names):
             continue
         text = read(name)
         require(not BADGE.search(text), f"Disallowed endorsement: {name}")
-        if name in (*GUIDES, DEVELOPMENT):
+        if name in (*HOME, "README.zh-CN.md"):
+            # Permit one exact license limitation, never a product claim or endorsement.
+            limitation = ("The license covers the integration and related Xiaomi Home cloud APIs only for personal, noncommercial use of Home Assistant."
+                          if name == "README.en.md" else
+                          "米家集成及相关米家云 API 仅授权个人为非商业目的使用 Home Assistant。")
+            license_link = ("(https://github.com/XiaoMi/ha_xiaomi_home/blob/"
+                            "75b3acb6325a3a8d295688b13904737d6738a6a5/LICENSE.md)")
+            require(limitation in text and license_link in text, f"Missing Xiaomi license scope or link: {name}")
+            text = text.replace(limitation, "", 1).replace(license_link, "", 1)
+        elif name in (*GUIDES, DEVELOPMENT):
             # Permit factual statements about the engine and the brand asset service.
             text = re.sub(r"\b(?:Home Assistant|HA) (?:Core|brands CDN)\b", "upstream", text)
             text = text.replace("independent of Home Assistant and the Open Home Foundation", "independent")

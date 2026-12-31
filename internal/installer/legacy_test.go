@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -375,6 +376,23 @@ func fixtureDocker(t *testing.T, sandboxDir string) {
 	}
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 }
+
+// A linker override changes BuildVersion but leaves the embedded Compose
+// sample untouched. Only normalize the default control image in that sample.
+var sampleControlImage = regexp.MustCompile(`\$\{SEENZUS_GATEWAY_IMAGE:-seenzus-gateway:[0-9]+\.[0-9]+\.[0-9]+\}`)
+
+func legacyControlImage(raw string) string {
+	const prefix = "${SEENZUS_GATEWAY_IMAGE:-seenzus-gateway:"
+	current := prefix + config.BuildVersion + "}"
+	if !strings.Contains(raw, current) {
+		current = sampleControlImage.FindString(raw)
+		if current == "" {
+			return raw
+		}
+	}
+	return strings.Replace(raw, current, prefix+"0.3.2}", 1)
+}
+
 func retainedRoot(t *testing.T, eol string, replay bool) {
 	p := sandbox(t)
 	p.NoHosts = true
@@ -396,7 +414,7 @@ func retainedRoot(t *testing.T, eol string, replay bool) {
 	var legacy []string
 	for _, line := range strings.Split(readFixture(t, full), "\n") {
 		if !strings.Contains(line, "SEENZUS_GATEWAY_COMMUNITY_SOURCES:") {
-			legacy = append(legacy, strings.Replace(line, "seenzus-gateway:0.4.0", "seenzus-gateway:0.3.2", 1))
+			legacy = append(legacy, legacyControlImage(line))
 		}
 	}
 	writeFixture(t, full, strings.Join(legacy, "\n"))
@@ -646,7 +664,7 @@ func TestRetainedBaselineMachine(t *testing.T) {
 	for _, name := range []string{"compose.machine.yml", "compose.full.yml", "compose.base.yml"} {
 		path := filepath.Join(dir, name)
 		raw := strings.ReplaceAll(readFixture(t, path), config.BuiltinEngine, "seenzus-gateway-engine:2026.12.1")
-		writeFixture(t, path, strings.ReplaceAll(raw, "seenzus-gateway:0.4.0", "seenzus-gateway:0.3.2"))
+		writeFixture(t, path, legacyControlImage(raw))
 	}
 	pin := config.EngineRepository + "@sha256:" + strings.Repeat("a", 64)
 	prior := config.EngineRepository + "@sha256:" + strings.Repeat("c", 64)
