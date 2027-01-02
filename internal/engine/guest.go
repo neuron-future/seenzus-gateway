@@ -44,12 +44,6 @@ func runLocalInput(ctx context.Context, stdin io.Reader, bin string, args ...str
 		return "", ctx.Err()
 	}
 	if err != nil {
-		// test(1) distinguishes a false predicate from execution errors.
-		var exit *exec.ExitError
-		if runtime.GOOS == "windows" && len(args) == 11 && args[7] == "/usr/bin/test" && args[8] == "!" && args[9] == "-e" &&
-			args[10] == "/proc/sys/fs/binfmt_misc/WSLInterop" && errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return "", errWSLPolicy
-		}
 		return "", config.NewError(4, "runtime_command", "Local runtime command failed. Check the installed runtime and guest permissions.")
 	}
 	return strings.TrimSpace(string(out)), nil

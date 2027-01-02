@@ -110,6 +110,12 @@ func simulateOCI(t *testing.T, platform string) *simulatedOCI {
 	s := &simulatedOCI{ociRuntime: r, t: t, id: strings.Repeat("c", 64), cid: strings.Repeat("d", 64), template: strings.ReplaceAll(string(template), "\r\n", "\n"), rootless: "true", arch: runtime.GOARCH, repo: r.pin, owner: c.Project(), link: liveBridge}
 	r.run = s.command
 	r.wsl = func() (string, error) { return "wsl.exe", nil }
+	r.guardWSL = func(name, path string, probe func(uint64, uint64) error) error {
+		if name != s.guestName() || path != RuntimeDir(root, r.bundle) {
+			t.Fatal("wrong WSL probe registration")
+		}
+		return probe(15, 7)
+	}
 	r.verifyWSL = func(name, path string) error {
 		if name != s.guestName() || path != RuntimeDir(root, r.bundle) {
 			t.Fatal("wrong guest")
@@ -146,13 +152,10 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 			s.t.Fatal("unsafe WSL invocation")
 		}
 		a = a[len(prefix):]
-		if a[0] == "/usr/bin/test" {
-			return "", nil
+		if slices.Equal(a, []string{"/bin/sh", "-c", wslInteropProbe}) {
+			return wslPolicy + "\n\x00" + wslPID1 + "\x00" + wslRunDir + wslControl, nil
 		}
-		if a[0] == "/usr/bin/cat" {
-			if a[1] == "/etc/wsl.conf" {
-				return wslPolicy, nil
-			}
+		if slices.Equal(a, []string{"/usr/bin/cat", "/proc/self/mountinfo"}) {
 			return s.mountInfo(), nil
 		}
 	case "darwin":

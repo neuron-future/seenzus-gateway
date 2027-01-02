@@ -34,6 +34,10 @@ func WSLPath() (string, error) {
 }
 
 func checkWSL(name, root string) error {
+	return withWSLRegistration(name, root, nil)
+}
+
+func withWSLRegistration(name, root string, probe func(registry.Key) error) error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Lxss`, registry.ENUMERATE_SUB_KEYS)
 	if errors.Is(err, registry.ErrNotExist) {
 		return os.ErrNotExist
@@ -56,18 +60,103 @@ func checkWSL(name, root string) error {
 			k.Close()
 			continue
 		}
+		defer k.Close()
 		version, _, e := k.GetIntegerValue("Version")
 		location, _, pathErr := k.GetStringValue("BasePath")
-		k.Close()
 		if !safeRuntimePath(filepath.Join(root, "guest"), true) {
 			return ErrRuntimeIntegrity
 		}
 		if e != nil || version != 2 || pathErr != nil || !strings.EqualFold(filepath.Clean(strings.TrimPrefix(location, `\\?\`)), filepath.Join(root, "guest")) {
 			return errors.New("unexpected WSL guest version or installation path")
 		}
+		if probe != nil {
+			observable, err := registry.OpenKey(k, "", registry.QUERY_VALUE|registry.NOTIFY)
+			if err != nil {
+				return errWSLProbe
+			}
+			defer observable.Close()
+			return probe(observable)
+		}
 		return nil
 	}
 	return os.ErrNotExist
+}
+
+// WSL 2.7.11 s_GetCreateProcessContext reads this registration for each
+// launch. ApplyGlobalFlagsOverride masks its Flags with DistributionFlags.
+// Watch the inputs across --exec, including a change followed by a restore.
+func guardWSLProbe(name, root string, probe func(uint64, uint64) error) error {
+	return withWSLRegistration(name, root, func(distro registry.Key) error {
+		services, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services`, registry.NOTIFY|registry.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			return errWSLProbe
+		}
+		defer services.Close()
+		return observeWSLFlags(distro, services, probe)
+	})
+}
+
+type wslFlagWatches []windows.Handle
+
+func (w *wslFlagWatches) watch(key registry.Key, filter uint32) error {
+	// A new registration can reset its event. Never reuse an earlier
+	// one-shot watch's event, even when that watch has already fired.
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	*w = append(*w, event) // owned by close even if registration fails
+	return windows.RegNotifyChangeKeyValue(windows.Handle(key), false, filter|windows.REG_NOTIFY_THREAD_AGNOSTIC, event, true)
+}
+
+func (w *wslFlagWatches) close() {
+	for _, event := range *w {
+		windows.CloseHandle(event)
+	}
+}
+
+func (w wslFlagWatches) check() error {
+	state, err := windows.WaitForMultipleObjects(w, false, 0)
+	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errWSLFlagsChanged
+	}
+	return nil
+}
+
+func observeWSLFlags(distro, services registry.Key, probe func(uint64, uint64) error) error {
+	var watches wslFlagWatches
+	defer watches.close()
+	// LxssManager can be absent. Observe creation before relying on the
+	// upstream default of all flags allowed when the override is missing.
+	if watches.watch(distro, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil || watches.watch(services, windows.REG_NOTIFY_CHANGE_NAME) != nil {
+		return errWSLProbe
+	}
+	manager, err := registry.OpenKey(services, "LxssManager", registry.QUERY_VALUE|registry.NOTIFY)
+	if err == nil {
+		defer manager.Close()
+		if watches.watch(manager, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil {
+			return errWSLProbe
+		}
+	} else if !errors.Is(err, registry.ErrNotExist) {
+		return errWSLProbe
+	}
+	user, typ, err := distro.GetIntegerValue("Flags")
+	if err != nil || typ != registry.DWORD {
+		return errWSLProbe
+	}
+	machine := uint64(0xffffffff)
+	if manager != 0 {
+		flags, typ, err := manager.GetIntegerValue("DistributionFlags")
+		if err == nil && typ == registry.DWORD {
+			machine = flags
+		} else if !errors.Is(err, registry.ErrNotExist) {
+			return errWSLProbe
+		}
+	}
+	if err := probe(user, machine); err != nil {
+		return err
+	}
+	return watches.check()
 }
 
 func installWSL(ctx context.Context, name, root string) error {

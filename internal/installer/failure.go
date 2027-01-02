@@ -45,7 +45,8 @@ func StepFailure(step string, err error) error {
 		}
 	case errors.As(err, &fault):
 		switch fault.Code {
-		case "installer_options", "install_busy", "startup_pending", "docker_unavailable":
+		case "installer_options", "install_busy", "startup_pending", "docker_unavailable",
+			"runtime_wsl_policy", "runtime_wsl_probe", "runtime_wsl_mount_cancelled":
 			reason = fault.Code
 		}
 	}

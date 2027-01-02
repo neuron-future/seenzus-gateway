@@ -239,19 +239,104 @@ func wslMountResult(ctx context.Context, err error) error {
 	return err
 }
 
+// WSL2 binfmt registrations are VM-wide. Read the policy, PID identity and
+// fallback sockets in one --exec. Never emit the value of WSL_INTEROP.
+const wslInteropProbe = `set -e
+if [ "${WSL_INTEROP+x}" = x ]; then echo exposed; exit 0; fi
+pid=1
+if [ -L /run/WSL/1_interop ]; then
+  target=$(/usr/bin/readlink /run/WSL/1_interop)
+  pid=${target#/run/WSL/}
+  pid=${pid%_interop}
+  case "$pid" in ''|*[!0-9]*) echo invalid; exit 0;; esac
+  [ "$target" = "/run/WSL/${pid}_interop" ] || { echo invalid; exit 0; }
+fi
+/usr/bin/cat /etc/wsl.conf
+printf '\0'
+/usr/bin/cat "/proc/$pid/status"
+printf '\0'
+exec /usr/bin/find /run -maxdepth 2 \
+  \( -path /run -o -path /run/WSL \) -printf '%y:%U:%p\0' \
+  -o -prune -path '/run/WSL/*_interop' -printf '%y:%U:%f:%l\0'`
+
+var errWSLProbe = config.NewError(4, "runtime_wsl_probe", "Cannot verify the active WSL guest interop policy.")
+var errWSLFlagsChanged = errors.New("WSL registration changed during verification")
+var wslInitSocket = regexp.MustCompile("^s:0:([1-9][0-9]{0,9})_interop:$")
+
+func (r *ociRuntime) checkWSLInterop(ctx context.Context) error {
+	probe := func(user, machine uint64) error {
+		// WSL 2.7.11 LxssCreateProcess.h: both bits must reach the new
+		// session. Otherwise an enabled init can appear to have no relay.
+		// Never set these flags. Refuse to infer anything if masked.
+		const required = 0x1 | 0x4 // ENABLE_INTEROP | ENABLE_DRIVE_MOUNTING
+		if user&machine&required != required {
+			return errWSLProbe
+		}
+		raw, err := r.guest(ctx, "/bin/sh", "-c", wslInteropProbe)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if err != nil {
+			return errWSLProbe
+		}
+		if !validWSLProbe(raw) {
+			return errWSLPolicy
+		}
+		return nil
+	}
+	// Cold start may update registration metadata. Discard the whole
+	// observation on change and allow one fresh sample under the same deadline.
+	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := r.guardWSL(r.guestName(), RuntimeDir(r.client.Root, r.bundle), probe)
+		switch {
+		case errors.Is(err, errWSLFlagsChanged):
+			continue
+		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errWSLPolicy):
+			return err
+		default:
+			return errWSLProbe
+		}
+	}
+	return errWSLProbe
+}
+
+func validWSLProbe(raw string) bool {
+	conf, rest, ok := strings.Cut(raw, "\x00")
+	if !ok || strings.TrimSuffix(conf, "\n") != wslPolicy {
+		return false
+	}
+	status, listing, ok := strings.Cut(rest, "\x00")
+	entries, dirs := strings.CutPrefix(listing, "d:0:/run\x00d:0:/run/WSL\x00")
+	if !ok || !dirs || !strings.Contains(status+"\n", "\nUid:\t0\t0\t0\t0\n") {
+		return false
+	}
+	// config.cpp creates a local control socket even without a Windows
+	// interop channel. PID 1 owns it directly unless systemd is running.
+	if entries == "s:0:1_interop:\x00" {
+		return strings.HasPrefix(status, "Name:\tinit(") && strings.Contains(status, "\nPid:\t1\nPPid:\t0\n")
+	}
+	socket, rest, ok := strings.Cut(entries, "\x00")
+	link, tail, paired := strings.Cut(rest, "\x00")
+	if !ok || !paired || tail != "" {
+		return false
+	}
+	if strings.HasPrefix(link, "s:") {
+		socket, link = link, socket
+	}
+	match := wslInitSocket.FindStringSubmatch(socket)
+	return match != nil && match[1] != "1" && link == "l:0:1_interop:/run/WSL/"+match[1]+"_interop" &&
+		strings.HasPrefix(status, "Name:\tinit-systemd(") && strings.Contains(status, "\nPid:\t"+match[1]+"\nPPid:\t1\n")
+}
+
 func (r *ociRuntime) checkMountAttempt(ctx context.Context, create, retry bool) error {
 	source := r.Launch().EngineDir
 	if !safeRuntimePath(source, true) || strings.ContainsAny(source, ";\r\n,") {
 		return errWSLPolicy
 	}
-	conf, e := r.guest(ctx, "/usr/bin/cat", "/etc/wsl.conf")
-	if e != nil {
-		return e
-	}
-	if conf != wslPolicy {
-		return errWSLPolicy
-	}
-	if _, e = r.guest(ctx, "/usr/bin/test", "!", "-e", "/proc/sys/fs/binfmt_misc/WSLInterop"); e != nil {
+	if e := r.checkWSLInterop(ctx); e != nil {
 		return e
 	}
 	inspect := func() (bool, error) {
