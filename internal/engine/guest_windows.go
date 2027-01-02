@@ -96,24 +96,45 @@ func guardWSLProbe(name, root string, probe func(uint64, uint64) error) error {
 	})
 }
 
-func observeWSLFlags(distro, services registry.Key, probe func(uint64, uint64) error) error {
+type wslFlagWatches []windows.Handle
+
+func (w *wslFlagWatches) watch(key registry.Key, filter uint32) error {
+	// A new registration can reset its event. Never reuse an earlier
+	// one-shot watch's event, even when that watch has already fired.
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
-		return errWSLProbe
+		return err
 	}
-	defer windows.CloseHandle(event)
-	watch := func(key registry.Key, filter uint32) error {
-		return windows.RegNotifyChangeKeyValue(windows.Handle(key), false, filter|windows.REG_NOTIFY_THREAD_AGNOSTIC, event, true)
+	*w = append(*w, event) // owned by close even if registration fails
+	return windows.RegNotifyChangeKeyValue(windows.Handle(key), false, filter|windows.REG_NOTIFY_THREAD_AGNOSTIC, event, true)
+}
+
+func (w *wslFlagWatches) close() {
+	for _, event := range *w {
+		windows.CloseHandle(event)
 	}
+}
+
+func (w wslFlagWatches) check() error {
+	state, err := windows.WaitForMultipleObjects(w, false, 0)
+	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errWSLFlagsChanged
+	}
+	return nil
+}
+
+func observeWSLFlags(distro, services registry.Key, probe func(uint64, uint64) error) error {
+	var watches wslFlagWatches
+	defer watches.close()
 	// LxssManager can be absent. Observe creation before relying on the
 	// upstream default of all flags allowed when the override is missing.
-	if watch(distro, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil || watch(services, windows.REG_NOTIFY_CHANGE_NAME) != nil {
+	if watches.watch(distro, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil || watches.watch(services, windows.REG_NOTIFY_CHANGE_NAME) != nil {
 		return errWSLProbe
 	}
 	manager, err := registry.OpenKey(services, "LxssManager", registry.QUERY_VALUE|registry.NOTIFY)
 	if err == nil {
 		defer manager.Close()
-		if watch(manager, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil {
+		if watches.watch(manager, windows.REG_NOTIFY_CHANGE_LAST_SET) != nil {
 			return errWSLProbe
 		}
 	} else if !errors.Is(err, registry.ErrNotExist) {
@@ -135,11 +156,7 @@ func observeWSLFlags(distro, services registry.Key, probe func(uint64, uint64) e
 	if err := probe(user, machine); err != nil {
 		return err
 	}
-	state, err := windows.WaitForSingleObject(event, 0)
-	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
-		return errWSLFlagsChanged
-	}
-	return nil
+	return watches.check()
 }
 
 func installWSL(ctx context.Context, name, root string) error {

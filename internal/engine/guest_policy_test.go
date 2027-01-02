@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,9 +298,14 @@ func TestWSLProbeScript(t *testing.T) {
 	default:
 		t.Skip("requires GNU find")
 	}
-	// Keep the real shell, readlink, cat and find. Redirect only the
-	// three guest trees into an isolated working directory.
-	script := strings.NewReplacer("/etc/", "etc/", "/proc/", "proc/", "/run", "run").Replace(wslInteropProbe)
+	// Redirect file lookups into the fixture. Keep absolute symlink targets
+	// and have find print the guest paths so its stdout goes straight to Go.
+	script := strings.NewReplacer("/etc/", "etc/", "/proc/", "proc/",
+		" /run", " run", "'/run", "'run", ":%p", ":/%p").Replace(wslInteropProbe)
+	if os.Geteuid() != 0 {
+		// Model root ownership without requiring elevation on the test host.
+		script = strings.ReplaceAll(script, "%U", "0")
+	}
 	dir := t.TempDir()
 	write := func(name, value string) {
 		t.Helper()
@@ -310,6 +316,29 @@ func TestWSLProbeScript(t *testing.T) {
 		if err := os.WriteFile(file, []byte(value), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	socket := func(name string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, "run/WSL"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS == "windows" {
+			// MSYS find needs an MSYS socket, not a native Windows AF_UNIX file.
+			cmd := exec.CommandContext(t.Context(), sh, "-c", `/usr/bin/perl -MSocket -e '
+				socket(S, AF_UNIX, SOCK_STREAM, 0) or die $!;
+				bind(S, sockaddr_un($ARGV[0])) or die $!;' "$1"`, "sh", name)
+			cmd.Dir, cmd.Env = dir, []string{"LC_ALL=C"}
+			config.HideWindow(cmd)
+			if err := cmd.Run(); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, name), Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
 	}
 	run := func(env ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), sh, "-c", script)
@@ -332,31 +361,33 @@ func TestWSLProbeScript(t *testing.T) {
 	if _, err := run(); err == nil {
 		t.Fatal("failed directory scan accepted")
 	}
-	write("run/WSL/1_interop", "")
+	socket("run/WSL/1_interop")
 	write("run/other/2_interop", "")
 	out, err := run()
-	if err != nil || !strings.HasPrefix(out, wslPolicy+"\n\x00"+wslPID1+"\x00") ||
-		!strings.HasSuffix(out, ":1_interop:\x00") || strings.Contains(out, "2_interop") {
-		t.Fatal("invalid PID 1 receipt", err)
+	if err != nil || !validWSLProbe(out) {
+		t.Fatalf("invalid PID 1 receipt: %q, %v", out, err)
 	}
-	write("run/WSL/43_interop", "")
-	if out, err := run(); err != nil || !strings.Contains(out, ":43_interop:\x00") {
+	socket("run/WSL/43_interop")
+	if out, err := run(); err != nil || !strings.Contains(out, ":43_interop:\x00") || validWSLProbe(out) {
 		t.Fatal("relay omitted", err)
 	}
 	dir = t.TempDir()
 	write("etc/wsl.conf", wslPolicy+"\n")
 	write("proc/7/status", wslSystemd)
-	write("run/WSL/7_interop", "")
-	link := exec.CommandContext(t.Context(), sh, "-c", "/usr/bin/ln -s run/WSL/7_interop run/WSL/1_interop")
+	socket("run/WSL/7_interop")
+	link := exec.CommandContext(t.Context(), sh, "-c", "/usr/bin/ln -s /run/WSL/7_interop run/WSL/1_interop")
 	link.Dir, link.Env = dir, []string{"MSYS=winsymlinks:sys"}
 	config.HideWindow(link)
 	if err := link.Run(); err != nil {
 		t.Fatal(err)
 	}
 	out, err = run()
-	if err != nil || !strings.HasPrefix(out, wslPolicy+"\n\x00"+wslSystemd+"\x00") ||
-		!strings.Contains(out, ":1_interop:run/WSL/7_interop\x00") || !strings.Contains(out, ":7_interop:\x00") {
-		t.Fatal("systemd alias did not select the matching PID", err)
+	if err != nil || !validWSLProbe(out) {
+		t.Fatalf("invalid systemd receipt: %q, %v", out, err)
+	}
+	socket("run/WSL/43_interop")
+	if out, err := run(); err != nil || !strings.Contains(out, ":43_interop:\x00") || validWSLProbe(out) {
+		t.Fatal("systemd relay omitted or accepted", err)
 	}
 }
 
