@@ -30,7 +30,8 @@ var steps = map[string]string{
 }
 
 var reasons = map[string]string{
-	"failed": "操作失败。", "timeout": "操作超时。", "missing_file": "找不到所需文件。", "permission": "访问被拒绝。",
+	"runtime_wsl_policy": "WSL 2 隔离检查未通过，请核对专属发行版的互操作、自动挂载、GPU 和共享目录设置。",
+	"failed":             "操作失败。", "timeout": "操作超时。", "missing_file": "找不到所需文件。", "permission": "访问被拒绝。",
 	"integrity": "文件校验未通过。", "download": "引擎下载失败。", "installer_options": "安装条件不匹配。",
 	"install_busy": "安装目录被占用或无法加锁。", "startup_pending": "本机网关尚未就绪。", "docker_unavailable": "Docker 不可用。",
 }

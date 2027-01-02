@@ -198,6 +198,17 @@ func TestDesktopConfirmationAndBrowserFailure(t *testing.T) {
 	}
 }
 
+func TestDesktopWSLPolicyAdvice(t *testing.T) {
+	dir := t.TempDir()
+	fault := config.NewError(4, "runtime_wsl_policy", "private diagnostic")
+	msg := failureAdvice(installer.StepFailure("install", fault), dir)
+	data, err := os.ReadFile(filepath.Join(dir, "private", "last-install.json"))
+	if err != nil || !strings.Contains(msg, "install/runtime_wsl_policy") ||
+		!strings.Contains(string(data), "runtime_wsl_policy") || strings.Contains(msg+string(data), "private diagnostic") {
+		t.Fatal("missing or unsafe WSL policy diagnosis", err)
+	}
+}
+
 func TestDesktopSafeLog(t *testing.T) {
 	dir := t.TempDir()
 	err := &installer.StepError{Step: "private diagnostic", Reason: "private diagnostic", Err: errors.New("private diagnostic")}

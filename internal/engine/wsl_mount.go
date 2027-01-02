@@ -239,6 +239,54 @@ func wslMountResult(ctx context.Context, err error) error {
 	return err
 }
 
+// WSL2 registers binfmt handlers (including WSLInterop-late) VM-wide.
+// A fresh --exec gets WSL_INTEROP and a relay socket when interop is
+// enabled. Also check PID fallback paths in the same guest invocation.
+// Never print environment values or follow links in the writable directory.
+const wslInteropProbe = `if [ "${WSL_INTEROP+x}" = x ]; then echo exposed; exit 0; fi
+exec /usr/bin/find /run -maxdepth 2 \
+  \( -path /run -o -path /run/WSL \) -printf '%y:%U:%p\0' \
+  -o -prune -path '/run/WSL/*_interop' -printf '%y:%U:%f:%l\0'`
+
+var wslInitSocket = regexp.MustCompile("^s:0:([1-9][0-9]{0,9})_interop:$")
+
+func (r *ociRuntime) checkWSLInterop(ctx context.Context) error {
+	raw, err := r.guest(ctx, "/bin/sh", "-c", wslInteropProbe)
+	if err != nil {
+		return err
+	}
+	const run = "d:0:/run\x00"
+	const dir = run + "d:0:/run/WSL\x00"
+	if raw == run || raw == dir {
+		return nil
+	}
+	// WSL 2.7.11 config.cpp creates the init control socket even when
+	// interop is disabled (no Windows channel). With systemd, 1_interop
+	// is an absolute alias. Allow only this exact root-owned pair.
+	rest, ok := strings.CutPrefix(raw, dir)
+	entries := strings.Split(rest, "\x00")
+	if !ok || len(entries) != 3 || entries[2] != "" {
+		return errWSLPolicy
+	}
+	socket, link := entries[0], entries[1]
+	if strings.HasPrefix(link, "s:") {
+		socket, link = link, socket
+	}
+	match := wslInitSocket.FindStringSubmatch(socket)
+	if match == nil || link != "l:0:1_interop:/run/WSL/"+match[1]+"_interop" {
+		return errWSLPolicy
+	}
+	status, err := r.guest(ctx, "/usr/bin/cat", "/proc/"+match[1]+"/status")
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(status, "Name:\tinit-systemd(") || !strings.Contains(status, "\nPPid:\t1\n") ||
+		!strings.Contains(status+"\n", "\nUid:\t0\t0\t0\t0\n") {
+		return errWSLPolicy
+	}
+	return nil
+}
+
 func (r *ociRuntime) checkMountAttempt(ctx context.Context, create, retry bool) error {
 	source := r.Launch().EngineDir
 	if !safeRuntimePath(source, true) || strings.ContainsAny(source, ";\r\n,") {
@@ -251,7 +299,7 @@ func (r *ociRuntime) checkMountAttempt(ctx context.Context, create, retry bool) 
 	if conf != wslPolicy {
 		return errWSLPolicy
 	}
-	if _, e = r.guest(ctx, "/usr/bin/test", "!", "-e", "/proc/sys/fs/binfmt_misc/WSLInterop"); e != nil {
+	if e = r.checkWSLInterop(ctx); e != nil {
 		return e
 	}
 	inspect := func() (bool, error) {

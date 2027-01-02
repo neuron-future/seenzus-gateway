@@ -147,6 +147,73 @@ func (s *simulatedOCI) mountInfo() string {
 	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p drvfs rw,trans=virtio,aname=drvfs;path=" + src + ";metadata"
 }
 
+func TestWSLInteropPolicy(t *testing.T) {
+	const run = "d:0:/run\x00"
+	const dir = run + "d:0:/run/WSL\x00"
+	const initSocket = "s:0:7_interop:\x00"
+	const alias = "l:0:1_interop:/run/WSL/7_interop\x00"
+	const initStatus = "Name:\tinit-systemd(se\nPPid:\t1\nUid:\t0\t0\t0\t0"
+	for _, tc := range []struct {
+		name, probe, status string
+		allow               bool
+	}{
+		{"shared WSLInterop enabled", dir, "", true},
+		{"shared WSLInterop-late enabled", run, "", true},
+		{"systemd init control", dir + alias + initSocket, initStatus, true},
+		{"reverse listing", dir + initSocket + alias, initStatus, true},
+		{"interop enabled in config", dir, "", false},
+		{"automounted drive", dir, "", false},
+		{"WSL_INTEROP set", "exposed", "", false},
+		{"session socket without environment", dir + "s:0:43_interop:\x00", "", false},
+		{"additional relay", dir + initSocket + alias + "s:0:43_interop:\x00", initStatus, false},
+		{"foreign alias", dir + initSocket + "l:0:1_interop:/tmp/socket\x00", initStatus, false},
+		{"relay disguised as init", dir + initSocket + alias, "Name:\tRelay(12)\nPPid:\t1\nUid:\t0\t0\t0\t0", false},
+		{"unowned socket", dir + "s:1000:7_interop:\x00" + alias, initStatus, false},
+		{"empty receipt", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := simulateOCI(t, "windows")
+			s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
+				switch args[7] {
+				case "/usr/bin/test":
+					// The old negative existence test exits 1 for the VM registration.
+					if tc.name == "shared WSLInterop enabled" {
+						return "", errWSLPolicy
+					}
+					return "", nil
+				case "/bin/sh":
+					if args[3] != "gateway" || !strings.Contains(args[9], "WSL_INTEROP") || !strings.Contains(args[9], "/run/WSL") {
+						t.Fatal("missing guest interop checks")
+					}
+					return tc.probe, nil
+				case "/usr/bin/cat":
+					switch args[8] {
+					case "/proc/7/status":
+						return tc.status, nil
+					case "/etc/wsl.conf":
+						if tc.name == "interop enabled in config" {
+							return strings.Replace(wslPolicy, "[interop]\nenabled=false", "[interop]\nenabled=true", 1), nil
+						}
+					case "/proc/self/mountinfo":
+						if tc.name == "automounted drive" {
+							return s.mountInfo() + "\n50 40 0:5 / /mnt/c rw - drvfs C: rw,metadata", nil
+						}
+					}
+				case "/usr/bin/mount", "/usr/bin/podman":
+					if !tc.allow {
+						t.Fatal("continued past unsafe guest")
+					}
+				}
+				return s.command(ctx, bin, args...)
+			}
+			err := s.Preflight(t.Context())
+			if tc.allow && err != nil || !tc.allow && !errors.Is(err, errWSLPolicy) {
+				t.Fatal("unexpected preflight result", err)
+			}
+		})
+	}
+}
+
 func TestWSLFirstMount(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -267,7 +334,7 @@ func TestR1WindowsGuestScope(t *testing.T) {
 	if e := s.Preflight(t.Context()); e != nil || !mounted {
 		t.Fatal(e)
 	}
-	for _, bad := range []string{"/usr/bin/test", "/etc/wsl.conf", "/proc/self/mountinfo"} {
+	for _, bad := range []string{"/bin/sh", "/etc/wsl.conf", "/proc/self/mountinfo"} {
 		s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
 			if slices.Contains(a, bad) {
 				return "", errors.New("unsafe guest")

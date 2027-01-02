@@ -146,8 +146,8 @@ func (s *simulatedOCI) command(ctx context.Context, bin string, a ...string) (st
 			s.t.Fatal("unsafe WSL invocation")
 		}
 		a = a[len(prefix):]
-		if a[0] == "/usr/bin/test" {
-			return "", nil
+		if slices.Equal(a, []string{"/bin/sh", "-c", wslInteropProbe}) {
+			return "d:0:/run\x00", nil
 		}
 		if a[0] == "/usr/bin/cat" {
 			if a[1] == "/etc/wsl.conf" {
