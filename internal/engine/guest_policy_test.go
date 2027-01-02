@@ -7,10 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/neuron-future/seenzus-gateway/internal/config"
 )
 
 func (s *simulatedOCI) vm(status string) string {
@@ -147,57 +151,63 @@ func (s *simulatedOCI) mountInfo() string {
 	return "41 20 0:9 / " + engineShare + " rw,nosuid,nodev - 9p drvfs rw,trans=virtio,aname=drvfs;path=" + src + ";metadata"
 }
 
+const wslRunDir = "d:0:/run\x00d:0:/run/WSL\x00"
+const wslPID1 = "Name:\tinit(seenzus)\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\n"
+const wslSystemd = "Name:\tinit-systemd(se\nPid:\t7\nPPid:\t1\nUid:\t0\t0\t0\t0\n"
+const wslControl = "s:0:1_interop:\x00"
+
 func TestWSLInteropPolicy(t *testing.T) {
-	const run = "d:0:/run\x00"
-	const dir = run + "d:0:/run/WSL\x00"
-	const initSocket = "s:0:7_interop:\x00"
+	const socket = "s:0:7_interop:\x00"
 	const alias = "l:0:1_interop:/run/WSL/7_interop\x00"
-	const initStatus = "Name:\tinit-systemd(se\nPPid:\t1\nUid:\t0\t0\t0\t0"
 	for _, tc := range []struct {
-		name, probe, status string
-		allow               bool
+		name, status, entries string
+		allow                 bool
 	}{
-		{"shared WSLInterop enabled", dir, "", true},
-		{"shared WSLInterop-late enabled", run, "", true},
-		{"systemd init control", dir + alias + initSocket, initStatus, true},
-		{"reverse listing", dir + initSocket + alias, initStatus, true},
-		{"interop enabled in config", dir, "", false},
-		{"automounted drive", dir, "", false},
-		{"WSL_INTEROP set", "exposed", "", false},
-		{"session socket without environment", dir + "s:0:43_interop:\x00", "", false},
-		{"additional relay", dir + initSocket + alias + "s:0:43_interop:\x00", initStatus, false},
-		{"foreign alias", dir + initSocket + "l:0:1_interop:/tmp/socket\x00", initStatus, false},
-		{"relay disguised as init", dir + initSocket + alias, "Name:\tRelay(12)\nPPid:\t1\nUid:\t0\t0\t0\t0", false},
-		{"unowned socket", dir + "s:1000:7_interop:\x00" + alias, initStatus, false},
+		{"shared WSLInterop enabled PID 1", wslPID1, wslControl, true},
+		{"shared WSLInterop-late enabled systemd", wslSystemd, alias + socket, true},
+		{"reverse listing", wslSystemd, socket + alias, true},
+		{"interop enabled in config", wslPID1, wslControl, false},
+		{"automounted drive", wslPID1, wslControl, false},
+		{"WSL_INTEROP set", wslPID1, wslControl, false},
+		{"missing control", wslPID1, "", false},
+		{"extra relay PID 1", wslPID1, wslControl + socket, false},
+		{"additional relay", wslSystemd, socket + alias + "s:0:43_interop:\x00", false},
+		{"foreign alias", wslSystemd, socket + "l:0:1_interop:/tmp/socket\x00", false},
+		{"relay disguised as init", strings.Replace(wslSystemd, "init-systemd(se", "Relay(12)", 1), socket + alias, false},
+		{"unowned socket", wslSystemd, "s:1000:7_interop:\x00" + alias, false},
+		{"PID 1 regular file", wslPID1, "f:0:1_interop:\x00", false},
+		{"wrong PID", strings.Replace(wslSystemd, "Pid:\t7", "Pid:\t8", 1), socket + alias, false},
+		{"wrong parent", strings.Replace(wslPID1, "PPid:\t0", "PPid:\t1", 1), wslControl, false},
+		{"wrong UID", strings.Replace(wslPID1, "Uid:\t0", "Uid:\t1000", 1), wslControl, false},
+		{"missing status", "", wslControl, false},
 		{"empty receipt", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := simulateOCI(t, "windows")
+			probes := 0
 			s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
 				switch args[7] {
-				case "/usr/bin/test":
-					// The old negative existence test exits 1 for the VM registration.
-					if tc.name == "shared WSLInterop enabled" {
-						return "", errWSLPolicy
-					}
-					return "", nil
 				case "/bin/sh":
-					if args[3] != "gateway" || !strings.Contains(args[9], "WSL_INTEROP") || !strings.Contains(args[9], "/run/WSL") {
-						t.Fatal("missing guest interop checks")
+					probes++
+					if args[3] != "gateway" || probes > 1 {
+						t.Fatal("expected one gateway probe")
 					}
-					return tc.probe, nil
+					conf := wslPolicy
+					switch tc.name {
+					case "interop enabled in config":
+						conf = strings.Replace(conf, "[interop]\nenabled=false", "[interop]\nenabled=true", 1)
+					case "WSL_INTEROP set":
+						return "exposed", nil
+					case "empty receipt":
+						return "", nil
+					}
+					return conf + "\n\x00" + tc.status + "\x00" + wslRunDir + tc.entries, nil
 				case "/usr/bin/cat":
-					switch args[8] {
-					case "/proc/7/status":
-						return tc.status, nil
-					case "/etc/wsl.conf":
-						if tc.name == "interop enabled in config" {
-							return strings.Replace(wslPolicy, "[interop]\nenabled=false", "[interop]\nenabled=true", 1), nil
-						}
-					case "/proc/self/mountinfo":
-						if tc.name == "automounted drive" {
-							return s.mountInfo() + "\n50 40 0:5 / /mnt/c rw - drvfs C: rw,metadata", nil
-						}
+					if args[8] != "/proc/self/mountinfo" {
+						t.Fatal("configuration and init identity must be read in the probe session")
+					}
+					if tc.name == "automounted drive" {
+						return s.mountInfo() + "\n50 40 0:5 / /mnt/c rw - drvfs C: rw,metadata", nil
 					}
 				case "/usr/bin/mount", "/usr/bin/podman":
 					if !tc.allow {
@@ -207,10 +217,146 @@ func TestWSLInteropPolicy(t *testing.T) {
 				return s.command(ctx, bin, args...)
 			}
 			err := s.Preflight(t.Context())
-			if tc.allow && err != nil || !tc.allow && !errors.Is(err, errWSLPolicy) {
+			if probes != 1 || tc.allow && err != nil || !tc.allow && !errors.Is(err, errWSLPolicy) {
 				t.Fatal("unexpected preflight result", err)
 			}
 		})
+	}
+}
+
+func TestWSLProbeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		user, machine uint64
+		failure       error
+		want          string
+	}{
+		{"stale enabled init session masked by distro", 14, 7, nil, "runtime_wsl_probe"},
+		{"stale enabled init session masked by host", 15, 6, nil, "runtime_wsl_probe"},
+		{"drive capability masked", 11, 7, nil, "runtime_wsl_probe"},
+		{"host drive capability masked", 15, 3, nil, "runtime_wsl_probe"},
+		{"find or proc unavailable", 15, 7, errors.New("private diagnostic"), "runtime_wsl_probe"},
+		{"cancelled", 15, 7, context.Canceled, "runtime_wsl_mount_cancelled"},
+		{"timeout", 15, 7, context.DeadlineExceeded, "runtime_wsl_mount_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := simulateOCI(t, "windows")
+			s.guardWSL = func(_, _ string, probe func(uint64, uint64) error) error {
+				return probe(tc.user, tc.machine)
+			}
+			s.run = func(ctx context.Context, bin string, args ...string) (string, error) {
+				if slices.Contains(args, "/bin/sh") && tc.failure != nil {
+					return "", tc.failure
+				}
+				// With a masked session, even a live interop-enabled init
+				// looks like the normal fixture after wsl.conf is restored.
+				return s.command(ctx, bin, args...)
+			}
+			err := s.Preflight(t.Context())
+			var fault *config.Fault
+			if !errors.As(err, &fault) || fault.Code != tc.want || strings.Contains(err.Error(), "private diagnostic") {
+				t.Fatalf("unexpected probe result %v", err)
+			}
+			if (tc.failure == context.Canceled || tc.failure == context.DeadlineExceeded) && !errors.Is(err, tc.failure) {
+				t.Fatal("lost context identity")
+			}
+		})
+	}
+}
+
+func TestWSLProbeRegistrationChange(t *testing.T) {
+	for _, stable := range []bool{false, true} {
+		s := simulateOCI(t, "windows")
+		calls := 0
+		s.guardWSL = func(_, _ string, probe func(uint64, uint64) error) error {
+			calls++
+			if err := probe(15, 7); err != nil {
+				return err
+			}
+			if calls == 2 && stable {
+				return nil
+			}
+			return errWSLFlagsChanged
+		}
+		err := s.Preflight(t.Context())
+		if calls != 2 || stable && err != nil || !stable && !errors.Is(err, errWSLProbe) {
+			t.Fatal("unexpected result after a registration change", calls, err)
+		}
+	}
+}
+
+func TestWSLProbeScript(t *testing.T) {
+	sh := "/bin/sh"
+	switch runtime.GOOS {
+	case "windows":
+		sh = "C:/Program Files/Git/bin/sh.exe"
+		if _, err := os.Stat(sh); os.IsNotExist(err) {
+			t.Skip("Git for Windows shell not installed")
+		}
+	case "linux":
+	default:
+		t.Skip("requires GNU find")
+	}
+	// Keep the real shell, readlink, cat and find. Redirect only the
+	// three guest trees into an isolated working directory.
+	script := strings.NewReplacer("/etc/", "etc/", "/proc/", "proc/", "/run", "run").Replace(wslInteropProbe)
+	dir := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(env ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), sh, "-c", script)
+		cmd.Dir = dir
+		cmd.Env = append([]string{"LC_ALL=C"}, env...)
+		config.HideWindow(cmd)
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	for _, value := range []string{"", "private diagnostic"} {
+		if out, err := run("WSL_INTEROP=" + value); err != nil || strings.TrimSpace(out) != "exposed" {
+			t.Fatal("environment not detected or leaked", err)
+		}
+	}
+	write("etc/wsl.conf", wslPolicy+"\n")
+	if _, err := run(); err == nil {
+		t.Fatal("missing proc status accepted")
+	}
+	write("proc/1/status", wslPID1)
+	if _, err := run(); err == nil {
+		t.Fatal("failed directory scan accepted")
+	}
+	write("run/WSL/1_interop", "")
+	write("run/other/2_interop", "")
+	out, err := run()
+	if err != nil || !strings.HasPrefix(out, wslPolicy+"\n\x00"+wslPID1+"\x00") ||
+		!strings.HasSuffix(out, ":1_interop:\x00") || strings.Contains(out, "2_interop") {
+		t.Fatal("invalid PID 1 receipt", err)
+	}
+	write("run/WSL/43_interop", "")
+	if out, err := run(); err != nil || !strings.Contains(out, ":43_interop:\x00") {
+		t.Fatal("relay omitted", err)
+	}
+	dir = t.TempDir()
+	write("etc/wsl.conf", wslPolicy+"\n")
+	write("proc/7/status", wslSystemd)
+	write("run/WSL/7_interop", "")
+	link := exec.CommandContext(t.Context(), sh, "-c", "/usr/bin/ln -s run/WSL/7_interop run/WSL/1_interop")
+	link.Dir, link.Env = dir, []string{"MSYS=winsymlinks:sys"}
+	config.HideWindow(link)
+	if err := link.Run(); err != nil {
+		t.Fatal(err)
+	}
+	out, err = run()
+	if err != nil || !strings.HasPrefix(out, wslPolicy+"\n\x00"+wslSystemd+"\x00") ||
+		!strings.Contains(out, ":1_interop:run/WSL/7_interop\x00") || !strings.Contains(out, ":7_interop:\x00") {
+		t.Fatal("systemd alias did not select the matching PID", err)
 	}
 }
 
@@ -334,7 +480,7 @@ func TestR1WindowsGuestScope(t *testing.T) {
 	if e := s.Preflight(t.Context()); e != nil || !mounted {
 		t.Fatal(e)
 	}
-	for _, bad := range []string{"/bin/sh", "/etc/wsl.conf", "/proc/self/mountinfo"} {
+	for _, bad := range []string{"/bin/sh", "/proc/self/mountinfo"} {
 		s.run = func(ctx context.Context, bin string, a ...string) (string, error) {
 			if slices.Contains(a, bad) {
 				return "", errors.New("unsafe guest")

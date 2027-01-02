@@ -2,12 +2,14 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/neuron-future/seenzus-gateway/internal/config"
 	"github.com/neuron-future/seenzus-gateway/internal/engine"
@@ -200,12 +202,19 @@ func TestDesktopConfirmationAndBrowserFailure(t *testing.T) {
 
 func TestDesktopWSLPolicyAdvice(t *testing.T) {
 	dir := t.TempDir()
-	fault := config.NewError(4, "runtime_wsl_policy", "private diagnostic")
-	msg := failureAdvice(installer.StepFailure("install", fault), dir)
-	data, err := os.ReadFile(filepath.Join(dir, "private", "last-install.json"))
-	if err != nil || !strings.Contains(msg, "install/runtime_wsl_policy") ||
-		!strings.Contains(string(data), "runtime_wsl_policy") || strings.Contains(msg+string(data), "private diagnostic") {
-		t.Fatal("missing or unsafe WSL policy diagnosis", err)
+	for _, code := range []string{"runtime_wsl_policy", "runtime_wsl_probe", "runtime_wsl_mount_cancelled"} {
+		fault := config.NewError(4, code, "private diagnostic")
+		msg := failureAdvice(installer.StepFailure("install", fault), dir)
+		data, err := os.ReadFile(filepath.Join(dir, "private", "last-install.json"))
+		var log map[string]string
+		if err != nil || json.Unmarshal(data, &log) != nil || len(log) != 3 ||
+			log["step"] != "install" || log["reason"] != code || !strings.Contains(msg, "install/"+code) ||
+			strings.Contains(msg+string(data), "private diagnostic") {
+			t.Fatal("missing or unsafe WSL diagnosis", code, err)
+		}
+		if _, err := time.Parse("2006-01-02T15:04:05Z", log["utc"]); err != nil {
+			t.Fatal("invalid UTC timestamp", err)
+		}
 	}
 }
 

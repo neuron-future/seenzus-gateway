@@ -30,8 +30,10 @@ var steps = map[string]string{
 }
 
 var reasons = map[string]string{
-	"runtime_wsl_policy": "WSL 2 隔离检查未通过，请核对专属发行版的互操作、自动挂载、GPU 和共享目录设置。",
-	"failed":             "操作失败。", "timeout": "操作超时。", "missing_file": "找不到所需文件。", "permission": "访问被拒绝。",
+	"runtime_wsl_probe":           "无法确认 WSL 2 专属发行版的互操作隔离状态，已停止安装。请检查 WSL 配置和来宾工具，勿放宽隔离设置。",
+	"runtime_wsl_mount_cancelled": "WSL 2 隔离检查已取消。",
+	"runtime_wsl_policy":          "WSL 2 隔离检查未通过，请核对专属发行版的互操作、自动挂载、GPU 和共享目录设置。",
+	"failed":                      "操作失败。", "timeout": "操作超时。", "missing_file": "找不到所需文件。", "permission": "访问被拒绝。",
 	"integrity": "文件校验未通过。", "download": "引擎下载失败。", "installer_options": "安装条件不匹配。",
 	"install_busy": "安装目录被占用或无法加锁。", "startup_pending": "本机网关尚未就绪。", "docker_unavailable": "Docker 不可用。",
 }

@@ -50,7 +50,7 @@ func init() {
 
 func newOCI(c *Client) *ociRuntime {
 	home, _ := os.UserHomeDir()
-	return &ociRuntime{limaHome: filepath.Join(home, ".szgw-"+strings.TrimPrefix(c.Project(), "seenzus-gateway-")+"-"+ReleaseRuntime[:min(len(ReleaseRuntime), 10)]), client: c, platform: runtime.GOOS, pin: ReleaseEngine, bundle: ReleaseRuntime, run: runLocal, bridgeAllowed: bridgeAuthorized, wsl: WSLPath, verifyWSL: checkWSL, personalRoot: true, selinux: selinuxEnforcing}
+	return &ociRuntime{limaHome: filepath.Join(home, ".szgw-"+strings.TrimPrefix(c.Project(), "seenzus-gateway-")+"-"+ReleaseRuntime[:min(len(ReleaseRuntime), 10)]), client: c, platform: runtime.GOOS, pin: ReleaseEngine, bundle: ReleaseRuntime, run: runLocal, bridgeAllowed: bridgeAuthorized, wsl: WSLPath, verifyWSL: checkWSL, guardWSL: guardWSLProbe, personalRoot: true, selinux: selinuxEnforcing}
 }
 
 type ociRuntime struct {
@@ -61,6 +61,7 @@ type ociRuntime struct {
 	bridgeAllowed         func() bool
 	wsl                   func() (string, error)
 	verifyWSL             func(string, string) error
+	guardWSL              func(string, string, func(uint64, uint64) error) error
 	bridge                atomic.Bool
 	personalRoot          bool
 	payloadMu             sync.Mutex

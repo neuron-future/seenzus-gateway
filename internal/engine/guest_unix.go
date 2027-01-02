@@ -23,9 +23,10 @@ func runtimeCache() (string, error) {
 	return filepath.Join(home, ".local", "bin", "seenzus-gateway.install.json.runtime"), e
 }
 
-func WSLPath() (string, error)                         { return "", errors.ErrUnsupported }
-func checkWSL(string, string) error                    { return errors.ErrUnsupported }
-func installWSL(context.Context, string, string) error { return errors.ErrUnsupported }
+func WSLPath() (string, error)                                       { return "", errors.ErrUnsupported }
+func checkWSL(string, string) error                                  { return errors.ErrUnsupported }
+func guardWSLProbe(string, string, func(uint64, uint64) error) error { return errors.ErrUnsupported }
+func installWSL(context.Context, string, string) error               { return errors.ErrUnsupported }
 func ownedLimaDir(st os.FileInfo) bool {
 	stat, ok := st.Sys().(*syscall.Stat_t)
 	return ok && int(stat.Uid) == os.Geteuid() && st.Mode().Perm()&0077 == 0
